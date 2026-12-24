@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: lint とテスト（Python ${{ matrix.python }}）
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install --quiet ruff
+      - run: bash scripts/check.sh
+
+  mac:
+    name: Mac でのビルドと動作
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: 利用者の Mac と同じ Python でテスト
+        run: /usr/bin/python3 --version && /usr/bin/python3 -m unittest discover -s tests
+      - name: ビルドと、画面と裏側の会話
+        run: |
+          python3 -m pip install --quiet --break-system-packages ruff || python3 -m pip install --quiet ruff
+          bash scripts/check.sh mac
+      - name: 起動して落ちないことを確かめ、画面を撮る
+        run: bash scripts/screens.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screens
+          path: build/screens
+          if-no-files-found: warn
+
+  automerge:
+    name: 自動マージ
+    needs: [python, mac]
+    if: >-
+      github.event_name == 'pull_request' && !github.event.pull_request.draft &&
+      !contains(github.event.pull_request.labels.*.name, 'hold')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - run: gh pr merge --squash --delete-branch "$PR"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.html_url }}

@@ -1,0 +1,1095 @@
+import AppKit
+import ServiceManagement
+import SwiftUI
+import UserNotifications
+
+enum Page: String, CaseIterable, Identifiable {
+    case notices, review, flows, runs, settings
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .notices: return "知らせ"
+        case .review: return "確認待ち"
+        case .flows: return "ワークフロー"
+        case .runs: return "実行の記録"
+        case .settings: return "設定"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .notices: return "bell"
+        case .review: return "tray.full"
+        case .flows: return "arrow.triangle.branch"
+        case .runs: return "clock"
+        case .settings: return "gearshape"
+        }
+    }
+}
+
+@MainActor
+final class Model: ObservableObject {
+    static let shared = Model()
+
+    @Published var state = AppState()
+    @Published var page: Page? = .notices
+    @Published var drafts: [Int: String] = [:]
+    @Published var catalog: Catalog?
+    @Published var templates: [Workflow] = []
+    @Published var editing: Workflow?
+    @Published var message: String?
+    @Published var dead: String?
+    @Published var demo = false
+    var openMain: (() -> Void)?
+    private var backend: Backend?
+
+    var review: [Run] { state.runs.filter { $0.state == "waiting" } }
+    var active: [Run] { state.runs.filter { $0.state == "running" || $0.state == "sending" } }
+
+    func start(demo: Bool = false) {
+        backend?.onEnd = nil
+        backend?.onState = nil
+        backend?.onNotify = nil
+        backend?.stop()
+        self.demo = demo
+        state = AppState()
+        drafts = [:]
+        catalog = nil
+        editing = nil
+        dead = nil
+        message = nil
+        let b = Backend()
+        backend = b
+        b.onState = { [weak self] s in MainActor.assumeIsolated { self?.state = s } }
+        b.onNotify = { [weak self] title, text, page in MainActor.assumeIsolated { self?.post(title, text, page) } }
+        b.onEnd = { [weak self] why in MainActor.assumeIsolated { self?.dead = why } }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let logs = home + "/Library/Logs/Andoon"
+        try? FileManager.default.createDirectory(atPath: logs, withIntermediateDirectories: true)
+        do {
+            let code = (Bundle.main.resourcePath ?? "") + "/python"
+            try b.start(python: "/usr/bin/python3", code: code, demo: demo, log: logs + "/error.log")
+        } catch {
+            dead = "裏側を起動できません: \(error.localizedDescription)"
+        }
+        loadMeta()
+    }
+
+    func stop() { backend?.stop() }
+
+    func send<A: Encodable>(_ op: String, _ args: A, done: @escaping @MainActor (Reply) -> Void = { _ in }) {
+        message = nil
+        guard let backend else { return }
+        backend.send(op, args) { [weak self] r in
+            MainActor.assumeIsolated {
+                if !r.ok { self?.message = r.error }
+                done(r)
+            }
+        }
+    }
+
+    /// 編集画面の選択肢は設定から作られるので、設定を変えたら読み直す。
+    func loadMeta() {
+        send("wf_meta", NoArgs()) { [weak self] r in
+            if let c = r.catalog { self?.catalog = c }
+            if let t = r.templates { self?.templates = t }
+        }
+    }
+
+    func saveFlow(_ w: Workflow, thenTest: Bool) {
+        send("wf_save", FlowArgs(workflow: w)) { [weak self] r in
+            guard r.ok, let saved = r.workflow else { return }
+            self?.editing = nil
+            if thenTest {
+                self?.send("wf_test", FlowIdArgs(id: saved.id, on: nil))
+                self?.page = .runs
+            }
+        }
+    }
+
+    func show(_ page: Page) {
+        self.page = page
+        openMain?()
+        NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    private func post(_ title: String, _ text: String, _ page: String) {
+        let c = UNMutableNotificationContent()
+        c.title = title
+        c.body = text
+        c.sound = .default
+        c.userInfo = ["page": page]
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil), withCompletionHandler: nil)
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    private var activity: NSObjectProtocol?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // 裏にいる間も、届いた出来事にすぐ反応できるようにする
+        activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "出来事の受信")
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        _ = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { Model.shared.send("wake", NoArgs()) }
+        }
+        // --demo と --page は、自動チェックで画面を撮るために使う
+        let args = CommandLine.arguments
+        Model.shared.start(demo: args.contains("--demo"))
+        if let i = args.firstIndex(of: "--page"), i + 1 < args.count, let page = Page(rawValue: args[i + 1]) {
+            Model.shared.page = page
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { Model.shared.openMain?() }
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) { Model.shared.stop() }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void) {
+        let name = response.notification.request.content.userInfo["page"] as? String ?? ""
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { Model.shared.show(Page(rawValue: name) ?? .notices) }
+            completionHandler()
+        }
+    }
+}
+
+@main
+@MainActor
+struct AndoonApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @StateObject private var model = Model.shared
+
+    var body: some Scene {
+        Window("Andoon", id: "main") {
+            MainView().environmentObject(model)
+        }
+        .defaultSize(width: 1040, height: 760)
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("設定…") { model.show(.settings) }.keyboardShortcut(",")
+            }
+            CommandGroup(after: .toolbar) {
+                Button("今すぐ読み直す") { model.send("now", NoArgs()) }.keyboardShortcut("r")
+            }
+        }
+        MenuBarExtra {
+            MenuContent().environmentObject(model)
+        } label: {
+            MenuLabel().environmentObject(model)
+        }
+    }
+}
+
+@MainActor
+struct MenuLabel: View {
+    @EnvironmentObject var model: Model
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        let count = model.review.count
+        HStack {
+            Image(systemName: model.state.paused ? "moon.zzz" : count > 0 ? "bell.badge" : "bell")
+            if count > 0 { Text("\(count)") }
+        }
+        .accessibilityLabel("Andoon 確認待ち \(count)件")
+        .onAppear { model.openMain = { openWindow(id: "main") } }
+    }
+}
+
+@MainActor
+struct MenuContent: View {
+    @EnvironmentObject var model: Model
+
+    var body: some View {
+        Text(statusText(model))
+        Divider()
+        if !model.review.isEmpty {
+            Button("確認待ち \(model.review.count)件") { model.show(.review) }
+        }
+        ForEach(model.state.notices.prefix(5)) { n in
+            Button(n.title) { model.show(.notices) }
+        }
+        Button("開く") { model.show(.notices) }
+        Divider()
+        Button("今すぐ読み直す") { model.send("now", NoArgs()) }
+        Button(model.state.paused ? "再開する" : "休止する") {
+            model.send("pause", PauseArgs(on: !model.state.paused))
+        }
+        Divider()
+        Button("Andoonを終了") { NSApplication.shared.terminate(nil) }
+    }
+}
+
+@MainActor
+func statusText(_ model: Model) -> String {
+    let s = model.state
+    if model.dead != nil { return "止まっています" }
+    if s.paused { return "休止中" }
+    if let run = model.active.first { return "実行中: \(run.wfName)" }
+    if let busy = s.busy { return busy }
+    if s.needsSetup { return "受け取る場所が未設定です" }
+    if !s.scope.contains(where: { $0.name == "Slack" }) { return "出来事を待っています" }
+    switch s.live {
+    case "connected": return "出来事を待っています"
+    case "connecting": return "Slack につないでいます"
+    case "error": return "Slack につながりません"
+    default: return "Slack は1時間ごとに確認しています"
+    }
+}
+
+func hm(_ t: Double) -> String {
+    Date(timeIntervalSince1970: t).formatted(date: .omitted, time: .shortened)
+}
+
+// MARK: - メイン画面
+
+@MainActor
+struct MainView: View {
+    @EnvironmentObject var model: Model
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        NavigationSplitView {
+            List(selection: $model.page) {
+                ForEach(Page.allCases) { p in
+                    Label(p.label, systemImage: p.symbol).badge(count(p)).tag(p)
+                }
+            }
+            .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 280)
+            .safeAreaInset(edge: .bottom) { StatusPanel() }
+        } detail: {
+            VStack(spacing: 0) {
+                Banner()
+                switch model.page ?? .notices {
+                case .notices: NoticesPage()
+                case .review: ReviewPage()
+                case .flows: FlowsPage()
+                case .runs: RunsPage()
+                case .settings: SettingsPage()
+                }
+            }
+            .navigationTitle((model.page ?? .notices).label)
+        }
+        .frame(minWidth: 800, minHeight: 500)
+        .onAppear { model.openMain = { openWindow(id: "main") } }
+    }
+
+    private func count(_ p: Page) -> Int {
+        switch p {
+        case .review: return model.review.count
+        case .notices: return model.state.notices.count
+        default: return 0
+        }
+    }
+}
+
+@MainActor
+struct Banner: View {
+    @EnvironmentObject var model: Model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let dead = model.dead {
+                HStack {
+                    Label(dead, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                    Spacer()
+                    Button("動かし直す") { model.start(demo: model.demo) }
+                }
+            }
+            if model.demo {
+                HStack {
+                    Text("見本データで動いています。15秒ほどで「障害」の投稿が届き、定型文の返信まで自動で進みます。")
+                    Spacer()
+                    Button("見本を終わる") { model.start() }
+                }
+            }
+            if let m = model.message {
+                HStack {
+                    Text(m).foregroundStyle(.red).textSelection(.enabled)
+                    Spacer()
+                    Button("閉じる") { model.message = nil }
+                }
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, model.dead != nil || model.demo || model.message != nil ? 10 : 0)
+        .background(Color.accentColor.opacity(0.10))
+    }
+}
+
+@MainActor
+struct StatusPanel: View {
+    @EnvironmentObject var model: Model
+
+    var body: some View {
+        let s = model.state
+        VStack(alignment: .leading, spacing: 8) {
+            Divider()
+            Text(statusText(model)).fixedSize(horizontal: false, vertical: true)
+            if s.live == "error", let e = s.liveError { Text(e).foregroundStyle(.red) }
+            ForEach(s.errors, id: \.self) { Text($0).foregroundStyle(.red) }
+            ProgressView(value: min(s.spent.day, s.spent.dayCap), total: max(s.spent.dayCap, 0.01)) {
+                Text("今日の費用 \(usd(s.spent.day)) / \(usd(s.spent.dayCap))")
+            }
+            Text("今月 \(usd(s.spent.month)) / \(usd(s.spent.monthCap))").foregroundStyle(.secondary)
+            Button(s.paused ? "再開する" : "休止する") { model.send("pause", PauseArgs(on: !s.paused)) }
+        }
+        .font(.callout)
+        .padding(14)
+    }
+
+    private func usd(_ v: Double) -> String { String(format: "$%.2f", v) }
+}
+
+@MainActor
+struct Scroller<Content: View>: View {
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) { content }
+                .frame(maxWidth: 780, alignment: .leading)
+                .padding(24)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+@MainActor
+struct Card<Content: View>: View {
+    var tinted = false
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) { content }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+            .background(tinted ? Color.accentColor.opacity(0.14) : Color(nsColor: .controlBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+@MainActor
+struct OriginalLink: View {
+    var url: String?
+
+    var body: some View {
+        if let url, url.hasPrefix("https://"), let u = URL(string: url) {
+            Link("元の画面", destination: u)
+        }
+    }
+}
+
+@MainActor
+struct NoticesPage: View {
+    @EnvironmentObject var model: Model
+
+    var body: some View {
+        Scroller {
+            if model.state.needsSetup && !model.demo {
+                Card {
+                    Text("受け取る場所を決めると動き始めます").font(.title3).bold()
+                    Text("Slack のチャンネル、GitHub のリポジトリ、Jira のプロジェクトなどを設定してください。書いた場所以外の出来事は使いません。")
+                    HStack {
+                        Button("設定を開く") { model.page = .settings }.buttonStyle(.borderedProminent)
+                        Button("見本で試す") { model.start(demo: true) }
+                    }
+                }
+            }
+            if model.state.notices.isEmpty {
+                Text("今のところ、知らせることはありません。").foregroundStyle(.secondary)
+            }
+            ForEach(model.state.notices) { n in
+                Card {
+                    Text(verbatim: "\(n.wfName)　\(n.place)　\(hm(n.created))").font(.callout).foregroundStyle(.secondary)
+                    Text(n.title).font(.headline).textSelection(.enabled)
+                    if !n.text.isEmpty { Text(n.text).textSelection(.enabled) }
+                    HStack {
+                        Button("対応した") { model.send("notice", NoticeArgs(id: n.id)) }
+                        OriginalLink(url: n.url)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+struct ReviewPage: View {
+    @EnvironmentObject var model: Model
+
+    var body: some View {
+        Scroller {
+            if model.review.isEmpty {
+                Text("確認するものはありません。").foregroundStyle(.secondary)
+            }
+            ForEach(model.review) { ReviewCard(run: $0) }
+        }
+    }
+}
+
+/// 外への書き込みを実行する前の確認。内容は直してから実行できる。
+@MainActor
+struct ReviewCard: View {
+    @EnvironmentObject var model: Model
+    var run: Run
+
+    private var text: Binding<String> {
+        Binding(get: { model.drafts[run.id] ?? run.pending ?? "" }, set: { model.drafts[run.id] = $0 })
+    }
+
+    var body: some View {
+        Card {
+            Text(run.pendingLabel ?? "").font(.headline)
+            Text(verbatim: "\(run.wfName)\(run.test ? "（試し実行）" : "")　\(run.title ?? "")")
+                .font(.callout).foregroundStyle(.secondary)
+            TextEditor(text: text)
+                .font(.body)
+                .frame(minHeight: 90, maxHeight: 300)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(6)
+                .background(Color(nsColor: .textBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .accessibilityLabel("内容: \(run.pendingLabel ?? "")")
+            if let note = run.note { Text(note).font(.callout).foregroundStyle(.secondary) }
+            if let error = run.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+            HStack {
+                Button("実行する") { act("approve") }.buttonStyle(.borderedProminent)
+                OriginalLink(url: run.url)
+                Spacer()
+                Button("取りやめる") { act("reject") }.buttonStyle(.borderless)
+            }
+        }
+    }
+
+    private func act(_ a: String) {
+        let id = run.id
+        model.send("run", RunArgs(id: id, act: a, text: a == "approve" ? text.wrappedValue : nil)) { r in
+            if r.ok { model.drafts[id] = nil }
+        }
+    }
+}
+
+@MainActor
+struct RunsPage: View {
+    @EnvironmentObject var model: Model
+
+    var body: some View {
+        Scroller {
+            if model.state.runs.isEmpty {
+                Text("まだ実行はありません。").foregroundStyle(.secondary)
+            }
+            ForEach(model.state.runs) { run in
+                Card {
+                    HStack {
+                        Text(verbatim: "\(hm(run.created))　\(run.wfName)\(run.test ? "（試し実行）" : "")").font(.headline)
+                        Spacer()
+                        Text(stateLabel(run.state)).foregroundStyle(run.state == "failed" ? Color.red : Color.primary)
+                    }
+                    if let title = run.title { Text(title).foregroundStyle(.secondary) }
+                    ForEach(Array(run.trail.enumerated()), id: \.offset) { n, t in
+                        Text(verbatim: "\(n + 1). \(t.label): \(t.note)").font(.callout).textSelection(.enabled)
+                    }
+                    if let note = run.note { Text(note).font(.callout).foregroundStyle(.secondary) }
+                    if let error = run.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+                    if run.state == "failed" {
+                        Button("もう一度") { model.send("run", RunArgs(id: run.id, act: "retry", text: nil)) }
+                    }
+                    if run.state == "waiting" { Button("確認待ちを開く") { model.page = .review } }
+                    if run.state == "queued" {
+                        Button("取りやめる") { model.send("run", RunArgs(id: run.id, act: "reject", text: nil)) }
+                    }
+                }
+            }
+            Text("受け取った出来事と動き").font(.headline).padding(.top, 10)
+            ForEach(model.state.log) { l in
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(hm(l.created)).monospacedDigit().foregroundStyle(.secondary)
+                    Text(l.text).foregroundStyle(l.kind == "error" ? Color.red : Color.primary).textSelection(.enabled)
+                }
+            }
+        }
+    }
+
+    private func stateLabel(_ s: String) -> String {
+        switch s {
+        case "queued": return "順番待ち"
+        case "running", "sending": return "実行中"
+        case "waiting": return "確認待ち"
+        case "done": return "完了"
+        case "stopped": return "途中で終了"
+        case "cancelled": return "取りやめ"
+        default: return "失敗"
+        }
+    }
+}
+
+// MARK: - ワークフロー
+
+func isWrite(_ s: Step) -> Bool { ["reply", "slack_post", "jira_transition"].contains(s.type) }
+
+func eventSymbol(_ key: String) -> String {
+    switch key {
+    case "slack.message": return "bubble.left"
+    case "github.notification": return "arrow.triangle.pull"
+    case "jira.updated": return "checklist"
+    case "jira.due": return "calendar.badge.clock"
+    case "confluence.mention": return "doc.text"
+    default: return "clock"
+    }
+}
+
+func stepSymbol(_ key: String) -> String {
+    switch key {
+    case "claude": return "sparkles"
+    case "notify": return "bell"
+    case "reply": return "arrowshape.turn.up.left"
+    case "slack_post": return "paperplane"
+    default: return "arrow.left.arrow.right"
+    }
+}
+
+/// きっかけと各ステップの中身を、短い言葉にする。
+@MainActor
+struct FlowWords {
+    var catalog: Catalog?
+
+    func event(_ key: String) -> String { catalog?.events.first { $0.key == key }?.label ?? key }
+    func step(_ key: String) -> String { catalog?.steps.first { $0.key == key }?.label ?? key }
+
+    func condition(_ t: Trigger) -> String {
+        if t.event == "schedule" { return "勤務日の \(t.time)" }
+        let kind = catalog?.events.first { $0.key == t.event }
+        let name: ([Pair]?, String) -> String = { list, key in list?.first { $0.key == key }?.value ?? key }
+        var parts: [String] = []
+        if !t.when.isEmpty { parts.append(t.when.map { name(kind?.when, $0) }.joined(separator: "・")) }
+        parts.append(t.places.isEmpty ? "設定したすべての場所" : t.places.map { name(kind?.places, $0) }.joined(separator: "・"))
+        if !t.contains.isEmpty { parts.append("「\(t.contains.joined(separator: "」「"))」を含む") }
+        return parts.joined(separator: "　／　")
+    }
+
+    func detail(_ s: Step) -> String {
+        let how = s.confirm ? "確認してから実行" : "自動で実行"
+        switch s.type {
+        case "claude":
+            let access = catalog?.access.first { $0.key == s.access }?.value ?? s.access
+            return "\(s.model)　／　\(access)" + (s.connectors.isEmpty ? "" : "　／　コネクタ: \(s.connectors)")
+        case "notify": return s.title.isEmpty ? String(s.text.prefix(40)) : s.title
+        case "jira_transition": return "「\(s.status)」へ　／　\(how)"
+        default: return "\(s.text.prefix(30))　／　\(how)"
+        }
+    }
+}
+
+/// ワークフローの流れを、上から下へ読める図にする。
+@MainActor
+struct FlowDiagram: View {
+    var w: Workflow
+    var words: FlowWords
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            row(symbol: eventSymbol(w.trigger.event), badge: "開始", title: words.event(w.trigger.event),
+                detail: words.condition(w.trigger), auto: false)
+            ForEach(Array(w.steps.enumerated()), id: \.offset) { n, s in
+                Image(systemName: "arrow.down").foregroundStyle(.secondary).padding(.leading, 22)
+                    .accessibilityLabel("次に")
+                row(symbol: stepSymbol(s.type), badge: "\(n + 1)", title: words.step(s.type),
+                    detail: words.detail(s), auto: isWrite(s) && !s.confirm)
+            }
+        }
+    }
+
+    private func row(symbol: String, badge: String, title: String, detail: String, auto: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(badge).font(.callout).bold().monospacedDigit().frame(width: 34, alignment: .leading)
+            Image(systemName: symbol).frame(width: 22)
+            Text(title).bold()
+            Text(detail).foregroundStyle(auto ? Color.orange : Color.secondary)
+        }
+        .padding(.vertical, 6)
+        .padding(.horizontal, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .textBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+@MainActor
+struct FlowsPage: View {
+    @EnvironmentObject var model: Model
+
+    var body: some View {
+        if let draft = Binding($model.editing), let catalog = model.catalog {
+            FlowEditor(w: draft, catalog: catalog)
+        } else {
+            list
+        }
+    }
+
+    private var list: some View {
+        let words = FlowWords(catalog: model.catalog)
+        return Scroller {
+            HStack {
+                Text("出来事が起きたときに何をするかを、上から順に決めます。").foregroundStyle(.secondary)
+                Spacer()
+                Button("新しく作る") { model.editing = model.catalog?.blank }.buttonStyle(.borderedProminent)
+            }
+            ForEach(model.state.workflows) { w in
+                Card {
+                    HStack {
+                        Toggle(w.name, isOn: Binding(get: { w.enabled },
+                                                     set: { model.send("wf_toggle", FlowIdArgs(id: w.id, on: $0)) }))
+                            .font(.headline)
+                        if !w.enabled { Text("停止中").foregroundStyle(.secondary) }
+                        Spacer()
+                        Button("試す") {
+                            model.send("wf_test", FlowIdArgs(id: w.id, on: nil))
+                            model.page = .runs
+                        }
+                        Button("編集") { model.editing = w }
+                    }
+                    FlowDiagram(w: w, words: words)
+                }
+            }
+            Text("ひな形から作る").font(.headline).padding(.top, 10)
+            ForEach(model.templates) { t in
+                Card {
+                    HStack {
+                        Text(t.name).font(.headline)
+                        Spacer()
+                        Button("これを元に作る") {
+                            var copy = t
+                            copy.id = ""
+                            copy.enabled = true
+                            model.editing = copy
+                        }
+                    }
+                    FlowDiagram(w: t, words: words)
+                }
+            }
+        }
+        .onAppear { model.loadMeta() }
+    }
+}
+
+/// 開始のきっかけ → ステップ1 → ステップ2 … を、上から順に組む画面。
+@MainActor
+struct FlowEditor: View {
+    @EnvironmentObject var model: Model
+    @Binding var w: Workflow
+    var catalog: Catalog
+    @State private var words = ""
+
+    private var event: Catalog.EventKind? { catalog.events.first { $0.key == w.trigger.event } }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Scroller {
+                TextField("ワークフローの名前", text: $w.name).font(.title3).textFieldStyle(.roundedBorder)
+                Toggle("有効にする", isOn: $w.enabled)
+                triggerCard
+                ForEach(w.steps.indices, id: \.self) { i in
+                    arrow
+                    stepCard(i)
+                }
+                arrow
+                addCard
+                Card {
+                    Text("動き方").font(.headline)
+                    Toggle("勤務時間外も動かす", isOn: $w.always)
+                    Stepper("1時間に\(w.maxPerHour)回まで（暴走を防ぐ上限）", value: $w.maxPerHour, in: 1...120)
+                }
+                Text(verbatim: "文面に差し込める言葉:　" + catalog.vars.map { "{{\($0.key)}} \($0.value)" }.joined(separator: "　"))
+                    .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            Divider()
+            HStack {
+                if !w.id.isEmpty {
+                    Button("削除") {
+                        model.send("wf_delete", FlowIdArgs(id: w.id, on: nil))
+                        model.editing = nil
+                    }
+                }
+                Spacer()
+                Button("やめる") { model.editing = nil }
+                Button("保存して試す") { save(test: true) }
+                Button("保存") { save(test: false) }.buttonStyle(.borderedProminent).keyboardShortcut("s")
+            }
+            .padding(14)
+        }
+        .onAppear { words = w.trigger.contains.joined(separator: "、") }
+    }
+
+    private var arrow: some View {
+        Image(systemName: "arrow.down").font(.title3).foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .center).accessibilityLabel("次に")
+    }
+
+    private func save(test: Bool) {
+        var out = w
+        out.trigger.contains = words.components(separatedBy: CharacterSet(charactersIn: ",、\n"))
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        model.saveFlow(out, thenTest: test)
+    }
+
+    private var triggerCard: some View {
+        Card(tinted: true) {
+            HStack {
+                Image(systemName: eventSymbol(w.trigger.event))
+                Text("開始のきっかけ").font(.headline)
+            }
+            Picker("何が起きたら", selection: $w.trigger.event) {
+                ForEach(catalog.events, id: \.key) { Text($0.label).tag($0.key) }
+            }
+            if w.trigger.event == "schedule" {
+                TextField("時刻（勤務日のみ）", text: $w.trigger.time, prompt: Text("09:00")).textFieldStyle(.roundedBorder)
+            } else {
+                if let places = event?.places, !places.isEmpty {
+                    choices("場所（選ばなければ、設定したすべて）", places, \.places)
+                }
+                if let kinds = event?.when, !kinds.isEmpty {
+                    choices("種類（選ばなければ、すべて）", kinds, \.when)
+                }
+                TextField("この言葉を含むときだけ（、区切り。空ならすべて）", text: $words).textFieldStyle(.roundedBorder)
+            }
+        }
+    }
+
+    private func choices(_ title: String, _ items: [Pair], _ path: WritableKeyPath<Trigger, [String]>) -> some View {
+        VStack(alignment: .leading) {
+            Text(title)
+            HStack {
+                ForEach(items, id: \.key) { item in
+                    Toggle(item.value, isOn: Binding(
+                        get: { w.trigger[keyPath: path].contains(item.key) },
+                        set: { on in
+                            var t = w.trigger
+                            t[keyPath: path].removeAll { $0 == item.key }
+                            if on { t[keyPath: path].append(item.key) }
+                            w.trigger = t
+                        })).toggleStyle(.button)
+                }
+            }
+        }
+    }
+
+    // 行を外した直後に古い行番号で読まれても落ちないようにする
+    private func f<T>(_ i: Int, _ path: WritableKeyPath<Step, T>, _ fallback: T) -> Binding<T> {
+        Binding(get: { w.steps.indices.contains(i) ? w.steps[i][keyPath: path] : fallback },
+                set: { if w.steps.indices.contains(i) { w.steps[i][keyPath: path] = $0 } })
+    }
+
+    private func stepCard(_ i: Int) -> some View {
+        let type = w.steps.indices.contains(i) ? w.steps[i].type : ""
+        let label = catalog.steps.first { $0.key == type }?.label ?? type
+        return Card {
+            HStack {
+                Text("\(i + 1)").font(.headline).monospacedDigit()
+                Image(systemName: stepSymbol(type))
+                Text(label).font(.headline)
+                Spacer()
+                Button("上へ") { move(i, -1) }.disabled(i == 0)
+                Button("下へ") { move(i, 1) }.disabled(i >= w.steps.count - 1)
+                Button("外す") { if w.steps.indices.contains(i) { w.steps.remove(at: i) } }
+            }
+            if type == "claude" { claudeFields(i) }
+            if type == "notify" {
+                TextField("題名", text: f(i, \.title, "")).textFieldStyle(.roundedBorder)
+                TextField("本文", text: f(i, \.text, ""), axis: .vertical).textFieldStyle(.roundedBorder)
+                Toggle("Mac の通知も出す", isOn: f(i, \.alert, true))
+            }
+            if type == "reply" {
+                TextField("送る文面", text: f(i, \.text, ""), axis: .vertical).textFieldStyle(.roundedBorder)
+            }
+            if type == "slack_post" {
+                Picker("投稿先", selection: f(i, \.channel, "")) {
+                    Text("選んでください").tag("")
+                    ForEach(catalog.channels, id: \.key) { Text($0.value).tag($0.key) }
+                }
+                TextField("送る文面", text: f(i, \.text, ""), axis: .vertical).textFieldStyle(.roundedBorder)
+            }
+            if type == "jira_transition" {
+                TextField("変更後の状態名", text: f(i, \.status, ""), prompt: Text("例: 進行中")).textFieldStyle(.roundedBorder)
+            }
+            if ["reply", "slack_post", "jira_transition"].contains(type) {
+                Toggle("実行前に確認する（オフにすると自動で実行）", isOn: f(i, \.confirm, true))
+            }
+        }
+    }
+
+    private func claudeFields(_ i: Int) -> some View {
+        let access = f(i, \.access, "text")
+        let chosen = f(i, \.model, "haiku")
+        let models = ["haiku", "sonnet", "opus"] + (["haiku", "sonnet", "opus"].contains(chosen.wrappedValue) ? [] : [chosen.wrappedValue])
+        return Group {
+            TextField("Claude への依頼", text: f(i, \.prompt, ""), axis: .vertical).textFieldStyle(.roundedBorder)
+            Picker("モデル", selection: chosen) {
+                ForEach(models, id: \.self) { Text($0).tag($0) }
+            }
+            Picker("権限", selection: access) {
+                ForEach(catalog.access, id: \.key) { Text($0.value).tag($0.key) }
+            }
+            if access.wrappedValue != "text" {
+                Picker("フォルダ", selection: f(i, \.folder, "")) {
+                    Text("選んでください").tag("")
+                    ForEach(catalog.folders, id: \.self) { Text($0).tag($0) }
+                }
+            }
+            TextField("使わせるコネクタ（空なら使わせない）", text: f(i, \.connectors, ""),
+                      prompt: Text("Claude Code の /mcp に出る名前を、区切りで")).textFieldStyle(.roundedBorder)
+            if access.wrappedValue == "edit" || !f(i, \.connectors, "").wrappedValue.isEmpty {
+                Text("届いた文章に細工があると、Claude がこの権限で意図しない操作をするおそれがあります。信頼できる場所の出来事にだけ使ってください。")
+                    .font(.callout).foregroundStyle(.red)
+            }
+            Toggle("Claude が「対応は不要」と判断したら、ここで止める", isOn: f(i, \.stopIfUnneeded, false))
+        }
+    }
+
+    private func move(_ i: Int, _ by: Int) {
+        guard w.steps.indices.contains(i), w.steps.indices.contains(i + by) else { return }
+        w.steps.swapAt(i, i + by)
+    }
+
+    private var addCard: some View {
+        Card {
+            Text("ステップを追加").font(.headline)
+            HStack {
+                ForEach(catalog.steps.filter { event?.steps.contains($0.key) ?? true }, id: \.key) { kind in
+                    Button("＋ " + kind.label) { w.steps.append(kind.blank) }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 設定
+
+@MainActor
+struct SettingsPage: View {
+    @EnvironmentObject var model: Model
+    @State private var config: Config?
+    @State private var saved: [String: Bool] = [:]
+    @State private var secrets: [String: String] = [:]
+    @State private var projects = ""
+    @State private var spaces = ""
+    @State private var repos = ""
+    @State private var checks: [Check] = []
+    @State private var working = false
+    @State private var login = SMAppService.mainApp.status == .enabled
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let binding = Binding($config) {
+                form(binding)
+            } else {
+                Text("読み込んでいます").padding(24)
+                Spacer()
+            }
+            Divider()
+            HStack {
+                if working { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Claude を試しに呼ぶ") { check("claude_test") }
+                Button("接続を確認") { check() }
+                Button("保存") { save() }.buttonStyle(.borderedProminent).keyboardShortcut("s")
+            }
+            .disabled(working || config == nil)
+            .padding(14)
+        }
+        .onAppear { load() }
+        .onChange(of: model.demo) { _ in load() }
+    }
+
+    private func form(_ c: Binding<Config>) -> some View {
+        Form {
+            if !checks.isEmpty {
+                Section("接続の確認") {
+                    ForEach(checks, id: \.text) { x in
+                        Label(x.text, systemImage: x.ok ? "checkmark.circle" : "xmark.circle")
+                            .foregroundStyle(x.ok ? Color.primary : Color.red)
+                    }
+                }
+            }
+            slackSection(c)
+            githubSection(c)
+            atlassianSection(c)
+            timeSection(c)
+            claudeSection(c)
+            folderSection(c)
+        }
+        .formStyle(.grouped)
+    }
+
+    private func slackSection(_ c: Binding<Config>) -> some View {
+        Section("Slack") {
+            secret("User OAuth Token（xoxp-）", "slack")
+            secret("App-Level Token（xapp-）", "slack_app")
+            Text("受け取るチャンネル")
+            pairs(c.slack.channels, key: "C0123ABCD", value: "表示名")
+        }
+    }
+
+    private func githubSection(_ c: Binding<Config>) -> some View {
+        Section("GitHub") {
+            secret("Personal access token（classic、ghp_）", "github")
+            TextField("受け取るリポジトリ（、区切り）", text: $repos, prompt: Text("会社名/リポジトリ名"))
+        }
+    }
+
+    private func atlassianSection(_ c: Binding<Config>) -> some View {
+        Section("Jira・Confluence") {
+            TextField("サイト", text: c.atlassian.site, prompt: Text("https://会社名.atlassian.net"))
+            TextField("ログイン用メール", text: c.atlassian.email)
+            secret("API トークン", "atlassian")
+            TextField("Jira のプロジェクトキー（、区切り）", text: $projects)
+            TextField("Confluence のスペースキー（、区切り）", text: $spaces)
+            Stepper("期限の\(c.wrappedValue.atlassian.dueWithinDays)日前から出来事にする", value: c.atlassian.dueWithinDays, in: 0...14)
+        }
+    }
+
+    private func timeSection(_ c: Binding<Config>) -> some View {
+        Section("動く時間") {
+            TextField("開始", text: c.workHours[0])
+            TextField("終了", text: c.workHours[1])
+            HStack {
+                Text("曜日")
+                Spacer()
+                ForEach(Array(["月", "火", "水", "木", "金", "土", "日"].enumerated()), id: \.offset) { i, name in
+                    Toggle(name, isOn: Binding(
+                        get: { c.wrappedValue.workdays.contains(i) },
+                        set: { on in
+                            c.wrappedValue.workdays.removeAll { $0 == i }
+                            if on { c.wrappedValue.workdays.append(i) }
+                        })).toggleStyle(.button)
+                }
+            }
+            Toggle("電源につないでいる間は、Mac をスリープさせない", isOn: c.keepAwake)
+            Text("画面は消えますが、裏で動き続けます。バッテリー駆動中と、電源を切ったときは動きません。")
+                .font(.callout).foregroundStyle(.secondary)
+            Toggle("Mac の通知を出す", isOn: c.notify)
+            Toggle("ログイン時に起動する", isOn: Binding(get: { login }, set: { setLogin($0) }))
+            Stepper("本文を\(c.wrappedValue.retentionDays)日で消す", value: c.retentionDays, in: 1...90)
+        }
+    }
+
+    private func claudeSection(_ c: Binding<Config>) -> some View {
+        Section("Claude と費用（ドル、目安額）") {
+            TextField("あなたの役割", text: c.aboutMe, prompt: Text("例: 決済チームの開発リーダー"), axis: .vertical)
+            TextField("1日の上限", value: c.budget.dailyUsd, format: .number)
+            TextField("1か月の上限", value: c.budget.monthlyUsd, format: .number)
+            TextField("1回の上限（文字を読むだけ）", value: c.budget.callUsd, format: .number)
+            TextField("1回の上限（フォルダやコネクタを使う）", value: c.budget.toolCallUsd, format: .number)
+            TextField("claude の場所", text: c.claudePath)
+        }
+    }
+
+    private func folderSection(_ c: Binding<Config>) -> some View {
+        Section("Claude に使わせてよいフォルダ") {
+            pairs(c.workFolders, key: "名前", value: "場所")
+            Button("フォルダを選んで追加…") { chooseFolder(c.workFolders) }
+        }
+    }
+
+    private func secret(_ label: String, _ name: String) -> some View {
+        SecureField(label, text: Binding(get: { secrets[name] ?? "" }, set: { secrets[name] = $0 }),
+                    prompt: Text(saved[name] == true ? "登録済み（変えるときだけ入力）" : "未登録"))
+    }
+
+    private func pairs(_ rows: Binding<[Pair]>, key: String, value: String) -> some View {
+        VStack(alignment: .leading) {
+            ForEach(rows.wrappedValue.indices, id: \.self) { i in
+                HStack {
+                    TextField(key, text: cell(rows, i, \.key), prompt: Text(key)).labelsHidden()
+                    TextField(value, text: cell(rows, i, \.value), prompt: Text(value)).labelsHidden()
+                    Button("外す") { if rows.wrappedValue.indices.contains(i) { rows.wrappedValue.remove(at: i) } }
+                }
+            }
+            Button("行を追加") { rows.wrappedValue.append(Pair()) }
+        }
+    }
+
+    private func cell(_ rows: Binding<[Pair]>, _ i: Int, _ path: WritableKeyPath<Pair, String>) -> Binding<String> {
+        Binding(
+            get: { rows.wrappedValue.indices.contains(i) ? rows.wrappedValue[i][keyPath: path] : "" },
+            set: { if rows.wrappedValue.indices.contains(i) { rows.wrappedValue[i][keyPath: path] = $0 } })
+    }
+
+    private func split(_ s: String) -> [String] {
+        s.components(separatedBy: CharacterSet(charactersIn: ",、\n"))
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    private func load() {
+        checks = []
+        model.send("config_get", NoArgs()) { r in
+            guard let c = r.config else { return }
+            config = c
+            saved = r.saved ?? [:]
+            secrets = [:]
+            projects = c.atlassian.jiraProjects.joined(separator: "、")
+            spaces = c.atlassian.confluenceSpaces.joined(separator: "、")
+            repos = c.github.repos.joined(separator: "、")
+        }
+    }
+
+    private func save() {
+        guard var c = config else { return }
+        c.atlassian.jiraProjects = split(projects)
+        c.atlassian.confluenceSpaces = split(spaces)
+        c.github.repos = split(repos)
+        working = true
+        model.send("config_save", SaveArgs(config: c, secrets: secrets)) { r in
+            working = false
+            if r.ok {
+                load()
+                check()
+                model.loadMeta()
+            }
+        }
+    }
+
+    private func check(_ op: String = "check") {
+        working = true
+        model.send(op, NoArgs()) { r in
+            working = false
+            checks = r.checks ?? []
+        }
+    }
+
+    private func setLogin(_ on: Bool) {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        } catch {
+            model.message = "ログイン時の起動を変更できません: \(error.localizedDescription)"
+        }
+        login = SMAppService.mainApp.status == .enabled
+    }
+
+    private func chooseFolder(_ rows: Binding<[Pair]>) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            rows.wrappedValue.append(Pair(key: url.lastPathComponent, value: url.path))
+        }
+    }
+}

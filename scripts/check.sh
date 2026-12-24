@@ -1,0 +1,25 @@
+#!/bin/bash
+# 変更を出す前に通すチェック。CI も同じものを実行する。
+#   bash scripts/check.sh        … lint とテスト（どこでも動く）
+#   bash scripts/check.sh mac    … 加えて、Mac でのビルドと、画面と裏側の会話の確認
+set -euo pipefail
+cd "$(dirname "$0")/.."
+PY="${PYTHON:-python3}"
+
+echo "== lint"
+"$PY" -m ruff check .
+
+echo "== テスト"
+"$PY" -W error::SyntaxWarning -m unittest discover -s tests
+
+echo "== 仕様書が作れること"
+"$PY" docs/spec/build.py "${TMPDIR:-/tmp}/andoon-spec.html"
+
+if [ "${1:-}" = mac ]; then
+  echo "== Mac アプリのビルド"
+  BUILD_ONLY=1 bash build.sh
+  echo "== 画面と裏側の会話（見本データ）"
+  xcrun swiftc -swift-version 5 -o build/bridge macos/Backend.swift tests/bridge/main.swift
+  build/bridge /usr/bin/python3 "$PWD"
+fi
+echo "すべて通りました"

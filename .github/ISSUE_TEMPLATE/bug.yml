@@ -1,0 +1,15 @@
+name: 不具合
+description: 動かない、表示がおかしい、エラーが出た
+labels: ["claude"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 起きたこと
+      description: エラーの表示や ~/Library/Logs/Andoon/error.log の内容をそのまま貼ってください（トークンは消して）
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: そのとき行った操作

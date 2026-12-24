@@ -1,0 +1,322 @@
+import Foundation
+
+// 裏側（Python）とやりとりするデータと、その通り道。画面には依存しない。
+
+struct AppState: Decodable, Equatable {
+    var paused = false
+    var working = true
+    var busy: String?
+    var hours: [String] = []
+    var needsSetup = false
+    var live = "off"
+    var liveError: String?
+    var errors: [String] = []
+    var notices: [Notice] = []
+    var runs: [Run] = []
+    var workflows: [Workflow] = []
+    var spent = Spent()
+    var scope: [Scope] = []
+    var log: [LogLine] = []
+}
+
+struct Notice: Decodable, Equatable, Identifiable {
+    var id: Int
+    var wfName: String
+    var title: String
+    var text: String
+    var url: String
+    var place: String
+    var created: Double
+}
+
+/// ワークフロー1回分の実行。state が waiting のものが「確認待ち」。
+struct Run: Decodable, Equatable, Identifiable {
+    struct Trail: Decodable, Equatable {
+        var label: String
+        var note: String
+    }
+    var id: Int
+    var wfName: String
+    var title: String?
+    var state: String
+    var trail: [Trail]
+    var pending: String?
+    var pendingLabel: String?
+    var note: String?
+    var error: String?
+    var test: Bool
+    var created: Double
+    var url: String?
+    var place: String?
+}
+
+struct Pair: Codable, Equatable {
+    var key = ""
+    var value = ""
+}
+
+struct Workflow: Codable, Equatable, Identifiable {
+    var id: String
+    var name: String
+    var enabled: Bool
+    var always: Bool
+    var maxPerHour: Int
+    var trigger: Trigger
+    var steps: [Step]
+}
+
+struct Trigger: Codable, Equatable {
+    var event: String
+    var places: [String]
+    var when: [String]
+    var contains: [String]
+    var time: String
+}
+
+struct Step: Codable, Equatable {
+    var type: String
+    var title: String
+    var text: String
+    var prompt: String
+    var access: String
+    var folder: String
+    var model: String
+    var connectors: String
+    var stopIfUnneeded: Bool
+    var alert: Bool
+    var channel: String
+    var status: String
+    var confirm: Bool
+}
+
+/// 編集画面に並べる選択肢。裏側が設定から作る。
+struct Catalog: Decodable, Equatable {
+    struct EventKind: Decodable, Equatable {
+        var key: String
+        var label: String
+        var when: [Pair]
+        var places: [Pair]
+        var steps: [String]
+    }
+    struct StepKind: Decodable, Equatable {
+        var key: String
+        var label: String
+        var blank: Step
+    }
+    var events: [EventKind]
+    var steps: [StepKind]
+    var access: [Pair]
+    var vars: [Pair]
+    var folders: [String]
+    var channels: [Pair]
+    var blank: Workflow
+}
+
+struct Spent: Decodable, Equatable {
+    var day = 0.0
+    var month = 0.0
+    var dayCap = 1.0
+    var monthCap = 15.0
+}
+
+struct Scope: Decodable, Equatable {
+    var name: String
+    var places: [String]
+}
+
+struct LogLine: Decodable, Equatable, Identifiable {
+    var id: Int
+    var created: Double
+    var kind: String
+    var text: String
+}
+
+struct Config: Codable, Equatable {
+    struct Budget: Codable, Equatable {
+        var dailyUsd: Double
+        var monthlyUsd: Double
+        var callUsd: Double
+        var toolCallUsd: Double
+    }
+    struct Slack: Codable, Equatable {
+        var enabled: Bool
+        var channels: [Pair]
+    }
+    struct Atlassian: Codable, Equatable {
+        var enabled: Bool
+        var site: String
+        var email: String
+        var jiraProjects: [String]
+        var confluenceSpaces: [String]
+        var dueWithinDays: Int
+    }
+    struct GitHub: Codable, Equatable {
+        var enabled: Bool
+        var repos: [String]
+    }
+    var aboutMe: String
+    var watchSeconds: Int
+    var gatherSeconds: Int
+    var workHours: [String]
+    var workdays: [Int]
+    var notify: Bool
+    var keepAwake: Bool
+    var retentionDays: Int
+    var claudePath: String
+    var budget: Budget
+    var slack: Slack
+    var atlassian: Atlassian
+    var github: GitHub
+    var workFolders: [Pair]
+}
+
+struct Check: Decodable, Equatable {
+    var ok: Bool
+    var text: String
+}
+
+struct Reply: Decodable {
+    var ok: Bool
+    var error: String?
+    var config: Config?
+    var saved: [String: Bool]?
+    var checks: [Check]?
+    var catalog: Catalog?
+    var templates: [Workflow]?
+    var workflow: Workflow?
+}
+
+struct Command<Args: Encodable>: Encodable {
+    var id: Int
+    var op: String
+    var args: Args
+}
+
+struct NoArgs: Encodable {}
+struct PauseArgs: Encodable { var on: Bool }
+struct NoticeArgs: Encodable { var id: Int }
+struct RunArgs: Encodable { var id: Int; var act: String; var text: String? }
+struct FlowArgs: Encodable { var workflow: Workflow }
+struct FlowIdArgs: Encodable { var id: String; var on: Bool? }
+struct SaveArgs: Encodable { var config: Config; var secrets: [String: String] }
+
+/// Python を子プロセスとして動かし、1行1件の JSON で会話する。呼び出しも通知もメインスレッドで行う。
+final class Backend {
+    var onState: ((AppState) -> Void)?
+    var onNotify: ((String, String, String) -> Void)?
+    var onEnd: ((String?) -> Void)?
+
+    private struct Head: Decodable {
+        var id: Int?
+        var event: String?
+        var title: String?
+        var text: String?
+        var page: String?
+    }
+    private struct StateLine: Decodable { var state: AppState }
+
+    private let process = Process()
+    private let input = Pipe()
+    private let output = Pipe()
+    private var buffer = Data()
+    private var waiting: [Int: (Reply) -> Void] = [:]
+    private var nextID = 1
+    private var fatal: String?
+    private var stopped = false
+    private let encoder: JSONEncoder
+    private let decoder: JSONDecoder
+
+    init() {
+        encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+    }
+
+    func start(python: String, code: String, demo: Bool, log: String?) throws {
+        process.executableURL = URL(fileURLWithPath: python)
+        process.arguments = ["-B", "-m", "andoon"] + (demo ? ["--demo"] : [])
+        process.currentDirectoryURL = URL(fileURLWithPath: code)
+        var env = ProcessInfo.processInfo.environment
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUTF8"] = "1"
+        process.environment = env
+        process.standardInput = input
+        process.standardOutput = output
+        if let log {
+            FileManager.default.createFile(atPath: log, contents: nil, attributes: [.posixPermissions: 0o600])
+            process.standardError = FileHandle(forWritingAtPath: log) ?? FileHandle.nullDevice
+        }
+        output.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil }
+            DispatchQueue.main.async { self?.receive(data) }
+        }
+        process.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async { self?.ended() }
+        }
+        try process.run()
+    }
+
+    func stop() {
+        stopped = true
+        try? input.fileHandleForWriting.close()
+    }
+
+    func send<A: Encodable>(_ op: String, _ args: A, done: @escaping (Reply) -> Void = { _ in }) {
+        let id = nextID
+        nextID += 1
+        waiting[id] = done
+        do {
+            var line = try encoder.encode(Command(id: id, op: op, args: args))
+            line.append(0x0A)
+            try input.fileHandleForWriting.write(contentsOf: line)
+        } catch {
+            waiting[id] = nil
+            done(Reply(ok: false, error: "裏側に伝えられませんでした"))
+        }
+    }
+
+    private func receive(_ data: Data) {
+        buffer.append(data)
+        while let end = buffer.firstIndex(of: 0x0A) {
+            let line = Data(buffer[buffer.startIndex..<end])
+            buffer = Data(buffer[buffer.index(after: end)...])
+            handle(line)
+        }
+    }
+
+    private func handle(_ line: Data) {
+        guard let head = try? decoder.decode(Head.self, from: line) else { return }
+        if let id = head.id {
+            let done = waiting.removeValue(forKey: id)
+            do {
+                done?(try decoder.decode(Reply.self, from: line))
+            } catch {
+                done?(Reply(ok: false, error: "応答を読めませんでした: \(error)"))
+            }
+            return
+        }
+        switch head.event {
+        case "state":
+            do {
+                onState?(try decoder.decode(StateLine.self, from: line).state)
+            } catch {
+                fatal = "状態を読めませんでした: \(error)"
+                onEnd?(fatal)
+            }
+        case "notify":
+            onNotify?(head.title ?? "", head.text ?? "", head.page ?? "notices")
+        case "fatal":
+            fatal = head.text
+        default:
+            break
+        }
+    }
+
+    private func ended() {
+        for done in waiting.values { done(Reply(ok: false, error: "裏側が止まりました")) }
+        waiting = [:]
+        if !stopped { onEnd?(fatal ?? "裏側が止まりました") }
+    }
+}

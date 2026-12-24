@@ -1,0 +1,16 @@
+name: 要望・気づいたこと
+description: こうしてほしい、ここが分かりにくい、など
+labels: ["claude"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: どうしてほしいか
+      description: 画面のスクリーンショットがあれば貼ってください
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: どうなっていれば完了か
+      description: 分かる範囲で。空でも構いません
