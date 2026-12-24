@@ -86,7 +86,10 @@ jobs:
           path: pr
           ref: ${{ github.event.pull_request.head.sha }}
       # コードから作る部分（README の「生成」の目印の中）がずれていたら、マージの前に直して PR に積む。
-      # GITHUB_TOKEN での push は CI を起こさないので、ここで直してもチェックのやり直しにはならない
+      # GITHUB_TOKEN でのこの push は、`push` で動く実行は作らないが、`pull_request` の実行を1本作る
+      # （actor は github-actions[bot]）。GitHub の文書では、書き込み権限のある人が承認するまで走らない実行で、
+      # PR #40 で見たときもジョブは1本も動かなかった。なので、ここで直してもチェックのやり直しにはならない。
+      # マージでブランチが消えると、その実行はジョブ 0 本の failure として一覧に残る（CI が落ちたのではない）
       - name: ドキュメントの生成部分をコードに合わせる
         shell: bash
         working-directory: pr
@@ -113,6 +116,7 @@ jobs:
         run: |
           # マージするのは、CI が確かめたコミット（と、上で積んだドキュメントの直し）に限る。
           # push の直後は GitHub がマージできるかを計算し直しているので、少し待ってやり直す
+          # （PR #40 では、1回目が「Base branch was modified」で失敗し、やり直しで通った）
           head=$(git -C pr rev-parse HEAD)
           for try in 1 2 3 4 5 6; do
             gh pr merge --squash --delete-branch --match-head-commit "$head" "$PR" && break
