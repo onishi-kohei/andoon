@@ -57,6 +57,58 @@ class ClosingIssuesTest(unittest.TestCase):
         body = "Closes #14\n`$(rm -rf /)` \"; echo 'x' && fixes #2; exit 1 #\n"
         self.assertEqual(closing_issues(body), [14, 2])
 
+    def test_インラインコードの中の言葉は拾わない(self):
+        # PR #15 で起きた形: 説明の例として書いた言葉で、関係のない Issue が閉じた
+        body = "Closes #14\n\n## 確かめられなかったこと\n- `Closes #6, #7` のような書き方は、1つめだけを拾う。"
+        self.assertEqual(closing_issues(body), [14])
+
+    def test_バッククォートを重ねたインラインコードや_行をまたぐものの中も拾わない(self):
+        self.assertEqual(closing_issues("例: `` ` の入った Fixes #6 の例`` です。"), [])
+        self.assertEqual(closing_issues("例: `resolves\n#6 closes #7\nという形` です。"), [])
+
+    def test_コードブロックの中の言葉は拾わない(self):
+        for fence in ["```", "~~~", "````", "```text"]:
+            with self.subTest(fence=fence):
+                close = fence.rstrip("tex")
+                body = "Closes #14\n\n%s\nCloses #6\nfixes #7\n%s\n" % (fence, close)
+                self.assertEqual(closing_issues(body), [14])
+
+    def test_コードブロックは_字下げや空行や別の記号の行があっても_閉じる行まで続く(self):
+        body = "  ```\nCloses #6\n\n~~~\nFixes #7 `\n  ```\nResolves #8\n"
+        self.assertEqual(closing_issues(body), [8])
+
+    def test_コードブロックは_開く行より短い記号の行では閉じない(self):
+        self.assertEqual(closing_issues("````\n```\nCloses #6\n```\nFixes #7\n````\nResolves #8\n"), [8])
+
+    def test_コードブロックは_記号のあとに文字が続く行では閉じない(self):
+        self.assertEqual(closing_issues("```\nCloses #6\n```text\nFixes #7\n```\nResolves #8\n"), [8])
+
+    def test_1行に収まる_3つ重ねのバッククォートは_インラインコードとして扱う(self):
+        # コードブロックの始まりと取り違えると、そのあとの地の文の言葉まで拾わなくなる
+        self.assertEqual(closing_issues("```Closes #6``` は例。\n\nFixes #7\n"), [7])
+
+    def test_閉じていないコードブロックは_本文の終わりまで拾わない(self):
+        self.assertEqual(closing_issues("Closes #14\n\n```\nCloses #6\n"), [14])
+
+    def test_改行が_CRLF_でも_コードの書式の中は拾わない(self):
+        body = "Closes #14\r\n\r\n```\r\nCloses #6\r\n```\r\n`Fixes #7` と Resolves #8\r\n"
+        self.assertEqual(closing_issues(body), [14, 8])
+
+    def test_コードの書式の前後にある地の文の言葉は_これまでどおり拾う(self):
+        body = (
+            "Closes #14\n`scripts/check.sh` を直した。Fixes #3 も。\n\n"
+            "```\nbash scripts/check.sh\n```\nResolves: #21\n\n"
+            "~~~\npython3 -m unittest\n~~~\nclosed #9 と `x` の後ろの fix #10\n"
+        )
+        self.assertEqual(closing_issues(body), [14, 3, 21, 9, 10])
+
+    def test_対にならないバッククォートは_コードの書式にしない(self):
+        # 片方だけのバッククォートで、そのあとの言葉がすべて無視されると、閉じるはずの Issue が残る
+        self.assertEqual(closing_issues("ここに ` が1つ。Closes #14"), [14])
+        self.assertEqual(closing_issues("`` と ` は数が合わない。Closes #14"), [14])
+        self.assertEqual(closing_issues("段落1に ` が1つ。\n\nCloses #14 と ` がもう1つ。"), [14])
+        self.assertEqual(closing_issues("ここに ` が1つ。\n\n`Closes #6` は例。Fixes #14"), [14])
+
     def test_コマンドとして_標準入力の本文から1行に1つずつ出す(self):
         done = subprocess.run(
             [sys.executable, os.path.join(SCRIPTS, "closing_issues.py")],
