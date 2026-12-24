@@ -58,6 +58,8 @@ SETTINGS = [
 SETTINGS_ELSEWHERE = ['gather_seconds', 'watch_seconds', 'slack.enabled', 'atlassian.enabled', 'github.enabled', 'about_me', 'claude_path']
 
 EVENTS, STEPS, ACCESS, TEMPLATES = D.events(), D.steps(), D.access(), D.templates()
+# 検証状況に載せる件数。手で書くと変更のたびに古くなるので、実際のシナリオとテストから数える
+CHECKS = D.checks()
 D.require_same('きっかけの補足（docs/spec/build.py の EVENT_NOTE）', [e['key'] for e in EVENTS], EVENT_NOTE)
 D.require_same('やることの説明（docs/spec/build.py の STEP_NOTE）', [x['key'] for x in STEPS], STEP_NOTE)
 D.require_same('権限の説明（docs/spec/build.py の ACCESS_NOTE）', [a['key'] for a in ACCESS], ACCESS_NOTE)
@@ -218,9 +220,9 @@ sec('errors', '異常時', '失敗は画面に出し、書き込みはやり直�
 sec('limits', '制約と検証', '使う前に、Macでの動作確認と社内の了承が要る',
  h('検証状況'),
  table(['対象','状況'],[
-  ['裏側の動作','自動テスト33件が通過（Python 3.9と3.13）'],
+  ['裏側の動作','シナリオ%d件とテスト%d件を、変更のたびにCIが実行する（Python %sと、Macに付属の `/usr/bin/python3`）。シナリオのうち画面の操作の%d件は、MacのCIでだけ動く' % (CHECKS['scenarios'], CHECKS['tests'], '、'.join(D.ci_pythons()), CHECKS['mac'])],
   ['画面と裏側の会話','見本データで、受信、自動の返信、確認待ちの実行、ワークフローの保存と試し実行まで確認'],
-  ['Macでのビルドと画面表示','未確認（画面のコードは型の検査のみ）'],
+  ['Macでのビルドと画面表示','CIのMacで、変更のたびに、ビルド、見本データでの起動と各画面が開くこと、編集画面の操作（上の%d件）を確認。利用者のMacでの動作は確かめていない' % CHECKS['mac']],
   ['Claude Codeの実際の呼び出し','未確認。権限とコネクタの指定は公式ドキュメントに沿って組んだが、実行して確かめていない。利用者のMacでは、設定の「Claudeを試しに呼ぶ」で確かめられる'],
   ['実際のSlack・GitHub・Atlassianとの接続','未確認']]),
  h('仕様上の制約'),

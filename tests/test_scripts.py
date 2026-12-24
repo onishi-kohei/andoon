@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -257,6 +258,69 @@ class SpecBuildTest(unittest.TestCase):
                 self.assertIn("DocError", err)
                 self.assertIn(word, err)
                 self.assertEqual(html, "")
+
+    def test_検証状況の件数は_数えた結果から作る(self):
+        code, err, html = self.build()
+        self.assertEqual(code, 0, err)
+        c = docdata.checks()
+        self.assertIn("シナリオ%d件とテスト%d件" % (c["scenarios"], c["tests"]), html)
+        self.assertIn("%d件は、MacのCIでだけ動く" % c["mac"], html)
+        self.assertNotIn("33件", html)
+
+    def test_検証状況の_Python_の版は_CI_の設定から作る(self):
+        code, err, html = self.build()
+        self.assertEqual(code, 0, err)
+        self.assertIn("Python %s" % "、".join(docdata.ci_pythons()), html)
+
+
+class ChecksCountTest(unittest.TestCase):
+    """仕様書に載せるシナリオとテストの件数。手で書かず、数えたものを載せる。"""
+
+    def test_数えた件数は_実際に実行した件数と同じ(self):
+        # 下で同じテスト一式をもう一度動かす。その中でさらに動かして終わらなくなるのを防ぐ
+        if os.environ.get("ANDOON_COUNTING"):
+            self.skipTest("件数を確かめるための実行の中なので、重ねて動かしません")
+        env = dict(os.environ, ANDOON_COUNTING="1")
+        env.pop("ANDOON_APP", None)  # @mac のシナリオが飛ばされる数も確かめるため、どこでも同じ条件にする
+        done = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", HERE],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        out = done.stderr.decode()
+        ran = re.search(r"Ran (\d+) tests", out)
+        self.assertTrue(ran, out)
+        c = docdata.checks()
+        self.assertEqual(c["scenarios"] + c["tests"], int(ran.group(1)))
+        # 飛ばされるのは、@mac のシナリオと、このテスト自身
+        skipped = re.search(r"skipped=(\d+)", out)
+        self.assertTrue(skipped, out)
+        self.assertEqual(c["mac"] + 1, int(skipped.group(1)))
+
+    def test_シナリオの件数は_features_のシナリオの数(self):
+        c = docdata.checks()
+        n = mac = 0
+        for name in os.listdir(os.path.join(HERE, "..", "features")):
+            with open(os.path.join(HERE, "..", "features", name), encoding="utf-8") as f:
+                lines = [x.strip() for x in f]
+            n += sum(x.startswith("シナリオ:") for x in lines)
+            mac += sum(x == "@mac" for x in lines)
+        self.assertEqual((c["scenarios"], c["mac"]), (n, mac))
+        self.assertGreater(c["tests"], 0)
+
+    def test_読み込めないテストがあれば_止まる(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "test_broken.py"), "w", encoding="utf-8") as f:
+                f.write("import no_such_module_andoon\n")
+            with self.assertRaisesRegex(docdata.DocError, "test_broken"):
+                docdata.checks(tests=d)
+
+    def test_CI_の_Python_の版を_設定から読む(self):
+        self.assertEqual(docdata.ci_pythons('        python: ["3.10", "3.13"]  # 説明\n'), ["3.10", "3.13"])
+        self.assertEqual(docdata.ci_pythons(), docdata.ci_pythons(open(
+            os.path.join(HERE, "..", ".github", "workflows", "ci.yml"), encoding="utf-8").read()))
+        self.assertTrue(docdata.ci_pythons())
+
+    def test_CI_の設定に版が見つからなければ_止まる(self):
+        with self.assertRaisesRegex(docdata.DocError, "Python"):
+            docdata.ci_pythons("jobs:\n  python:\n    runs-on: ubuntu-latest\n")
 
 
 if __name__ == "__main__":
