@@ -690,13 +690,22 @@ struct FlowDiagram: View {
     }
 }
 
+/// 中身があるときだけ出す画面に、Optional の状態を渡すための Binding。
+/// Binding($optional) の強制アンラップは使わない。nil にした直後、画面が消える前の再描画で nil を読んで落ちるため。
+@MainActor
+func present<T>(_ source: Binding<T?>, or fallback: T) -> Binding<T> {
+    Binding(get: { source.wrappedValue ?? fallback },
+            // 閉じたあとに遅れて届いた書き込みで、画面を開き直さない
+            set: { if source.wrappedValue != nil { source.wrappedValue = $0 } })
+}
+
 @MainActor
 struct FlowsPage: View {
     @EnvironmentObject var model: Model
 
     var body: some View {
-        if let draft = Binding($model.editing), let catalog = model.catalog {
-            FlowEditor(w: draft, catalog: catalog)
+        if let editing = model.editing, let catalog = model.catalog {
+            FlowEditor(w: present($model.editing, or: editing), catalog: catalog)
         } else {
             list
         }
@@ -955,8 +964,8 @@ struct SettingsPage: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let binding = Binding($config) {
-                form(binding)
+            if let loaded = config {
+                form(present($config, or: loaded))
             } else {
                 Text("読み込んでいます").padding(24)
                 Spacer()
