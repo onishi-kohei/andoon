@@ -663,6 +663,18 @@ def _(w):
     w.drain()
 
 
+@step(r"保存したそのワークフローを、画面から試す")
+def _(w):
+    # 画面の「試す」と同じ口。保存してある定義で動くので、保存で文面が変わっていれば、ここにも出る
+    w.host.do("wf_test", {"id": w.saved["id"]})
+    w.drain()
+
+
+@step(r"「([^」]+)」に (\S+) から投稿" + LINES + r"が届く")
+def _(w, channel, sender, quoted, n):
+    w.arrive(sender, lines(quoted, n), channel=channel)
+
+
 @step(r"ワークフロー「([^」]+)」の「([^」]+)」の文面は" + LINES)
 def _(w, name, label, quoted, n):
     flows = [x for x in wire(w.host.app.state()["workflows"]) if x["name"] == name]
