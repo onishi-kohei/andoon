@@ -713,7 +713,11 @@ class KeepSettingsTest(unittest.TestCase):
 
     def show(self, h, name):
         """画面と同じ道で表示を頼み、（返事, 裏側が画面へ書いた全部の行）を返す。"""
-        h.reply({"id": 7, "op": "secret_show", "args": {"name": name}})
+        # 裏側が print したものは、本番では error.log に入る（標準出力を標準エラーに付け替えている）。ここで集めて、あとで探す
+        printed = io.StringIO()
+        with mock.patch.object(host.sys, "stdout", printed):
+            h.reply({"id": 7, "op": "secret_show", "args": {"name": name}})
+        self.printed = getattr(self, "printed", "") + printed.getvalue()
         lines = h.out.getvalue().splitlines()
         return json.loads(lines[-1]), "\n".join(lines)
 
@@ -743,6 +747,7 @@ class KeepSettingsTest(unittest.TestCase):
             self.assertEqual(r["error"], "キーチェーンから読めませんでした（RuntimeError）")
         self.assertEqual(wrote.count(token), 1)  # はじめの、表示用の返事だけ
         self.assertNotIn(token, err.getvalue())
+        self.assertNotIn(token, self.printed)
         self.assertNotIn(token, json.dumps(h.app.state(), ensure_ascii=False))
         self.assertNotIn(token, json.dumps(h.store.q("SELECT * FROM log"), ensure_ascii=False))
         h.store.db.close()
@@ -772,8 +777,10 @@ class KeepSettingsTest(unittest.TestCase):
             self.assertEqual((r["ok"], "value" in r, "y" * 12 in wrote), (False, False, False))
 
     def test_demo_shows_made_up_secrets_and_never_reads_the_keychain(self):
-        with mock.patch.object(config, "secret", side_effect=AssertionError("見本では読まない")), \
-                mock.patch.object(config.subprocess, "run", side_effect=AssertionError("見本では読まない")):
+        # 「読んだら例外」だけでは足りない（例外は返事の ok: false に変わり、未登録の項目では見分けがつかない）。呼び出しの回数で確かめる
+        with mock.patch.object(config, "secret", return_value="") as secret, \
+                mock.patch.object(config.sys, "platform", "darwin"), \
+                mock.patch.object(config.subprocess, "run", return_value=mock.Mock(returncode=44, stdout="", stderr="")) as run:
             h = host.Host(io.StringIO(), demo_mode=True)
             self.addCleanup(h.tmp.cleanup)
             self.addCleanup(h.store.db.close)
@@ -788,6 +795,8 @@ class KeepSettingsTest(unittest.TestCase):
                     self.assertFalse(any(p and p in r["value"] for p in config.SECRETS.values()), name)
                 else:
                     self.assertNotIn("value", r)
+            secret.assert_not_called()
+            run.assert_not_called()
 
     def test_keychain_failure_is_logged_without_the_token(self):
         self.home()

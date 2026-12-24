@@ -675,8 +675,30 @@ def _(w):
 # ---- 登録したトークンの一時表示（features/secrets.feature）----
 # 画面と同じ道（1行の命令 → 1行の返事）を通す。裏側が画面へ書いた行を、あとで全部調べるため。
 
-# 目印の入った、作りもののトークン。アプリが出すものの中にこの文字列があれば、値が漏れている
-MARK = {name: "%smejirushi-%s-0123456789" % (prefix, name.replace("_", "-")) for name, prefix in config.SECRETS.items()}
+# 目印の入った、作りもののトークン。アプリが出すものの中にこの値の一部でもあれば、値が漏れている。
+# ほかの文章と偶然に重ならないよう、ありふれた並び（連番など）は入れない
+MARK = {name: "%sQ7mjrsh%sZk4wVx9Tb2" % (prefix, name.replace("_", "").upper()[::-1]) for name, prefix in config.SECRETS.items()}
+PIECE = 8
+
+
+def leaked(text, value=None):
+    """text に、目印の値の一部（どこの 8 字でも。逆さに書いたものも）があれば、その値の名前を返す。"""
+    for name, v in MARK.items() if value is None else [("", value)]:
+        for i in range(len(v) - PIECE + 1):
+            if v[i:i + PIECE] in text or v[i:i + PIECE][::-1] in text:
+                return name or "値"
+    return None
+
+
+def own_tmp(w):
+    """一時ファイルの置き場を、シナリオの保存先の隣にする。裏側が一時フォルダに何か書いても、あとで探せるように。"""
+    home(w)
+    if not w.__dict__.get("tmp"):
+        w.tmp = os.path.join(w.dir.name, "tmp")
+        os.makedirs(w.tmp)
+        p = mock.patch.object(tempfile, "tempdir", w.tmp)
+        p.start()
+        w.undo.append(p.stop)
 
 
 def wrote(w):
@@ -688,7 +710,9 @@ def ask(w, op, args):
     asked = w.__dict__.setdefault("asked", [])
     asked.append(op)
     err = io.StringIO()
-    with contextlib.redirect_stderr(err):  # 実際のアプリでは、標準エラーは error.log に入る
+    # 実際のアプリでは、標準エラーは error.log に入る。裏側が print したもの（標準出力）も、
+    # 起動のときに標準エラーへ付け替えてあるので、同じ error.log に入る。両方を集める
+    with contextlib.redirect_stderr(err), contextlib.redirect_stdout(err):
         w.host.reply({"id": len(asked), "op": op, "args": args})
     w.stderr = w.__dict__.get("stderr", "") + err.getvalue()
     return [r for r in map(json.loads, wrote(w)) if r.get("id") == len(asked)][-1]
@@ -696,13 +720,13 @@ def ask(w, op, args):
 
 @step(r"キーチェーンに「(.+)」のトークンがある")
 def _(w, name):
-    home(w)
+    own_tmp(w)
     w.keychain[(config.SERVICE, name)] = MARK[name]
 
 
 @step(r"キーチェーンに 4 種類のトークンがすべてある")
 def _(w):
-    home(w)
+    own_tmp(w)
     assert len(MARK) == 4
     for name, value in MARK.items():
         w.keychain[(config.SERVICE, name)] = value
@@ -727,6 +751,22 @@ def _(w):
 def _(w, name):
     w.before_show = len(w.__dict__.get("key_reads", []))
     w.shown = ask(w, "secret_show", {"name": name})
+
+
+@step(r"設定画面にない名前((?:「[^」]*」)+)で、トークンの表示を求める")
+def _(w, quoted):
+    names = re.findall(r"「([^」]*)」", quoted)
+    assert len(names) > 1 and all(n not in config.SECRETS for n in names), names
+    w.before_show = len(w.__dict__.get("key_reads", []))
+    w.shown_all = [(n, ask(w, "secret_show", {"name": n})) for n in names]
+
+
+@step(r"どの表示も断られ、返事に値はない")
+def _(w):
+    for name, r in w.shown_all:
+        text = json.dumps(r, ensure_ascii=False)
+        assert r["ok"] is False and "value" not in r, "「%s」への返事の項目は %r でした" % (name, sorted(r))
+        assert not leaked(text) and not leaked(text, OLD_TOKEN), "「%s」への返事に値がありました" % name
 
 
 @step(r"設定画面で 4 種類のトークンの表示を順に求める")
@@ -767,7 +807,7 @@ def _(w, name):
 def _(w, n):
     ask(w, "config_get", {})
     w.host.say({"event": "state", "state": w.host.app.state()})
-    got = [x for x in wrote(w) if any(v in x for v in MARK.values())]
+    got = [x for x in wrote(w) if leaked(x)]
     assert len(got) == int(n), "トークンの値を含む行は %d 行でした" % len(got)
 
 
@@ -783,15 +823,16 @@ def _(w):
     places = {"画面への行": rest, "標準エラー（error.log）": w.stderr, "記録": logged,
               "状態": json.dumps(w.host.app.state(), ensure_ascii=False)}
     w.store.db.commit()
+    # 保存先だけでなく、シナリオの一時フォルダ（own_tmp）も含めて、書かれたファイルを全部見る
     for folder, _dirs, names in os.walk(w.dir.name):
         for name in names:
             with open(os.path.join(folder, name), "rb") as f:
-                places["ファイル " + name] = f.read().decode("utf-8", "replace")
+                places["ファイル " + os.path.relpath(os.path.join(folder, name), w.dir.name)] = f.read().decode("utf-8", "replace")
     assert any(k.endswith(".db") for k in places), "保存先のデータベースを調べていません: %r" % sorted(places)
+    assert tempfile.gettempdir() == w.tmp, "一時フォルダが差し替わっていません"
     for where, text in places.items():
-        for name, value in MARK.items():
-            # 値そのものと、途中で切られた形（頭の20字）の両方を探す
-            assert value not in text and value[:20] not in text, "%s に %s のトークンの値がありました" % (where, name)
+        # 値の全体だけでなく、一部（前・中・後ろのどこの 8 字でも）と、その逆さを探す
+        assert not leaked(text), "%s に %s のトークンの値（一部を含む）がありました" % (where, leaked(text))
 
 
 @step(r"キーチェーンへの書き込みは (\d+) 回")
@@ -804,7 +845,8 @@ def _(w, n):
 @step(r"表示は断られ、返事に値はない")
 def _(w):
     assert w.shown["ok"] is False and "value" not in w.shown, "返事の項目は %r でした" % sorted(w.shown)
-    assert not any(v in json.dumps(w.shown, ensure_ascii=False) for v in list(MARK.values()) + [OLD_TOKEN])
+    text = json.dumps(w.shown, ensure_ascii=False)
+    assert not leaked(text) and not leaked(text, OLD_TOKEN)
 
 
 @step(r"断りの文に「(.+)」とある")
@@ -822,11 +864,15 @@ def _(w):
 def _(w, head, name):
     value = w.shown.get("value", "")
     assert w.shown.get("ok") and value.startswith(head), "返事は ok=%r、値の頭は %r でした" % (w.shown.get("ok"), value[:4])
-    assert MARK[name] not in value and not value.startswith(config.SECRETS[name] or "\0")
+    assert not leaked(value) and not value.startswith(config.SECRETS[name] or "\0")
 
 
-@step(r"キーチェーンの読み出しは、見本では 1 回も起きていない")
+@step(r"見本で 4 種類のトークンの表示をすべて求めても、キーチェーンの読み出しは 1 回も起きていない")
 def _(w):
+    # 返事が通るか断られるかではなく、読み出しの回数で確かめる。見本に作りものの値がない項目（未登録の見本）も含める
+    assert len(config.SECRETS) == 4
+    for name in config.SECRETS:
+        ask(w, "secret_show", {"name": name})
     ask(w, "config_get", {})
     assert w.key_reads == [], "読み出しは %r でした" % w.key_reads
 
