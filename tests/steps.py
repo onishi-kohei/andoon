@@ -441,9 +441,11 @@ def launch(w, demo_mode=False):
 
 
 def stand_in(w):
-    """Slack への送り先を代役にする。本物には接続しない。設定を保存すると送り先が作り直されるので、そのあとにも呼ぶ。"""
+    """Slack への送り先と Claude を代役にする。本物には接続しない。設定を保存すると送り先が作り直されるので、そのあとにも呼ぶ。"""
     if not w.host.demo:
         w.host.app.sources = [w.slack]
+        # 呼び出しだけを差し替える（準備の確認や設定の受け渡しは、本物の部品のまま動かす）
+        w.host.app.engine.ask = w.engine.ask
 
 
 def running(w):
@@ -696,10 +698,14 @@ def _(w):
     w.host.do("config_save", {"config": f, "secrets": {}})
 
 
-@step(r"「([^」]+)」の文面を" + LINES + r"にして、ワークフロー「([^」]+)」を保存する")
-def _(w, label, quoted, n, name):
+# 画面の言葉（文面、依頼文）と、定義の欄の名前
+FIELD = {"文面": "text", "依頼文": "prompt"}
+
+
+@step(r"「([^」]+)」の(文面|依頼文)を" + LINES + r"にして、ワークフロー「([^」]+)」を保存する")
+def _(w, label, field, quoted, n, name):
     catalog = running(w).do("wf_meta", {})["catalog"]
-    st = dict([s for s in catalog["steps"] if s["key"] == step_key(w, label)][0]["blank"], text=lines(quoted, n))
+    st = dict([s for s in catalog["steps"] if s["key"] == step_key(w, label)][0]["blank"], **{FIELD[field]: lines(quoted, n)})
     if st["type"] == "slack_post":
         st["channel"] = catalog["channels"][0]["key"]
     save_flow(w, dict(catalog["blank"], name=name, trigger=dict(catalog["blank"]["trigger"], when=[]), steps=[st]))
@@ -719,12 +725,22 @@ def _(w):
     w.drain()
 
 
-@step(r"ワークフロー「([^」]+)」の「([^」]+)」の文面は" + LINES)
-def _(w, name, label, quoted, n):
+@step(r"ワークフロー「([^」]+)」の「([^」]+)」の(文面|依頼文)は" + LINES)
+def _(w, name, label, field, quoted, n):
     flows = [x for x in wire(w.host.app.state()["workflows"]) if x["name"] == name]
     assert flows, "ワークフロー「%s」がありません" % name
-    got = [s["text"] for s in flows[0]["steps"] if s["type"] == step_key(w, label)]
-    assert got == [lines(quoted, n)], "文面は %s でした" % "、".join(shown(t) for t in got)
+    got = [s[FIELD[field]] for s in flows[0]["steps"] if s["type"] == step_key(w, label)]
+    assert got == [lines(quoted, n)], "%sは %s でした" % (field, "、".join(shown(t) for t in got))
+
+
+@step(r"Claude への依頼は" + LINES + r"で、資料の前に入っている")
+def _(w, quoted, n):
+    assert len(w.engine.calls) == 1, "Claude を呼んだ回数は %d 回でした" % len(w.engine.calls)
+    # 依頼文は「依頼: 」から資料（<data>）の手前まで。改行も空行も、1字も変えずに入っていること
+    ask = w.engine.calls[0]["prompt"].split("<data>")[0]
+    assert "\n依頼: " in ask, "依頼の行がありません: %r" % ask
+    got = ask.split("\n依頼: ", 1)[1]
+    assert got == lines(quoted, n) + "\n", "依頼は %s でした" % shown(got)
 
 
 @step(r"確認待ちの内容は" + LINES)
