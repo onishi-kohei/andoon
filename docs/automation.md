@@ -24,6 +24,7 @@ Claude の「スケジュール」に、1時間ごとの実行として次の文
 > - 同じ PR を3回直しても通らない: 状況を PR にコメントし、元の Issue に `needs-human` を付ける。
 > - CI は成功しているのに自動マージされていない: 本人にマージを頼むコメントを1回だけ書く。
 > - `hold` ラベルの PR は本人の確認待ち。触れない。
+> - `hold` の付いた PR では Mac のジョブは動かない。Mac で確かめる必要があるときだけ `mac` ラベルを付ける（`.claude/rules/issues.md`）。
 >
 > **2. 次に、Issue を進める**
 > - `needs-info` の Issue に本人（onishi-kohei）の返事が付いていたら、`needs-info` を外して対象に戻す。
