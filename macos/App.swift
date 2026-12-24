@@ -571,7 +571,7 @@ struct ReviewPage: View {
     }
 }
 
-/// 外へ送る文面を書く、複数行の欄。最初から数行分の高さがあり、長くなったら欄の中でスクロールする。
+/// 外へ送る文面や Claude への依頼を書く、複数行の欄。最初から数行分の高さがあり、長くなったら欄の中でスクロールする。
 /// 確認待ちと編集画面で同じ見た目にするため、1か所にまとめる。
 @MainActor
 struct MessageArea: View {
@@ -583,9 +583,13 @@ struct MessageArea: View {
             .font(.body)
             .frame(minHeight: 90, maxHeight: 300)
             .fixedSize(horizontal: false, vertical: true)
-            .padding(6)
+            // 右は詰める。スクロールバーが枠の内側に沿って出るようにするため
+            .padding(.vertical, 6).padding(.leading, 6).padding(.trailing, 1)
             .background(Color(nsColor: .textBackgroundColor))
             .clipShape(RoundedRectangle(cornerRadius: 6))
+            // カードも欄も白いので、枠がないとどこまでが欄か分からない。1行の欄（roundedBorder）に近い濃さの線で囲む。
+            // システムの色なので、ダークでも見える
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color(nsColor: .tertiaryLabelColor), lineWidth: 1))
             .accessibilityLabel(label)
     }
 }
@@ -983,9 +987,13 @@ struct FlowEditor: View {
 
     // 複数行の欄には入力例を出せないので、何を書く欄かを上に書く
     private func messageField(_ i: Int) -> some View {
+        areaField("送る文面", f(i, \.text, ""))
+    }
+
+    private func areaField(_ title: String, _ text: Binding<String>) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("送る文面（改行できます）")
-            MessageArea(label: "送る文面", text: f(i, \.text, ""))
+            Text("\(title)（改行できます）")
+            MessageArea(label: title, text: text)
         }
     }
 
@@ -994,7 +1002,8 @@ struct FlowEditor: View {
         let chosen = f(i, \.model, "haiku")
         let models = ["haiku", "sonnet", "opus"] + (["haiku", "sonnet", "opus"].contains(chosen.wrappedValue) ? [] : [chosen.wrappedValue])
         return Group {
-            TextField("Claude への依頼", text: f(i, \.prompt, ""), axis: .vertical).textFieldStyle(.roundedBorder)
+            // 1行の欄では長い依頼文が右端で切れて読めないので、文面と同じ複数行の欄にする
+            areaField("Claude への依頼", f(i, \.prompt, ""))
             Picker("モデル", selection: chosen) {
                 ForEach(models, id: \.self) { Text($0).tag($0) }
             }
