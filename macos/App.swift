@@ -154,7 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if args.contains("--demo") {
             // 自動チェックが、ウィンドウが出たかを記録から確かめる
             DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
-                MainActor.assumeIsolated { fputs("windows: \(self.mainWindows)\n", stderr) }
+                MainActor.assumeIsolated { _ = fputs("windows: \(self.mainWindows)\n", stderr) }
             }
         }
     }
