@@ -546,5 +546,130 @@ class HostTest(unittest.TestCase):
         self.assertEqual(len(st["notices"]), 5)
 
 
+class KeepSettingsTest(unittest.TestCase):
+    """設定が残ること（#25）の細かい場合分け。利用者から見た約束は features/settings.feature にある。"""
+
+    def home(self, **env):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        p = mock.patch.dict(os.environ, dict({"ANDOON_HOME": os.path.join(d.name, "new")}, **env))
+        p.start()
+        self.addCleanup(p.stop)
+        return d.name
+
+    def write(self, obj):
+        with open(config.path(), "w", encoding="utf-8") as f:
+            json.dump(obj, f)
+
+    def test_read_keeps_what_it_can(self):
+        self.home()
+        self.write({"slack": {"enabled": "yes", "channels": {"C0123ABCD": "決済"}}, "watch_seconds": 5,
+                    "atlassian": {"site": "http://example.com", "jira_projects": ["PAY"]},
+                    "github": {"repos": ["acme/api", 3]}, "budget": {"daily_usd": 0, "monthly_usd": 50},
+                    "allow_send": True, "work_hours": ["10:00", "09:00"], "retention_days": 3})
+        c, problems = config.read()
+        self.assertEqual(c["slack"], {"enabled": False, "channels": {"C0123ABCD": "決済"}})  # 読めない「有効」は、止める側
+        self.assertEqual((c["watch_seconds"], c["atlassian"]["site"], c["github"]["repos"]), (60, "", []))
+        self.assertEqual((c["budget"]["daily_usd"], c["budget"]["monthly_usd"]), (10.0, 50))
+        self.assertEqual((c["work_hours"], c["_start"], c["retention_days"]), (["09:00", "19:00"], 540, 3))
+        self.assertEqual(c["atlassian"]["jira_projects"], ["PAY"])
+        self.assertEqual(len(problems), 1)
+        for name in ("slack.enabled", "watch_seconds", "atlassian.site", "github.repos", "budget.daily_usd", "work_hours"):
+            self.assertIn(name, problems[0])
+        self.assertNotIn("allow_send", problems[0])  # 0.2 の項目は、これまでどおり黙って捨てる
+        self.assertEqual(stat.S_IMODE(os.stat(config.path() + ".bak").st_mode), 0o600)
+        with self.assertRaises(config.ConfigError):  # 画面からの保存は、これまでどおり厳しく検査する
+            config.load()
+
+    def test_read_survives_any_shape(self):
+        self.home()
+        for raw in ([], "x", {"budget": 3}, {"slack": []}, {"work_hours": [1, 2]}, {"github": {"repos": "a/b"}}):
+            self.write(raw)
+            c, problems = config.read()
+            self.assertEqual(len(problems), 1, raw)
+            self.assertEqual({k: v for k, v in c.items() if not k.startswith("_")}, config.DEFAULTS, raw)
+
+    def test_unreadable_workflow_is_written_back_untouched(self):
+        self.home()
+        odd = {"id": "w-new", "name": "新しい版の機能", "steps": [{"type": "未来"}], "extra": {"a": 1}}
+        config.write_json(os.path.join(config.data_dir(), wf.FILE), [flow([step("notify", title="x")], wid="ok"), odd, "文字だけ"])
+        h = host.Host(io.StringIO())
+        self.addCleanup(h.store.db.close)
+        self.assertEqual([w["id"] for w in h.app.flows], ["ok"])
+        h.do("wf_delete", {"id": "ok"})
+        with open(os.path.join(config.data_dir(), wf.FILE), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), [odd, "文字だけ"])
+        f = h.do("config_get", {})["config"]
+        h.do("config_save", {"config": f, "secrets": {}})
+        self.assertEqual(len(h.app.state()["errors"]), 2)  # 設定を保存しても、読めないワークフローの知らせは消えない
+
+    def legacy(self, keychain, **env):
+        root = self.home(**env)
+        old = os.path.join(root, "old")
+        os.makedirs(old)
+        with open(os.path.join(old, "config.json"), "w") as f:
+            json.dump({"github": {"repos": ["acme/api"]}}, f)
+
+        def set_secret(name, value):
+            if name == "github":
+                raise config.ConfigError("ここには ghp_ で始まるトークンを入れてください")
+            keychain[("andoon", name)] = value
+        for p in (mock.patch.object(config, "secret", lambda name, service="andoon": keychain.get((service, name), "")),
+                  mock.patch.object(config, "set_secret", set_secret)):
+            p.start()
+            self.addCleanup(p.stop)
+        return old
+
+    def start(self):
+        h = host.Host(io.StringIO())
+        self.addCleanup(h.store.db.close)
+        return h
+
+    def test_legacy_runs_once_and_never_overwrites_tokens(self):
+        keychain = {("mimawari", "slack"): "xoxp-old-000000", ("andoon", "slack"): "xoxp-new-000000",
+                    ("mimawari", "slack_app"): "xapp-old-000000", ("mimawari", "github"): "old-style-token-0000"}
+        old = self.legacy(keychain, ANDOON_LEGACY_HOME="x")
+        with mock.patch.dict(os.environ, {"ANDOON_LEGACY_HOME": old}):
+            h = self.start()
+            self.assertEqual(h.c["github"]["repos"], ["acme/api"])
+            self.assertEqual(keychain[("andoon", "slack")], "xoxp-new-000000")
+            self.assertEqual(keychain[("andoon", "slack_app")], "xapp-old-000000")
+            errors = h.app.state()["errors"]
+            self.assertEqual(len(errors), 1)
+            self.assertIn("以前のトークン（github）を引き継げませんでした", errors[0])
+            logged = " ".join(r["text"] for r in h.store.q("SELECT text FROM log"))
+            self.assertIn("設定、トークン（slack_app）", logged)
+            for value in keychain.values():
+                self.assertNotIn(value, logged)
+            h.store.db.close()
+            os.remove(config.path())  # 引き継いだあとで本人が消した設定は、次の起動で戻さない
+            self.assertEqual(self.start().c["github"]["repos"], [])
+            self.assertTrue(os.path.exists(os.path.join(old, "config.json")))
+
+    def test_legacy_is_not_touched_when_only_the_data_folder_is_redirected(self):
+        self.legacy({("mimawari", "slack"): "xoxp-old-000000"})
+        self.assertIsNone(config.old_dir())
+        h = self.start()
+        self.assertEqual(h.do("config_get", {})["saved"]["slack"], False)
+
+    def test_keychain_failure_is_logged_without_the_token(self):
+        self.home()
+        err = io.StringIO()
+        done = mock.Mock(returncode=36, stdout="", stderr="User interaction is not allowed.")
+        with mock.patch.object(config.sys, "platform", "darwin"), mock.patch.object(config.sys, "stderr", err), \
+                mock.patch.object(config.subprocess, "run", return_value=done) as run:
+            self.assertEqual(config.secret("slack"), "")
+            self.assertIn("slack", err.getvalue())
+            self.assertIn("User interaction", err.getvalue())
+            done.returncode = config.NOT_FOUND
+            err.truncate(0)
+            self.assertEqual(config.secret("slack", service="mimawari"), "")
+            self.assertEqual(run.call_args[0][0][3], "mimawari")
+            self.assertEqual(err.getvalue().strip("\x00"), "")
+        with mock.patch.dict(os.environ, {"ANDOON_SLACK_TOKEN": "xoxp-env"}):
+            self.assertEqual(config.secret("slack"), "xoxp-env")
+            self.assertEqual(config.secret("slack", service="mimawari"), "")  # 環境変数は、いまの名前の分だけ
+
+
 if __name__ == "__main__":
     unittest.main()

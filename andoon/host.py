@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 
-from . import config, demo
+from . import config, demo, legacy
 from . import workflows as wf
 from .core import App
 from .engine import Claude, EngineError
@@ -67,7 +67,7 @@ class Host:
         self.lock = threading.Lock()
         self.socket = None
         self.awake = None
-        problems = []
+        problems, stuck, self.kept = [], [], []
         if demo_mode:
             self.tmp = tempfile.TemporaryDirectory()
             self.c = demo.conf()
@@ -75,19 +75,19 @@ class Host:
             engine, sources, flows = demo.DemoEngine(self.c, self.store), demo.sources(), demo.flows()
         else:
             folder = config.data_dir()
-            try:
-                self.c = config.load()
-            except config.ConfigError as e:
-                self.c, problems = config.parse({}), [str(e)]
             self.store = Store(folder)
-            engine, sources = Claude(self.c, self.store, folder), build_sources(self.c, self.store)
-            flows, more = wf.load(self.c)
+            problems += legacy.take_over(folder, self.store)  # 設定を読む前に。引き継いだものを、この起動から使う
+            self.c, more = config.read()
             problems += more
+            engine, sources = Claude(self.c, self.store, folder), build_sources(self.c, self.store)
+            flows, stuck, self.kept = wf.read(self.c)
         self.app = App(self.c, self.store, engine, sources, flows,
                        lambda t, x, p: self.say({"event": "notify", "title": t, "text": x, "page": p}))
         self.app.live = self.live
         for n, text in enumerate(problems):
             self.app._error("config%d" % n, text)
+        for n, text in enumerate(stuck):
+            self.app._error("flows%d" % n, text)
 
     def say(self, obj):
         with self.lock:
@@ -205,7 +205,9 @@ class Host:
                     config.set_secret(k, v)
             config.save(c)
             self.c = app.c = app.engine.c = c
-            app.errors.clear()
+            # 読めないワークフローは、設定を保存しても直らないので、出したままにする
+            for k in [k for k in app.errors if not k.startswith("flows")]:
+                del app.errors[k]
             app.sources = build_sources(c, s)
             try:
                 self.ready()
@@ -232,7 +234,7 @@ class Host:
 
     def persist(self):
         if not self.demo:
-            wf.save(self.app.flows)
+            wf.save(self.app.flows, self.kept)
 
     def check(self):
         out = []
