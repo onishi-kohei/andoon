@@ -31,9 +31,18 @@ fi
 
 if pgrep -x Andoon >/dev/null; then
   osascript -e 'tell application id "local.andoon" to quit' >/dev/null 2>&1 || true
-  sleep 2
+  # 終わりきる前に置き換えると、古いアプリが動いたまま残り、新しい版が「すでに動いています」で止まる
+  for _ in $(seq 1 20); do
+    pgrep -x Andoon >/dev/null || break
+    sleep 0.5
+  done
+  if pgrep -x Andoon >/dev/null; then
+    echo "動いている Andoon を終了できませんでした。メニューバーから終了して、もう一度実行してください"
+    exit 1
+  fi
 fi
 rm -rf "$DEST"
 ditto "$APP" "$DEST"
 echo "できました: $DEST"
+echo "設定・ワークフロー・トークンは、入れ直してもそのまま残ります（~/Library/Application Support/Andoon/data とキーチェーン）"
 open "$DEST"

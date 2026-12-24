@@ -173,27 +173,39 @@ TEMPLATES = [
 SEED = ("t-slack-mention", "t-github-review", "t-jira-due", "t-morning")
 
 
-def load(conf):
+def read(conf):
+    """（読めた定義, 利用者に見せる問題, 読めなかった定義）を返す。
+
+    読めなかった定義も、保存のたびにそのまま書き戻す（save の kept）。捨てると、
+    別の版で作ったワークフローが、ほかのワークフローを1つ変えただけで消えてしまう。
+    """
     p = os.path.join(config.data_dir(), FILE)
     if not os.path.exists(p):
-        return [copy.deepcopy(t) for t in TEMPLATES if t["id"] in SEED], []
+        return [copy.deepcopy(t) for t in TEMPLATES if t["id"] in SEED], [], []
     try:
         with open(p, encoding="utf-8") as f:
             raw = json.load(f)
         assert isinstance(raw, list)
     except (ValueError, AssertionError):
-        return [], ["workflows.json の書式が正しくありません"]
-    out, problems = [], []
+        return [], ["workflows.json の書式が正しくありません。ワークフローを読めなかったので、何も動かしていません。"
+                    "元のファイルは %s に残しました" % config.backup(p)], []
+    out, problems, kept = [], [], []
     for r in raw:
         try:
             out.append(normalize(r, conf, strict=False))
         except WorkflowError as e:
-            problems.append("読めないワークフローを飛ばしました: %s" % e)
-    return out, problems
+            name = r.get("name") if isinstance(r, dict) and isinstance(r.get("name"), str) else "?"
+            problems.append("読めないワークフロー「%s」を飛ばしました（定義は workflows.json に残してあります）: %s" % (name, e))
+            kept.append(r)
+    return out, problems, kept
 
 
-def save(flows):
-    config.write_json(os.path.join(config.data_dir(), FILE), flows)
+def load(conf):
+    return read(conf)[:2]
+
+
+def save(flows, kept=()):
+    config.write_json(os.path.join(config.data_dir(), FILE), list(flows) + list(kept))
 
 
 def catalog(conf):

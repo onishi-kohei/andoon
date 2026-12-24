@@ -3,10 +3,14 @@ import copy
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 
 SERVICE = "andoon"
+# アプリの名前が「見回り番（Mimawari）」だったころの置き場所。初回の起動で引き継ぐために読む（legacy.py）
+OLD_SERVICE = "mimawari"
+OLD_DIR = "~/Library/Application Support/Mimawari/data"
 
 DEFAULTS = {
     "about_me": "",
@@ -44,22 +48,38 @@ def data_dir():
     return d
 
 
-def _merge(base, over, path=""):
+def old_dir():
+    """以前の名前の保存先。保存先を差し替えているとき（開発・テスト）は、こちらも明示されたときだけ見る。
+    そうしないと、テストが本人の以前の設定やキーチェーンに触れてしまう。"""
+    if os.environ.get("ANDOON_LEGACY_HOME"):
+        return os.environ["ANDOON_LEGACY_HOME"]
+    return None if os.environ.get("ANDOON_HOME") else os.path.expanduser(OLD_DIR)
+
+
+def _merge(base, over, path="", skipped=None):
+    """skipped を渡すと、読めない項目で止まらずに、その項目だけ飛ばして名前と理由を控える。"""
     for k, v in over.items():
-        if k not in base:
-            raise ConfigError("設定に知らない項目があります: %s%s" % (path, k))
-        free_form = path + k in ("slack.channels", "work_folders")
-        if isinstance(base[k], dict) and not free_form:
-            if not isinstance(v, dict):
-                raise ConfigError("%s%s は {} の形で書いてください" % (path, k))
-            _merge(base[k], v, path + k + ".")
-        else:
-            want = type(base[k])
-            ok = (isinstance(v, (int, float)) and not isinstance(v, bool)
-                  if want in (int, float) else isinstance(v, want))
-            if not ok:
-                raise ConfigError("%s%s の値の形が違います" % (path, k))
-            base[k] = v
+        try:
+            if k not in base:
+                raise ConfigError("設定に知らない項目があります: %s%s" % (path, k))
+            free_form = path + k in ("slack.channels", "work_folders")
+            if isinstance(base[k], dict) and not free_form:
+                if not isinstance(v, dict):
+                    raise ConfigError("%s%s は {} の形で書いてください" % (path, k))
+                _merge(base[k], v, path + k + ".", skipped)
+            else:
+                want = type(base[k])
+                ok = (isinstance(v, (int, float)) and not isinstance(v, bool)
+                      if want in (int, float) else isinstance(v, want))
+                if not ok:
+                    raise ConfigError("%s%s の値の形が違います" % (path, k))
+                base[k] = v
+        except ConfigError as e:
+            if skipped is None:
+                raise
+            skipped.append("%s%s（%s）" % (path, k, e))
+            if k == "enabled":
+                base[k] = False  # オンかオフか読めないサービスは、読みに行かない側に倒す
     return base
 
 
@@ -73,28 +93,66 @@ def hhmm(s, name="時刻"):
         raise ConfigError("%s は 09:00 の形で書いてください" % name)
 
 
-def parse(raw):
-    c = _merge(copy.deepcopy(DEFAULTS), raw)
-    if len(c["work_hours"]) != 2:
+def _hours(v):
+    if len(v) != 2:
         raise ConfigError("勤務時間は開始と終了の2つです")
-    c["_start"], c["_end"] = (hhmm(x, "勤務時間") for x in c["work_hours"])
-    if c["_start"] >= c["_end"]:
+    if hhmm(v[0], "勤務時間") >= hhmm(v[1], "勤務時間"):
         raise ConfigError("勤務時間は開始を終了より前にしてください")
-    if c["watch_seconds"] < 60:
+
+
+def _watch(v):
+    if v < 60:
         raise ConfigError("Jira・Confluence・GitHub を見る間隔は60秒以上にしてください")
-    if not 0 <= c["gather_seconds"] <= 600:
+
+
+def _gather(v):
+    if not 0 <= v <= 600:
         raise ConfigError("待ち時間の値が正しくありません")
-    if any(not 0 < v for v in c["budget"].values()):
+
+
+def _usd(v):
+    if not 0 < v:
         raise ConfigError("費用の上限は0より大きくしてください")
-    if c["retention_days"] < 1:
+
+
+def _days(v):
+    if v < 1:
         raise ConfigError("保存日数は1以上にしてください")
-    site = c["atlassian"]["site"].rstrip("/")
-    if site and not (site.startswith("https://") and site.endswith(".atlassian.net")):
+
+
+def _site(v):
+    if v and not (v.startswith("https://") and v.endswith(".atlassian.net")):
         raise ConfigError("Atlassian のサイトは https://会社名.atlassian.net の形です")
-    c["atlassian"]["site"] = site
-    for r in c["github"]["repos"]:
-        if not re.fullmatch(r"[\w.-]+/[\w.-]+", r, re.A):
+
+
+def _repos(v):
+    for r in v:
+        if not isinstance(r, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", r, re.A):
             raise ConfigError("GitHub のリポジトリは 持ち主/名前 の形です: %s" % r)
+
+
+# 項目ごとの値の検査。項目を分けてあるのは、1つが読めなくても、ほかの項目を生かすため
+CHECKS = [(("work_hours",), _hours), (("watch_seconds",), _watch), (("gather_seconds",), _gather)] + [
+    (("budget", k), _usd) for k in DEFAULTS["budget"]] + [
+    (("retention_days",), _days), (("atlassian", "site"), _site), (("github", "repos"), _repos)]
+
+
+def parse(raw, skipped=None):
+    """skipped を渡すと、読めない項目だけ初期値にして、その名前と理由を控える（ファイルを読むとき用）。"""
+    c = _merge(copy.deepcopy(DEFAULTS), raw, skipped=skipped)
+    c["atlassian"]["site"] = c["atlassian"]["site"].rstrip("/")
+    for keys, check in CHECKS:
+        at, default = c, DEFAULTS
+        for k in keys[:-1]:
+            at, default = at[k], default[k]
+        try:
+            check(at[keys[-1]])
+        except ConfigError as e:
+            if skipped is None:
+                raise
+            skipped.append("%s（%s）" % (".".join(keys), e))
+            at[keys[-1]] = copy.deepcopy(default[keys[-1]])
+    c["_start"], c["_end"] = (hhmm(x, "勤務時間") for x in c["work_hours"])
     return c
 
 
@@ -102,25 +160,65 @@ def path():
     return os.path.join(data_dir(), "config.json")
 
 
+def _raw():
+    with open(path(), encoding="utf-8") as f:
+        raw = json.load(f)
+    if not isinstance(raw, dict):
+        raise ValueError("全体を {} の形で書いてください")
+    for where, keys in LEGACY.items():
+        d = raw.get(where, {}) if where else raw
+        for k in keys if isinstance(d, dict) else ():
+            d.pop(k, None)
+    return raw
+
+
 def load():
+    """厳しく読む。読めない項目が1つでもあれば失敗にする。"""
     if not os.path.exists(path()):
         return parse({})  # 見る場所が空なので、何も読まない
     try:
-        with open(path(), encoding="utf-8") as f:
-            raw = json.load(f)
-        for where, keys in LEGACY.items():
-            d = raw.get(where, {}) if where else raw
-            for k in keys:
-                d.pop(k, None)
-    except (ValueError, AttributeError) as e:
+        raw = _raw()
+    except ValueError as e:
         raise ConfigError("config.json の書式が正しくありません: %s" % e)
     return parse(raw)
+
+
+def read():
+    """起動のときの読み方。（設定, 利用者に見せる問題）を返す。
+
+    読めない項目が1つあるだけで全体を初期値に戻すと、そのまま「保存」を押したときに、
+    受け取る場所などの設定がまるごと消える。読めた項目は生かし、元のファイルは別名で残す。
+    """
+    if not os.path.exists(path()):
+        return parse({}), []
+    skipped = []
+    try:
+        raw = _raw()
+    except ValueError as e:
+        raw = {}
+        skipped.append("全体（書式が正しくありません: %s）" % e)
+    c = parse(raw, skipped)
+    if not skipped:
+        return c, []
+    return c, ["config.json に読めないところがありました: %s。そこだけ初期値で動かしています。"
+               "元のファイルは %s に残しました" % ("、".join(skipped), backup(path()))]
+
+
+def backup(p):
+    """読めなかったファイルを、上書きされる前に別名で残す。残した名前を返す。"""
+    tmp = p + ".bak.tmp"
+    with open(p, "rb") as src, os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    os.replace(tmp, p + ".bak")
+    return os.path.basename(p) + ".bak"
 
 
 def write_json(p, obj):
     tmp = p + ".tmp"
     with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
         json.dump(obj, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())  # 電源が落ちても、置き換えたあとのファイルが空にならないようにする
     os.replace(tmp, p)
 
 
@@ -132,15 +230,21 @@ def save(c):
 SECRETS = {"slack": "xoxp-", "slack_app": "xapp-", "atlassian": "", "github": "ghp_"}
 
 
-def secret(name):
+NOT_FOUND = 44  # security コマンドが「その項目はない」ときに返す値
+
+
+def secret(name, service=SERVICE):
     """Mac 以外（開発用）では環境変数だけを見る。"""
-    env = os.environ.get("ANDOON_%s_TOKEN" % name.upper())
+    env = os.environ.get("ANDOON_%s_TOKEN" % name.upper()) if service == SERVICE else ""
     if env:
         return env
     if sys.platform != "darwin":
         return ""
-    r = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", SERVICE, "-a", name, "-w"],
+    r = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", service, "-a", name, "-w"],
                        capture_output=True, text=True)
+    if r.returncode not in (0, NOT_FOUND):
+        # 「未登録」と見分けがつくように、error.log に残す。出力にトークンは含まれない（失敗時は標準出力を使わない）
+        print("キーチェーンから %s を読めませんでした（%d）: %s" % (name, r.returncode, r.stderr.strip()), file=sys.stderr)
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
