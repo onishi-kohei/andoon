@@ -660,6 +660,84 @@ class KeepSettingsTest(unittest.TestCase):
         h = self.start()
         self.assertEqual(h.do("config_get", {})["saved"]["slack"], False)
 
+    def show(self, h, name):
+        """画面と同じ道で表示を頼み、（返事, 裏側が画面へ書いた全部の行）を返す。"""
+        h.reply({"id": 7, "op": "secret_show", "args": {"name": name}})
+        lines = h.out.getvalue().splitlines()
+        return json.loads(lines[-1]), "\n".join(lines)
+
+    def test_secret_show_reads_the_keychain_without_leaving_the_token_anywhere(self):
+        token = "xoxp-mejirushi-0123456789"
+        self.home()
+        h, err = self.start(), io.StringIO()
+        done = mock.Mock(returncode=0, stdout=token + "\n", stderr="")
+        with mock.patch.object(config.sys, "platform", "darwin"), mock.patch.object(config.sys, "stderr", err), \
+                mock.patch.object(config.subprocess, "run", return_value=done) as run:
+            r, wrote = self.show(h, "slack")
+            self.assertEqual((r["ok"], r["value"]), (True, token))
+            self.assertEqual(run.call_args[0][0][:2], ["/usr/bin/security", "find-generic-password"])
+            self.assertEqual(run.call_args[0][0][3:6], ["andoon", "-a", "slack"])
+            # 読めない（未登録ではない失敗）ときは、値のない文で断り、理由は error.log に残る
+            done.returncode, done.stdout, done.stderr = 36, "", "User interaction is not allowed."
+            r, _ = self.show(h, "slack")
+            self.assertEqual((r["ok"], "value" in r), (False, False))
+            self.assertIn("読めませんでした", r["error"])
+            self.assertIn("User interaction", err.getvalue())
+            # キーチェーンの呼び出しそのものが例外になっても、例外の中身（値が混ざりうる）を返事にも記録にも出さない
+            run.side_effect = config.subprocess.CalledProcessError(1, ["security"], output=token, stderr=token)
+            r, wrote = self.show(h, "slack")
+            self.assertEqual(r, {"id": 7, "ok": False, "error": "キーチェーンから読めませんでした（CalledProcessError）"})
+            run.side_effect = RuntimeError(token)
+            r, wrote = self.show(h, "slack")
+            self.assertEqual(r["error"], "キーチェーンから読めませんでした（RuntimeError）")
+        self.assertEqual(wrote.count(token), 1)  # はじめの、表示用の返事だけ
+        self.assertNotIn(token, err.getvalue())
+        self.assertNotIn(token, json.dumps(h.app.state(), ensure_ascii=False))
+        self.assertNotIn(token, json.dumps(h.store.q("SELECT * FROM log"), ensure_ascii=False))
+        h.store.db.close()
+        for folder, _dirs, names in os.walk(os.environ["ANDOON_HOME"]):
+            for name in names:
+                with open(os.path.join(folder, name), "rb") as f:
+                    self.assertNotIn(token.encode(), f.read(), name)
+
+    def test_secret_show_takes_only_the_names_on_the_settings_screen(self):
+        self.home()
+        h = self.start()
+        with mock.patch.object(config, "secret", side_effect=AssertionError("読みに行ってはいけない")) as secret:
+            for name in ("", None, "SLACK", "slack ", "mimawari", "andoon", "../config.json", "slack -s mimawari",
+                         ["slack"], {"slack": 1}, 0, True):
+                r, _ = self.show(h, name)
+                self.assertEqual(r, {"id": 7, "ok": False, "error": "表示できるのは、設定画面にあるトークンだけです"}, name)
+            h.reply({"id": 7, "op": "secret_show"})  # 名前なし
+            self.assertFalse(json.loads(h.out.getvalue().splitlines()[-1])["ok"])
+            secret.assert_not_called()
+        with mock.patch.object(config, "secret", return_value="x" * 12) as secret:
+            for name in config.SECRETS:
+                self.assertEqual(self.show(h, name)[0]["value"], "x" * 12)
+            self.assertEqual([c[0] for c in secret.call_args_list], [(k,) for k in config.SECRETS])  # いまの名前（andoon）の分だけ
+        # 以前の名前（mimawari）の項目にしかない値は、見せない
+        with mock.patch.object(config, "secret", lambda name, service="andoon": "y" * 12 if service == "mimawari" else ""):
+            r, wrote = self.show(h, "slack")
+            self.assertEqual((r["ok"], "value" in r, "y" * 12 in wrote), (False, False, False))
+
+    def test_demo_shows_made_up_secrets_and_never_reads_the_keychain(self):
+        with mock.patch.object(config, "secret", side_effect=AssertionError("見本では読まない")), \
+                mock.patch.object(config.subprocess, "run", side_effect=AssertionError("見本では読まない")):
+            h = host.Host(io.StringIO(), demo_mode=True)
+            self.addCleanup(h.tmp.cleanup)
+            self.addCleanup(h.store.db.close)
+            saved = h.do("config_get", {})["saved"]
+            self.assertEqual(saved, {"slack": True, "slack_app": True, "atlassian": False, "github": True})
+            for name, on in saved.items():
+                r, _ = self.show(h, name)
+                self.assertEqual(r["ok"], on, name)
+                if on:
+                    # 作りものと分かる形で、本物の書き出し（xoxp- など）を持たない
+                    self.assertTrue(r["value"].startswith("見本の値-"), name)
+                    self.assertFalse(any(p and p in r["value"] for p in config.SECRETS.values()), name)
+                else:
+                    self.assertNotIn("value", r)
+
     def test_keychain_failure_is_logged_without_the_token(self):
         self.home()
         err = io.StringIO()
