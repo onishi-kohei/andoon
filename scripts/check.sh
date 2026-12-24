@@ -24,5 +24,7 @@ if [ "${1:-}" = mac ]; then
   echo "== 画面と裏側の会話（見本データ）"
   xcrun swiftc -swift-version 5 -o build/bridge macos/Backend.swift tests/bridge/main.swift
   build/bridge /usr/bin/python3 "$PWD"
+  echo "== 画面の操作のシナリオ（@mac。ビルドしたアプリを見本データで起動する）"
+  ANDOON_APP="$PWD/build/Andoon.app/Contents/MacOS/Andoon" "$PY" -W error::SyntaxWarning -m unittest tests/test_features.py -v
 fi
 echo "すべて通りました"

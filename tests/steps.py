@@ -1,6 +1,8 @@
 """シナリオのステップの定義。アプリは、外のサービスと Claude を代役に差し替えて動かす。"""
 import copy
 import json
+import os
+import subprocess
 import tempfile
 import time
 
@@ -22,8 +24,19 @@ class World:
         self.dir = tempfile.TemporaryDirectory()
         self.flows, self.conf, self.engine, self.slack = [], dict(ALL_DAY), FakeEngine(), FakeSource()
         self.notified, self.refused, self._app, self.n = [], None, None, 0
+        self.mac, self.mac_log, self.mac_result = None, None, None
 
     def close(self):
+        if self.mac:
+            # 起動したアプリは、シナリオの成否にかかわらず必ず止める
+            if self.mac.poll() is None:
+                self.mac.terminate()
+                try:
+                    self.mac.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.mac.kill()
+                    self.mac.wait()
+            self.mac_log.close()
         if self._app:
             self.store.db.close()
         self.dir.cleanup()
@@ -44,6 +57,25 @@ class World:
                          at=time.time() - minutes_ago * 60, meta={"why": "投稿", "channel": "C1", "thread_ts": str(self.n)})
         self.app.take([self.last], [])
         self.drain()
+
+    def mac_selftest(self, name, timeout=60):
+        """ビルド済みのアプリを見本データで起動し、画面の操作（自己テスト）の結果の行が出るか、終了するまで待つ。"""
+        assert os.path.isfile(self.mac_app), "ANDOON_APP の場所にアプリがありません: %s" % self.mac_app
+        self.mac_name = name
+        self.mac_log = open(os.path.join(self.dir.name, "mac.log"), "w+b")
+        self.mac = subprocess.Popen([self.mac_app, "--demo", "--selftest", name],
+                                    stdout=subprocess.DEVNULL, stderr=self.mac_log)
+        end = time.time() + timeout
+        while time.time() < end and self.mac.poll() is None and not self.mac_result:
+            time.sleep(0.3)
+            self.mac_result = next((x for x in self.mac_output().splitlines() if x.startswith("selftest:")), None)
+        if self.mac_result:
+            time.sleep(1)  # 結果を書いた直後に落ちる場合も拾う
+
+    def mac_output(self):
+        self.mac_log.flush()
+        with open(self.mac_log.name, encoding="utf-8", errors="replace") as f:
+            return f.read()
 
     def drain(self):
         while self.app.work_once():
@@ -96,7 +128,23 @@ def _(w):
     w.slack.fail = True
 
 
+@step(r"見本データでアプリを起動している")
+def _(w):
+    # 起動は最初の「もし」で行う。行う操作を、起動のときに引数で渡すため
+    w.mac_app = os.environ["ANDOON_APP"]
+
+
 # ---- もし ----
+
+@step(r"ワークフローを新しく作り、編集画面で「(やめる|保存)」を押す")
+def _(w, button):
+    w.mac_selftest({"やめる": "editor-cancel", "保存": "editor-save"}[button])
+
+
+@step(r"保存してあるワークフローを編集画面で開き、「削除」を押す")
+def _(w):
+    w.mac_selftest("editor-delete")
+
 
 @step(r"「dev」に (\S+) から自分宛ての投稿「(.+)」が届く")
 def _(w, sender, text):
@@ -151,6 +199,15 @@ def _(w):
 
 
 # ---- ならば ----
+
+@step(r"アプリは動き続けている")
+def _(w):
+    tail = "\n".join(w.mac_output().splitlines()[-15:])
+    code = w.mac.poll()
+    assert code is None, "アプリが終了しました（終了コード %s）。出力の終わり:\n%s" % (code, tail)
+    want = "selftest: ok " + w.mac_name
+    assert w.mac_result == want, "「%s」が出るはずが、%r でした。出力の終わり:\n%s" % (want, w.mac_result, tail)
+
 
 @step(r"確認待ちが (\d+) 件ある")
 def _(w, n):

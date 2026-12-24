@@ -151,11 +151,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 }
             }
         }
+        if let i = args.firstIndex(of: "--selftest"), i + 1 < args.count {
+            selfTest(args[i + 1])
+        }
         if args.contains("--demo") {
             // 自動チェックが、ウィンドウが出たかを記録から確かめる
             DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
                 MainActor.assumeIsolated { _ = fputs("windows: \(self.mainWindows)\n", stderr) }
             }
+        }
+    }
+
+    private func after(_ seconds: Double, _ work: @escaping @MainActor () -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { MainActor.assumeIsolated { work() } }
+    }
+
+    /// 自動チェック用（--selftest 名前）。編集画面を出し、ボタンと同じ処理で閉じて、結果を標準エラーに1行書く。
+    /// 画面の再描画で落ちる不具合は裏側のテストでは拾えないので、実際のウィンドウで確かめる。
+    private func selfTest(_ name: String, tries: Int = 150) {
+        let model = Model.shared
+        func report(_ problem: String?) {
+            _ = fputs("selftest: \(problem == nil ? "ok" : "ng") \(name)\(problem.map { " " + $0 } ?? "")\n", stderr)
+        }
+        guard ["editor-cancel", "editor-save", "editor-delete"].contains(name) else {
+            return report("その名前の自己テストはありません")
+        }
+        // 見本データ（選択肢とワークフロー）が届き、ウィンドウが出るまで待つ
+        guard let catalog = model.catalog, let saved = model.state.workflows.first, mainWindows > 0 else {
+            if tries == 0 { return report("見本データかウィンドウの用意ができませんでした") }
+            return after(0.2) { self.selfTest(name, tries: tries - 1) }
+        }
+        model.page = .flows
+        model.editing = name == "editor-delete" ? saved : catalog.blank
+        after(2) {
+            guard let open = model.editing else { return report("編集画面が開いていません") }
+            switch name {
+            case "editor-save":
+                model.saveFlow(open, thenTest: false)
+            case "editor-delete":
+                model.send("wf_delete", FlowIdArgs(id: open.id, on: nil))
+                model.editing = nil
+            default:
+                model.editing = nil
+            }
+            self.after(3) { report(model.editing == nil ? nil : "編集画面が閉じていません") }
         }
     }
 
