@@ -39,6 +39,8 @@ final class Model: ObservableObject {
     @Published var message: String?
     @Published var dead: String?
     @Published var demo = false
+    /// 最後に画面に出た編集画面のワークフローの ID。自動チェックが、編集画面が本当に出たかを確かめるのに使う
+    var editorShown: String?
     var openMain: (() -> Void)?
     private var backend: Backend?
 
@@ -154,6 +156,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if let i = args.firstIndex(of: "--selftest"), i + 1 < args.count {
             selfTest(args[i + 1])
         }
+        if let edit = LaunchEdit(args) {
+            openEditor(edit)
+        }
         if args.contains("--demo") {
             // 自動チェックが、ウィンドウが出たかを記録から確かめる
             DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
@@ -219,6 +224,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             return st
         }
         return w
+    }
+
+    /// 自動チェック用（--demo --edit ID）。保存してあるワークフローの編集画面を開いたままにし、出たことを標準エラーに1行書く。
+    /// 画面を撮るための起動なので、開くだけにする。裏側には何も送らない（保存も削除もしない）。
+    private func openEditor(_ edit: LaunchEdit, tries: Int = 150) {
+        let model = Model.shared
+        func report(_ ok: Bool, _ note: String) {
+            _ = fputs("editor: \(ok ? "ok" : "ng") \(edit.id) \(note)\n", stderr)
+        }
+        // LaunchEdit が --demo を見ているが、呼び出し方が変わっても本物のデータでは動かないよう、ここでも確かめる
+        guard model.demo else { return report(false, "見本データのときだけ使えます") }
+        guard let catalog = model.catalog, !model.state.workflows.isEmpty, mainWindows > 0 else {
+            if tries == 0 { return report(false, "見本データかウィンドウの用意ができませんでした") }
+            return after(0.2) { self.openEditor(edit, tries: tries - 1) }
+        }
+        let before = model.state.workflows
+        guard var w = before.first(where: { $0.id == edit.id }) else { return report(false, "その ID のワークフローはありません") }
+        let places = catalog.events.first { $0.key == w.trigger.event }?.places ?? []
+        if let place = edit.place {
+            guard places.contains(where: { $0.key == place }) else { return report(false, "その場所は選択肢にありません") }
+            // 選んだボタンと選んでいないボタンの違いを撮るため。編集中の写しを変えるだけで、保存はしない
+            w.trigger.places = [place]
+        }
+        model.page = .flows
+        model.editing = w
+        waitEditor(edit.id, tries: 50) { shown in
+            guard shown else { return report(false, "編集画面が出ていません") }
+            // もし保存や削除が起きていれば、裏側から新しい状態が届く。それを待ってから見比べる
+            self.after(3) {
+                guard let open = model.editing else { return report(false, "編集画面が閉じました") }
+                report(true, "places=\(places.count) chosen=\(open.trigger.places.count) steps=\(open.steps.count) "
+                    + "workflows=\(model.state.workflows.count) unchanged=\(model.state.workflows == before)")
+            }
+        }
+    }
+
+    private func waitEditor(_ id: String, tries: Int, done: @escaping @MainActor (Bool) -> Void) {
+        if Model.shared.editorShown == id && mainWindows > 0 { return done(true) }
+        if tries == 0 { return done(false) }
+        after(0.2) { self.waitEditor(id, tries: tries - 1, done: done) }
     }
 
     private var mainWindows: Int {
@@ -741,6 +786,7 @@ struct FlowsPage: View {
     var body: some View {
         if let editing = model.editing, let catalog = model.catalog {
             FlowEditor(w: present($model.editing, or: editing), catalog: catalog)
+                .onAppear { model.editorShown = editing.id }
         } else {
             list
         }
