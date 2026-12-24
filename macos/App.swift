@@ -143,6 +143,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if let i = args.firstIndex(of: "--page"), i + 1 < args.count, let page = Page(rawValue: args[i + 1]) {
             Model.shared.page = page
         }
+        // メニューバー常駐の構成では、起動時にウィンドウが開かないことがある。開いていなければ開く
+        for delay in [0.6, 2.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                MainActor.assumeIsolated {
+                    if self.mainWindows == 0 { Model.shared.show(Model.shared.page ?? .notices) }
+                }
+            }
+        }
+        if args.contains("--demo") {
+            // 自動チェックが、ウィンドウが出たかを記録から確かめる
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+                MainActor.assumeIsolated { _ = fputs("windows: \(self.mainWindows)\n", stderr) }
+            }
+        }
+    }
+
+    private var mainWindows: Int {
+        NSApplication.shared.windows.filter { $0.isVisible && $0.canBecomeMain }.count
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
