@@ -26,7 +26,8 @@ rc=0
 if [ "$rc" = 1 ]; then
   echo "ずれていますが、マージのときに自動で直ります。手元で直すなら python3 scripts/sync-docs.py"
 elif [ "$rc" != 0 ]; then
-  echo "README の生成部分を作れませんでした（終了コード $rc）。上の表示を見て直してください"
+  # ${rc} と波かっこで区切る。Mac の bash 3.2 は、$rc のすぐあとに全角の文字が続くと、その文字を壊して出す
+  echo "README の生成部分を作れませんでした（終了コード ${rc}）。上の表示を見て直してください"
   exit "$rc"
 fi
 
