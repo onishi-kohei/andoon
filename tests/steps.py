@@ -203,6 +203,11 @@ def _(w):
     w.mac_selftest("editor-delete")
 
 
+@step(r"改行のある文面の返信と投稿を入れたワークフローを編集画面で開き、「保存」を押す")
+def _(w):
+    w.mac_selftest("editor-multiline")
+
+
 @step(r"ワークフロー「([^」]+)」の編集画面を、場所「([^」]+)」を選んだ状態で開いて起動する")
 def _(w, name, place):
     # 起動の引数には ID を渡す。シナリオには、利用者が画面で見る名前を書く
@@ -282,6 +287,13 @@ def _(w):
     assert code is None, "アプリが終了しました（終了コード %s）。出力の終わり:\n%s" % (code, tail)
     want = "selftest: ok " + w.mac_name
     assert w.mac_result == want, "「%s」が出るはずが、%r でした。出力の終わり:\n%s" % (want, w.mac_result, tail)
+
+
+@step(r"保存された返信と投稿の文面は、どちらも (\d+) 行のまま")
+def _(w, n):
+    # アプリが、裏側から届いた保存後の定義の文面の行数を1行に書く（App.swift の selfTest）
+    got = [x for x in w.mac_output().splitlines() if x.startswith("saved-lines:")]
+    assert got == ["saved-lines: %s %s" % (n, n)], "保存された文面の行数の記録は %r でした" % got
 
 
 @step(r"編集画面が開いていて、場所の選択肢が (\d+) つあり、(\d+) つが選ばれている")
@@ -424,7 +436,14 @@ def launch(w, demo_mode=False):
         w.store.db.close()
     w.host = host.Host(io.StringIO(), demo_mode)
     w._app, w.store = w.host.app, w.host.store
+    stand_in(w)
     return w.host
+
+
+def stand_in(w):
+    """Slack への送り先を代役にする。本物には接続しない。設定を保存すると送り先が作り直されるので、そのあとにも呼ぶ。"""
+    if not w.host.demo:
+        w.host.app.sources = [w.slack]
 
 
 def running(w):
@@ -445,6 +464,8 @@ def _(w, label):
     f = form(w)
     f["slack"]["channels"] = [{"key": CHANNEL, "value": label}]
     w.host.do("config_save", {"config": f, "secrets": {}})
+    # 「「決済」に … から投稿が届く」のステップが、この名前で ID を引けるようにする
+    w.ids[label], w.channels = CHANNEL, {CHANNEL: label}
 
 
 @step(r"設定で、1日の費用の上限を (\d+) ドルにしてある")
@@ -610,3 +631,86 @@ def _(w):
         for name in names:
             with open(os.path.join(folder, name), "rb") as f:
                 assert OLD_TOKEN.encode() not in f.read(), "%s にトークンが書かれていました" % name
+
+
+# ---- 送る文面の改行（features/message.feature）----
+# 画面と同じく、選択肢（wf_meta）のひな形から定義を作り、保存の口（wf_save）を通す。定義を直接は書き込まない。
+
+LINES = r"((?:「[^」]*」)+)の (\d+) 行"
+
+
+def lines(quoted, n):
+    """「1行目」「」「3行目」の形を、改行でつないだ文面にする。行数は、書き間違いに気づくために確かめる。"""
+    got = re.findall(r"「([^」]*)」", quoted)
+    assert len(got) == int(n), "シナリオの行数が合いません: %r" % got
+    return "\n".join(got)
+
+
+def shown(text):
+    return "%r（%d 行）" % (text, text.count("\n") + 1)
+
+
+def wire(obj):
+    """画面と裏側は JSON の1行で会話するので、同じ形に直してから渡す。"""
+    return json.loads(json.dumps(obj, ensure_ascii=False))
+
+
+def step_key(w, label):
+    hit = [s for s in running(w).do("wf_meta", {})["catalog"]["steps"] if s["label"] == label]
+    assert hit, "その名前の「やること」はありません: %s" % label
+    return hit[0]["key"]
+
+
+def save_flow(w, flow):
+    w.saved = running(w).do("wf_save", {"workflow": wire(flow)})["workflow"]
+    stand_in(w)
+
+
+@step(r"設定で、届いた投稿を待たずにすぐ扱うようにしてある")
+def _(w):
+    f = form(w)
+    f.update(gather_seconds=0, work_hours=ALL_DAY["work_hours"], workdays=ALL_DAY["workdays"])
+    w.host.do("config_save", {"config": f, "secrets": {}})
+
+
+@step(r"「([^」]+)」の文面を" + LINES + r"にして、ワークフロー「([^」]+)」を保存する")
+def _(w, label, quoted, n, name):
+    catalog = running(w).do("wf_meta", {})["catalog"]
+    st = dict([s for s in catalog["steps"] if s["key"] == step_key(w, label)][0]["blank"], text=lines(quoted, n))
+    if st["type"] == "slack_post":
+        st["channel"] = catalog["channels"][0]["key"]
+    save_flow(w, dict(catalog["blank"], name=name, trigger=dict(catalog["blank"]["trigger"], when=[]), steps=[st]))
+
+
+@step(r"そのワークフローの「実行前に確認する」をオフにして、保存し直す")
+def _(w):
+    # 編集画面で開き直したときと同じく、保存してある定義を元にする
+    flow = [x for x in w.host.app.state()["workflows"] if x["id"] == w.saved["id"]][0]
+    save_flow(w, dict(flow, steps=[dict(s, confirm=False) for s in flow["steps"]]))
+
+
+@step(r"確認待ちを、内容を変えずに実行する")
+def _(w):
+    run = [r for r in w.host.app.state()["runs"] if r["state"] == "waiting"][0]
+    w.host.do("run", wire({"id": run["id"], "act": "approve", "text": run["pending"]}))
+    w.drain()
+
+
+@step(r"ワークフロー「([^」]+)」の「([^」]+)」の文面は" + LINES)
+def _(w, name, label, quoted, n):
+    flows = [x for x in wire(w.host.app.state()["workflows"]) if x["name"] == name]
+    assert flows, "ワークフロー「%s」がありません" % name
+    got = [s["text"] for s in flows[0]["steps"] if s["type"] == step_key(w, label)]
+    assert got == [lines(quoted, n)], "文面は %s でした" % "、".join(shown(t) for t in got)
+
+
+@step(r"確認待ちの内容は" + LINES)
+def _(w, quoted, n):
+    got = [r["pending"] for r in wire(w.host.app.state()["runs"]) if r["state"] == "waiting"]
+    assert got == [lines(quoted, n)], "確認待ちの内容は %s でした" % "、".join(shown(t) for t in got)
+
+
+@step(r"Slack に送られた文面は" + LINES)
+def _(w, quoted, n):
+    got = [t for _where, t in w.slack.sent]
+    assert got == [lines(quoted, n)], "送られた文面は %s でした" % ("、".join(shown(t) for t in got) or "ありません")

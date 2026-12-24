@@ -178,7 +178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         func report(_ problem: String?) {
             _ = fputs("selftest: \(problem == nil ? "ok" : "ng") \(name)\(problem.map { " " + $0 } ?? "")\n", stderr)
         }
-        guard ["editor-cancel", "editor-save", "editor-delete"].contains(name) else {
+        guard ["editor-cancel", "editor-save", "editor-delete", "editor-multiline"].contains(name) else {
             return report("その名前の自己テストはありません")
         }
         // 見本データ（選択肢とワークフロー）が届き、ウィンドウが出るまで待つ
@@ -187,12 +187,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             return after(0.2) { self.selfTest(name, tries: tries - 1) }
         }
         model.page = .flows
-        model.editing = name == "editor-delete" ? saved : catalog.blank
+        model.editing = name == "editor-delete" ? saved : name == "editor-multiline" ? multiline(catalog) : catalog.blank
         after(2) {
             guard let open = model.editing else { return report("編集画面が開いていません") }
             switch name {
             case "editor-save":
                 model.saveFlow(open, thenTest: false)
+            case "editor-multiline":
+                model.saveFlow(open, thenTest: false)
+                return self.after(3) {
+                    guard model.editing == nil else { return report("編集画面が閉じていません") }
+                    // 裏側から届いた一覧（保存された定義）の文面を見る
+                    let texts = model.state.workflows.first { $0.name == open.name }?.steps.map(\.text)
+                    let counts = (texts ?? []).map { String($0.components(separatedBy: "\n").count) }
+                    _ = fputs("saved-lines: \(counts.joined(separator: " "))\n", stderr)
+                    report(texts == open.steps.map(\.text) ? nil : "保存された文面が、入れた文面と違います")
+                }
             case "editor-delete":
                 model.send("wf_delete", FlowIdArgs(id: open.id, on: nil))
                 model.editing = nil
@@ -201,6 +211,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             }
             self.after(3) { report(model.editing == nil ? nil : "編集画面が閉じていません") }
         }
+    }
+
+    /// 改行のある文面を入れた「元の場所に返信する」と「Slack のチャンネルに投稿する」を並べた、新しいワークフロー。
+    private func multiline(_ catalog: Catalog) -> Workflow {
+        var w = catalog.blank
+        w.name = "改行のある文面"
+        w.steps = ["reply", "slack_post"].compactMap { key in
+            guard var st = catalog.steps.first(where: { $0.key == key })?.blank else { return nil }
+            st.text = "1行目\n\n3行目 {{from}}"
+            st.channel = key == "slack_post" ? catalog.channels.first?.key ?? "" : ""
+            return st
+        }
+        return w
     }
 
     /// 自動チェック用（--demo --edit ID）。保存してあるワークフローの編集画面を開いたままにし、出たことを標準エラーに1行書く。
@@ -548,6 +571,25 @@ struct ReviewPage: View {
     }
 }
 
+/// 外へ送る文面を書く、複数行の欄。最初から数行分の高さがあり、長くなったら欄の中でスクロールする。
+/// 確認待ちと編集画面で同じ見た目にするため、1か所にまとめる。
+@MainActor
+struct MessageArea: View {
+    var label: String
+    @Binding var text: String
+
+    var body: some View {
+        TextEditor(text: $text)
+            .font(.body)
+            .frame(minHeight: 90, maxHeight: 300)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(6)
+            .background(Color(nsColor: .textBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .accessibilityLabel(label)
+    }
+}
+
 /// 外への書き込みを実行する前の確認。内容は直してから実行できる。
 @MainActor
 struct ReviewCard: View {
@@ -563,14 +605,7 @@ struct ReviewCard: View {
             Text(run.pendingLabel ?? "").font(.headline)
             Text(verbatim: "\(run.wfName)\(run.test ? "（試し実行）" : "")　\(run.title ?? "")")
                 .font(.callout).foregroundStyle(.secondary)
-            TextEditor(text: text)
-                .font(.body)
-                .frame(minHeight: 90, maxHeight: 300)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(6)
-                .background(Color(nsColor: .textBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                .accessibilityLabel("内容: \(run.pendingLabel ?? "")")
+            MessageArea(label: "内容: \(run.pendingLabel ?? "")", text: text)
             if let note = run.note { Text(note).font(.callout).foregroundStyle(.secondary) }
             if let error = run.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
             HStack {
@@ -929,15 +964,13 @@ struct FlowEditor: View {
                 TextField("本文", text: f(i, \.text, ""), axis: .vertical).textFieldStyle(.roundedBorder)
                 Toggle("Mac の通知も出す", isOn: f(i, \.alert, true))
             }
-            if type == "reply" {
-                TextField("送る文面", text: f(i, \.text, ""), axis: .vertical).textFieldStyle(.roundedBorder)
-            }
+            if type == "reply" { messageField(i) }
             if type == "slack_post" {
                 Picker("投稿先", selection: f(i, \.channel, "")) {
                     Text("選んでください").tag("")
                     ForEach(catalog.channels, id: \.key) { Text($0.value).tag($0.key) }
                 }
-                TextField("送る文面", text: f(i, \.text, ""), axis: .vertical).textFieldStyle(.roundedBorder)
+                messageField(i)
             }
             if type == "jira_transition" {
                 TextField("変更後の状態名", text: f(i, \.status, ""), prompt: Text("例: 進行中")).textFieldStyle(.roundedBorder)
@@ -945,6 +978,14 @@ struct FlowEditor: View {
             if ["reply", "slack_post", "jira_transition"].contains(type) {
                 Toggle("実行前に確認する（オフにすると自動で実行）", isOn: f(i, \.confirm, true))
             }
+        }
+    }
+
+    // 複数行の欄には入力例を出せないので、何を書く欄かを上に書く
+    private func messageField(_ i: Int) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("送る文面（改行できます）")
+            MessageArea(label: "送る文面", text: f(i, \.text, ""))
         }
     }
 
