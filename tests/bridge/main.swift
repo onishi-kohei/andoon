@@ -1,5 +1,12 @@
 import Foundation
 setvbuf(stdout, nil, _IONBF, 0)
+// 編集画面を開く起動引数は、見本データ（--demo）のときだけ効く。本物のデータでは読まない
+guard LaunchEdit(["Andoon", "--edit", "t-slack-mention", "--edit-place", "C1"]) == nil,
+      LaunchEdit(["Andoon", "--demo", "--edit"]) == nil, LaunchEdit(["Andoon", "--demo"]) == nil,
+      let e1 = LaunchEdit(["Andoon", "--demo", "--edit", "t-slack-mention", "--edit-place", "C1"]), e1.id == "t-slack-mention", e1.place == "C1",
+      let e2 = LaunchEdit(["Andoon", "--demo", "--edit", "t-slack-canned"]), e2.id == "t-slack-canned", e2.place == nil
+else { print("NG: 起動引数 --edit の読み方が違います"); exit(3) }
+print("launch-edit ok")
 let b = Backend(); var n = 0; var approved = false; var saved = false; var canned = false
 b.onState = { s in n += 1
   if !saved, s.workflows.count == 6 { saved = true

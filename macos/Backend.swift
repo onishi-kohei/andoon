@@ -55,6 +55,19 @@ struct Pair: Codable, Equatable {
     var value = ""
 }
 
+/// 起動引数「--edit ワークフローのID [--edit-place 場所のID]」。自動チェックが編集画面を撮るために使う。
+/// 見本データ（--demo）のときだけ読む。本物のデータでは、引数ひとつで画面や定義が動くことがないようにする。
+struct LaunchEdit: Equatable {
+    var id: String
+    var place: String?
+
+    init?(_ args: [String]) {
+        guard args.contains("--demo"), let i = args.firstIndex(of: "--edit"), i + 1 < args.count else { return nil }
+        id = args[i + 1]
+        if let j = args.firstIndex(of: "--edit-place"), j + 1 < args.count { place = args[j + 1] }
+    }
+}
+
 struct Workflow: Codable, Equatable, Identifiable {
     var id: String
     var name: String

@@ -12,7 +12,7 @@ from unittest import mock
 from bdd import step
 from test_app import ALL_DAY, FakeEngine, FakeSource, item
 
-from andoon import config, core, host, sources
+from andoon import config, core, demo, host, sources
 from andoon import workflows as wf
 from andoon.store import Store
 
@@ -78,17 +78,30 @@ class World:
 
     def mac_selftest(self, name, timeout=60):
         """ビルド済みのアプリを見本データで起動し、画面の操作（自己テスト）の結果の行が出るか、終了するまで待つ。"""
-        assert os.path.isfile(self.mac_app), "ANDOON_APP の場所にアプリがありません: %s" % self.mac_app
         self.mac_name = name
+        self.mac_launch(["--selftest", name], "selftest:", timeout)
+
+    def mac_launch(self, args, prefix, timeout=60):
+        """見本データで起動し、標準エラーに prefix で始まる行が出るか、終了するまで待つ。"""
+        assert os.path.isfile(self.mac_app), "ANDOON_APP の場所にアプリがありません: %s" % self.mac_app
         self.mac_log = open(os.path.join(self.dir.name, "mac.log"), "w+b")
-        self.mac = subprocess.Popen([self.mac_app, "--demo", "--selftest", name],
-                                    stdout=subprocess.DEVNULL, stderr=self.mac_log)
+        self.mac = subprocess.Popen([self.mac_app, "--demo"] + args, stdout=subprocess.DEVNULL, stderr=self.mac_log)
         end = time.time() + timeout
         while time.time() < end and self.mac.poll() is None and not self.mac_result:
             time.sleep(0.3)
-            self.mac_result = next((x for x in self.mac_output().splitlines() if x.startswith("selftest:")), None)
+            self.mac_result = next((x for x in self.mac_output().splitlines() if x.startswith(prefix)), None)
         if self.mac_result:
             time.sleep(1)  # 結果を書いた直後に落ちる場合も拾う
+
+    def mac_editor(self):
+        """「editor: ok ID 名前=値 …」の行を読む。編集画面が出ていなければ、ここで失敗にする。"""
+        tail = "\n".join(self.mac_output().splitlines()[-15:])
+        code = self.mac.poll()
+        assert code is None, "アプリが終了しました（終了コード %s）。出力の終わり:\n%s" % (code, tail)
+        words = (self.mac_result or "").split()
+        assert words[:3] == ["editor:", "ok", self.mac_name], \
+            "「editor: ok %s」が出るはずが、%r でした。出力の終わり:\n%s" % (self.mac_name, self.mac_result, tail)
+        return dict(x.split("=", 1) for x in words[3:])
 
     def mac_output(self):
         self.mac_log.flush()
@@ -195,6 +208,14 @@ def _(w):
     w.mac_selftest("editor-multiline")
 
 
+@step(r"ワークフロー「([^」]+)」の編集画面を、場所「([^」]+)」を選んだ状態で開いて起動する")
+def _(w, name, place):
+    # 起動の引数には ID を渡す。シナリオには、利用者が画面で見る名前を書く
+    w.mac_name = next(f["id"] for f in demo.flows() if f["name"] == name)
+    cid = next(k for k, v in demo.conf()["slack"]["channels"].items() if v == place)
+    w.mac_launch(["--edit", w.mac_name, "--edit-place", cid], "editor:")
+
+
 @step(r"「([^」]+)」に (\S+) から自分宛ての投稿「(.+)」が届く")
 def _(w, channel, sender, text):
     w.arrive(sender, text, tags=("mention",), channel=channel)
@@ -273,6 +294,18 @@ def _(w, n):
     # アプリが、裏側から届いた保存後の定義の文面の行数を1行に書く（App.swift の selfTest）
     got = [x for x in w.mac_output().splitlines() if x.startswith("saved-lines:")]
     assert got == ["saved-lines: %s %s" % (n, n)], "保存された文面の行数の記録は %r でした" % got
+
+
+@step(r"編集画面が開いていて、場所の選択肢が (\d+) つあり、(\d+) つが選ばれている")
+def _(w, places, chosen):
+    got = w.mac_editor()
+    assert (got.get("places"), got.get("chosen")) == (places, chosen), "アプリの報告: %s" % w.mac_result
+
+
+@step(r"保存してあるワークフローは (\d+) つのままで、中身も変わっていない")
+def _(w, n):
+    got = w.mac_editor()
+    assert (got.get("workflows"), got.get("unchanged")) == (n, "true"), "アプリの報告: %s" % w.mac_result
 
 
 @step(r"確認待ちが (\d+) 件ある")
@@ -479,6 +512,23 @@ def _(w, label, name):
     put(w, "workflows.json", [dict(a_flow(name), id="w-old")], "old")
 
 
+def fresh(w):
+    """起動すると「引き継ぎは済み」の印が付く。印がまだない状態を作るステップは、起動より前でないと意味がない。"""
+    assert w.host is None, "アプリを起動したあとでは、初回の起動の前の状態を作れません"
+
+
+@step(r"まだ一度も起動していない保存先に、チャンネル「(.+)」の設定がある")
+def _(w, label):
+    fresh(w)
+    put(w, "config.json", {"slack": {"channels": {CHANNEL: label}}})
+
+
+@step(r"まだ一度も起動していない保存先に、ワークフロー「(.+)」がある")
+def _(w, name):
+    fresh(w)
+    put(w, "workflows.json", [dict(a_flow(name), id="w-now")])
+
+
 @step(r"以前の名前のキーチェーンに Slack のトークンがある")
 def _(w):
     home(w)
@@ -558,6 +608,12 @@ def _(w, usd):
 def _(w, name):
     got = [x["name"] for x in w.host.app.state()["workflows"]]
     assert name in got, "ワークフローは %r でした" % got
+
+
+@step(r"ワークフロー「(.+)」はない")
+def _(w, name):
+    got = [x["name"] for x in w.host.app.state()["workflows"]]
+    assert name not in got, "ワークフローは %r でした" % got
 
 
 @step(r"エラーは出ていない")
