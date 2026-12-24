@@ -512,6 +512,23 @@ def _(w, label, name):
     put(w, "workflows.json", [dict(a_flow(name), id="w-old")], "old")
 
 
+def fresh(w):
+    """起動すると「引き継ぎは済み」の印が付く。印がまだない状態を作るステップは、起動より前でないと意味がない。"""
+    assert w.host is None, "アプリを起動したあとでは、初回の起動の前の状態を作れません"
+
+
+@step(r"まだ一度も起動していない保存先に、チャンネル「(.+)」の設定がある")
+def _(w, label):
+    fresh(w)
+    put(w, "config.json", {"slack": {"channels": {CHANNEL: label}}})
+
+
+@step(r"まだ一度も起動していない保存先に、ワークフロー「(.+)」がある")
+def _(w, name):
+    fresh(w)
+    put(w, "workflows.json", [dict(a_flow(name), id="w-now")])
+
+
 @step(r"以前の名前のキーチェーンに Slack のトークンがある")
 def _(w):
     home(w)
@@ -591,6 +608,12 @@ def _(w, usd):
 def _(w, name):
     got = [x["name"] for x in w.host.app.state()["workflows"]]
     assert name in got, "ワークフローは %r でした" % got
+
+
+@step(r"ワークフロー「(.+)」はない")
+def _(w, name):
+    got = [x["name"] for x in w.host.app.state()["workflows"]]
+    assert name not in got, "ワークフローは %r でした" % got
 
 
 @step(r"エラーは出ていない")
