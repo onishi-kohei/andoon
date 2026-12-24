@@ -23,11 +23,14 @@ Slack・GitHub・Jira・Confluence の出来事を受け取り、利用者が組
 | `tests/test_app.py` | 部品ごとの細かいテスト |
 | `tests/bridge/main.swift` | 画面と裏側の会話を、見本データで端から端まで通すテスト |
 | `scripts/check.sh` | チェック一式。CI も同じものを使う |
+| `scripts/sync-docs.py` | README の生成部分（目印で囲んだ表）を、コードから作り直す |
+| `scripts/docdata.py` | README と仕様書に載せる一覧を、コードから取り出す |
 
 ## よく使うコマンド
 
     bash scripts/check.sh                           # lint、シナリオ、テスト、仕様書の生成
     bash scripts/check.sh mac                       # Mac があるとき: ビルドと会話のテストも
+    python3 scripts/sync-docs.py                    # README の生成部分を、コードから作り直す
     python3 -m unittest tests/test_features.py -v   # シナリオだけを、名前つきで実行
     bash build.sh                                   # Mac でアプリを作って入れる
 
@@ -36,7 +39,8 @@ Slack・GitHub・Jira・Confluence の出来事を受け取り、利用者が組
 1. **BDD で進める。** 先に `features/` のシナリオを書くか直し、失敗するのを見てから実装する。詳しくは `.claude/rules/bdd.md`。
 2. **安全の約束を弱めない。** `.claude/rules/safety.md`。
 3. **Issue → PR → CI → 自動マージ。** main に直接 push しない。`.claude/rules/issues.md`。
-4. Issue を1つ実装するときの手順は、スキル `/implement-issue` にまとめてある。
+4. **ドキュメントの差分を、同じ PR で直す。** 種類や初期値の表は `python3 scripts/sync-docs.py` で作り直し、文章は自分で直す。どこを直すかは `.claude/rules/docs.md`。全体を見直すときはスキル `/sync-docs`。
+5. Issue を1つ実装するときの手順は、スキル `/implement-issue` にまとめてある。
 
 ## 書き方
 
@@ -44,4 +48,3 @@ Slack・GitHub・Jira・Confluence の出来事を受け取り、利用者が組
 - コメントは「なぜそうしているか」だけを書く。
 - 例外を握りつぶさない。失敗は画面か記録に出す。
 - 外部ライブラリは足さない（Python は標準ライブラリのみ、Swift は Apple のフレームワークのみ）。
-- 動作を変えたら、同じ PR で `README.md` と `docs/spec/build.py` も合わせる。

@@ -80,8 +80,45 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: src
-      - run: |
-          gh pr merge --squash --delete-branch "$PR"
+      # ドキュメントの直しを PR のブランチに積むため、CI が確かめた PR の先頭のコミットも pr/ に取り出す
+      - uses: actions/checkout@v4
+        with:
+          path: pr
+          ref: ${{ github.event.pull_request.head.sha }}
+      # コードから作る部分（README の「生成」の目印の中）がずれていたら、マージの前に直して PR に積む。
+      # GITHUB_TOKEN での push は CI を起こさないので、ここで直してもチェックのやり直しにはならない
+      - name: ドキュメントの生成部分をコードに合わせる
+        shell: bash
+        working-directory: pr
+        run: |
+          if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            echo "よそのリポジトリからの PR には push できないので、何もしません"; exit 0
+          fi
+          if [ ! -f scripts/sync-docs.py ]; then
+            echo "この PR のブランチには scripts/sync-docs.py がまだないので、何もしません"; exit 0
+          fi
+          python3 scripts/sync-docs.py
+          if git diff --quiet -- README.md; then
+            echo "ずれはありません"; exit 0
+          fi
+          git diff --stat -- README.md
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "ドキュメントをコードに合わせる（自動）" -- README.md
+          # 先頭が動いていたら（CI のあとに push があったら）失敗させる。確かめていないコミットを巻き込まない
+          git push origin "HEAD:refs/heads/$HEAD_REF"
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+      - shell: bash
+        run: |
+          # マージするのは、CI が確かめたコミット（と、上で積んだドキュメントの直し）に限る。
+          # push の直後は GitHub がマージできるかを計算し直しているので、少し待ってやり直す
+          head=$(git -C pr rev-parse HEAD)
+          for try in 1 2 3 4 5 6; do
+            gh pr merge --squash --delete-branch --match-head-commit "$head" "$PR" && break
+            if [ "$try" = 6 ]; then echo "::error::マージできませんでした"; exit 1; fi
+            sleep 10
+          done
           # マージした PR の画面を、main の画面として残す（GITHUB_TOKEN でのマージでは main の CI が動かないため）
           repo="repos/${{ github.repository }}"; pr="screens/pr-${{ github.event.pull_request.number }}"
           sha=$(gh api "$repo/git/ref/heads/$pr" --jq .object.sha) || exit 0

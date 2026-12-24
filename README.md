@@ -176,6 +176,7 @@ Slack アプリは**1人に1つ**作ってください。共用すると、出�
 | `andoon/sources.py` | 各サービスの読み書き、伏せ字 |
 | `andoon/socketmode.py` | Slack のリアルタイム受信 |
 | `andoon/engine.py` | Claude Code の呼び出し、権限、費用上限 |
+| `scripts/sync-docs.py` | この README の表のうち、コードから作る部分の生成 |
 
 ## 開発の進め方
 
@@ -183,4 +184,5 @@ Slack アプリは**1人に1つ**作ってください。共用すると、出�
 - PR は自動チェック（lint、テスト、Mac でのビルドと起動）を通ると自動でマージされます。止めたい PR には `hold` ラベルを付けます。
 - 各画面のスクリーンショットは、CI の成果物 `screens` から見られます。
 - 手元で確かめるときは `bash scripts/check.sh`（Mac なら `bash scripts/check.sh mac`）。決まりは `.claude/` にまとめてあります。
+- この README のうち、`<!-- 生成: … -->` で囲んだ表は、コードから `python3 scripts/sync-docs.py` で作ります。手では書き換えません。ずれたまま PR を出しても、自動マージの直前に CI が直します。文章の部分は、変更と同じ PR で直します。
 - 振る舞いの約束は `features/` の日本語のシナリオに書きます。実装は、先にシナリオを書いてから行います（BDD）。
