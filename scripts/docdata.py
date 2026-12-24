@@ -1,0 +1,127 @@
+"""ドキュメントに載せる一覧を、コードから取り出す。
+
+README（scripts/sync-docs.py）と機能仕様書（docs/spec/build.py）が同じものを使う。
+種類や初期値の正は andoon/ なので、ここでは値を書かずに読むだけにする。
+"""
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from andoon import config, engine  # noqa: E402
+from andoon import workflows as wf  # noqa: E402
+
+DAYS = "月火水木金土日"
+
+
+class DocError(Exception):
+    """コードにあるのに、ドキュメント側の説明が決まっていない。黙って抜かさずに止める。"""
+
+
+def _catalog():
+    # 「このきっかけで使えるやること」の判定を、編集画面と同じ場所（catalog）から取る
+    return wf.catalog(config.parse({}))
+
+
+def events():
+    """きっかけ: 名前、絞り込める種類、使えるやること、返信できるか。"""
+    return [{"key": e["key"], "label": e["label"], "when": [w["value"] for w in e["when"]],
+             "steps": [wf.STEPS[k] for k in e["steps"]], "reply": e["key"] in wf.REPLY_EVENTS}
+            for e in _catalog()["events"]]
+
+
+def steps():
+    """やること: 名前、外への書き込みか、使えるきっかけ。"""
+    cat = _catalog()["events"]
+    return [{"key": k, "label": label, "write": k in wf.WRITES,
+             "events": [e["label"] for e in cat if k in e["steps"]]}
+            for k, label in wf.STEPS.items()]
+
+
+def step_note(st):
+    """ひな形の中の「やること」1つに添える注記。なければ空。"""
+    if st["type"] in wf.WRITES:
+        return "確認あり" if st["confirm"] else "自動"
+    if st["type"] == "claude" and st["stop_if_unneeded"]:
+        return "不要なら止める"
+    return ""
+
+
+def templates():
+    """ひな形: 名前、きっかけ、絞り込み、やることの並び、最初から入っているか。"""
+    out = []
+    for t in wf.TEMPLATES:
+        tr = t["trigger"]
+        label, kinds = wf.EVENTS[tr["event"]]
+        narrow = [kinds[k] for k in tr["when"]] + ["「%s」を含む" % x for x in tr["contains"]]
+        seeded = t["id"] in wf.SEED
+        out.append({
+            "id": t["id"], "name": t["name"], "event": label, "narrow": narrow,
+            "time": tr["time"] if tr["event"] == "schedule" else "",
+            "steps": [(wf.STEPS[s["type"]], step_note(s)) for s in t["steps"]],
+            "state": ("有効" if t["enabled"] else "無効") if seeded else "ひな形のみ",
+        })
+    return out
+
+
+def access():
+    """Claude の権限: 名前と、時間切れまでの分。"""
+    return [{"key": k, "label": label, "minutes": engine.TIMEOUT[k] // 60, "default": k == wf.STEP["access"]}
+            for k, label in wf.ACCESS.items()]
+
+
+def variables():
+    return list(wf.VARS.items())
+
+
+def default(path):
+    """設定の初期値。path は "budget.daily_usd" の形。"""
+    v = config.DEFAULTS
+    for k in path.split("."):
+        v = v[k]
+    return v
+
+
+def setting_paths(d=None, prefix=""):
+    """設定の初期値にある項目を、"budget.daily_usd" の形で全部並べる。"""
+    d = config.DEFAULTS if d is None else d
+    out = []
+    for k, v in d.items():
+        # 中身を利用者が自由に足す辞書（チャンネル、フォルダ）は、1つの項目として数える
+        if isinstance(v, dict) and v:
+            out += setting_paths(v, prefix + k + ".")
+        else:
+            out.append(prefix + k)
+    return out
+
+
+def require_same(what, in_code, in_doc):
+    """コードにある種類と、説明を書いた種類が同じであることを確かめる。"""
+    missing = [k for k in in_code if k not in in_doc]
+    stale = [k for k in in_doc if k not in in_code]
+    if missing or stale:
+        raise DocError("%s: %s%s" % (
+            what,
+            "コードにあるのに説明がありません: %s。" % "、".join(missing) if missing else "",
+            "コードにないものの説明が残っています: %s。" % "、".join(stale) if stale else ""))
+
+
+def usd(x):
+    return "$%g" % x
+
+
+def hours():
+    return "〜".join(x.lstrip("0") for x in default("work_hours"))
+
+
+def workdays():
+    d = sorted(default("workdays"))
+    if len(d) > 2 and d == list(range(d[0], d[-1] + 1)):
+        return "%s〜%s" % (DAYS[d[0]], DAYS[d[-1]])
+    return "・".join(DAYS[i] for i in d)
+
+
+def on_off(path):
+    return "オン" if default(path) else "オフ"
