@@ -40,6 +40,8 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+    outputs:
+      screens: ${{ steps.screens.outputs.sha }}  # 撮った画像のコミット。PR の説明に貼るときに使う
     steps:
       - uses: actions/checkout@v4
       - name: 利用者の Mac と同じ Python でテスト
@@ -57,16 +59,75 @@ jobs:
           path: build/screens
           if-no-files-found: warn
       - name: 画面を screens/ ブランチにも置く（git だけで見られるようにする）
+        id: screens
         if: always()
         run: |
           name="screens/${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || 'main' }}"
+          url="https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}"
           cd build/screens && rm -rf .git && git init -q -b "$name"
-          git add -A . && git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -q -m "画面: ${{ github.sha }}"
-          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" "$name"
+          git add -A .
+          # PR の説明に貼った画像は、コミットを指している。main の画像は、前のコミットを親にして積み、
+          # 前の画像（どこかの PR の before）がどのブランチからも届かなくなって消えることがないようにする
+          parent=()
+          if [ "$name" = screens/main ] && git fetch -q --depth=1 "$url" screens/main; then
+            parent=(-p FETCH_HEAD)
+          fi
+          sha=$(git -c user.name=ci -c user.email=ci@users.noreply.github.com commit-tree "$(git write-tree)" "${parent[@]}" -m "画面: ${{ github.sha }}")
+          if [ "$name" = screens/main ]; then
+            git push "$url" "$sha:refs/heads/$name"
+          else
+            git push -f "$url" "$sha:refs/heads/$name"
+          fi
+          # 画像が1枚もなければ、説明に貼るコミットは渡さない（「撮れませんでした」と書かせる）
+          if ls ./*.png >/dev/null 2>&1; then echo "sha=$sha" >> "$GITHUB_OUTPUT"; fi
+
+  screens-note:
+    name: PR の説明に画面の before / after を入れる
+    needs: mac
+    # よそのリポジトリからの PR では動かさない（書き込めるトークンを渡さない）。
+    # Mac のジョブが途中で落ちても、撮れた分は貼る。撮れていなければ、そう書く
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      # 説明の書き換えで起きる pull_request の edited は、上の on: の types に入れていないので、CI はやり直しにならない
+      - name: 目印の間だけを書き換える
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/${{ github.repository }}"
+          before=$(gh api "$repo/git/ref/heads/screens/main" --jq .object.sha) || before=""
+          : > before.json; : > after.json
+          [ -z "$before" ] || gh api "$repo/git/trees/$before" > before.json
+          [ -z "$AFTER" ] || gh api "$repo/git/trees/$AFTER" > after.json
+          gh api --paginate "$repo/pulls/$NUMBER/files" --jq '.[] | .filename, (.previous_filename // empty)' > changed.txt
+          # 説明は引用符や記号を含むことがあるので、シェルの文字列に埋め込まず、JSON のままスクリプトに流す
+          status=0
+          gh api "$repo/pulls/$NUMBER" | python3 scripts/pr_screens.py --repo "${{ github.repository }}" \
+            --before "$before" ${before:+--before-tree before.json} \
+            --after "$AFTER" ${AFTER:+--after-tree after.json} --changed changed.txt > body.json || status=$?
+          if [ "$status" = 0 ] || [ "$status" = 1 ]; then
+            gh api -X PATCH "$repo/pulls/$NUMBER" --input body.json --silent
+            echo "説明を書き換えました"
+          fi
+          if [ "$status" != 0 ]; then
+            echo "::error::PR の説明に画面の before / after を入れられませんでした（終了コード $status）。上の出力を見てください"
+          fi
+          exit "$status"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          AFTER: ${{ needs.mac.outputs.screens }}
 
   automerge:
     name: 自動マージ
-    needs: [python, mac]
+    # screens-note も待つ。画面の before / after が説明に入っていない PR を、マージしないため
+    needs: [python, mac, screens-note]
     if: >-
       github.event_name == 'pull_request' && !github.event.pull_request.draft &&
       !contains(github.event.pull_request.labels.*.name, 'hold')
@@ -123,12 +184,31 @@ jobs:
             if [ "$try" = 6 ]; then echo "::error::マージできませんでした"; exit 1; fi
             sleep 10
           done
-          # マージした PR の画面を、main の画面として残す（GITHUB_TOKEN でのマージでは main の CI が動かないため）
+          # マージした PR の画面を、main の画面として残す（GITHUB_TOKEN でのマージでは main の CI が動かないため）。
+          # PR の説明に貼った画像はコミットを指しているので、前の main の画面（before）と、この PR の画面（after）の
+          # 両方を親にしたコミットを積む。ブランチを付け替えるだけだと、前の画面がどこからも届かなくなり、いずれ消えうる
           repo="repos/${{ github.repository }}"; pr="screens/pr-${{ github.event.pull_request.number }}"
           sha=$(gh api "$repo/git/ref/heads/$pr" --jq .object.sha) || exit 0
-          gh api -X PATCH "$repo/git/refs/heads/screens/main" -f sha="$sha" -F force=true --silent ||
-            gh api -X POST "$repo/git/refs" -f ref=refs/heads/screens/main -f sha="$sha" --silent || true
-          gh api -X DELETE "$repo/git/refs/heads/$pr" --silent || true
+          # ここで失敗しても、このステップは失敗にしない（次の「Issue を閉じる」まで進める）
+          kept=false
+          for try in 1 2 3; do  # ほかの PR のマージと重なると、付け替えが断られる。取り直してやり直す
+            tree=$(gh api "$repo/git/commits/$sha" --jq .tree.sha) || { sleep 3; continue; }
+            if old=$(gh api "$repo/git/ref/heads/screens/main" --jq .object.sha 2>/dev/null); then
+              new=$(jq -n --arg tree "$tree" --arg old "$old" --arg sha "$sha" \
+                '{message: "画面: PR ${{ github.event.pull_request.number }} のマージ", tree: $tree, parents: [$old, $sha]}' |
+                gh api -X POST "$repo/git/commits" --input - --jq .sha) &&
+                gh api -X PATCH "$repo/git/refs/heads/screens/main" -f sha="$new" --silent && kept=true && break
+            else
+              gh api -X POST "$repo/git/refs" -f ref=refs/heads/screens/main -f sha="$sha" --silent && kept=true && break
+            fi
+            sleep 3
+          done
+          if [ "$kept" = true ]; then
+            gh api -X DELETE "$repo/git/refs/heads/$pr" --silent || true
+          else
+            # 画像が届かなくならないよう、PR の画面のブランチは消さずに残す
+            echo "::warning::画面を screens/main に移せませんでした。$pr は残してあります"
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.html_url }}

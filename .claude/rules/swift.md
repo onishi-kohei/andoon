@@ -16,6 +16,7 @@ paths:
 
       git fetch origin screens/pr-番号 && git --work-tree=/tmp/shots checkout FETCH_HEAD -- . && git reset -q
 
+  PR の説明にも、CI が main の画像（before）と並べて入れる（`.claude/rules/issues.md` の「画面の before / after」）。どこを変えたか・見て分かったことは、説明の目印より上に書く。
   撮っているのは見本データでの5画面（知らせ、確認待ち、ワークフロー、実行の記録、設定）。main の最新は `screens/main`。
 - CI は、見本での起動時にウィンドウが1つ以上出ていることも確かめる（`scripts/screens.sh`）。
 - Optional の状態を画面に渡すとき、`Binding($optional)`（強制アンラップ）は使わない。nil にした直後の再描画で落ちる。`present($optional, or: 値)` を使う。

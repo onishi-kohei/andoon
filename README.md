@@ -182,12 +182,13 @@ Slack アプリは**1人に1つ**作ってください。共用すると、出�
 | `andoon/socketmode.py` | Slack のリアルタイム受信 |
 | `andoon/engine.py` | Claude Code の呼び出し、権限、費用上限 |
 | `scripts/sync-docs.py` | この README の表のうち、コードから作る部分の生成 |
+| `scripts/pr_screens.py` | PR の説明に、画面の変更前・変更後の画像を入れる |
 
 ## 開発の進め方
 
 - 要望や不具合は GitHub の Issue に書きます。`claude` ラベルが付いた Issue は、定期実行の Claude が拾って実装し、PR を出します。
 - PR は自動チェック（lint、テスト、Mac でのビルドと起動）を通ると自動でマージされます。止めたい PR には `hold` ラベルを付けます。
-- 各画面のスクリーンショットは、CI の成果物 `screens` から見られます。
+- 各画面のスクリーンショットは、CI の成果物 `screens` から見られます。PR の説明には、CI が、変更前（main）と変更後（その PR）の画像を並べて入れます。
 - 手元で確かめるときは `bash scripts/check.sh`（Mac なら `bash scripts/check.sh mac`）。決まりは `.claude/` にまとめてあります。
 - この README のうち、`<!-- 生成: … -->` で囲んだ表は、コードから `python3 scripts/sync-docs.py` で作ります。手では書き換えません。ずれたまま PR を出しても、自動マージの直前に CI が直します。文章の部分は、変更と同じ PR で直します。
 - 振る舞いの約束は `features/` の日本語のシナリオに書きます。実装は、先にシナリオを書いてから行います（BDD）。
