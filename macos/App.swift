@@ -153,11 +153,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 }
             }
         }
-        if let i = args.firstIndex(of: "--selftest"), i + 1 < args.count {
-            selfTest(args[i + 1])
-        }
-        if let edit = LaunchEdit(args) {
-            openEditor(edit)
+        // 自己テストと編集画面の撮影は、見本データのときだけ、どちらか一方だけを動かす（Backend.swift の LaunchCheck）
+        switch LaunchCheck.read(args) {
+        case .selfTest(let name): selfTest(name)
+        case .edit(let edit): openEditor(edit)
+        case .refused(let lines): lines.forEach { _ = fputs($0 + "\n", stderr) }
+        case nil: break
         }
         if args.contains("--demo") {
             // 自動チェックが、ウィンドウが出たかを記録から確かめる
@@ -178,6 +179,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         func report(_ problem: String?) {
             _ = fputs("selftest: \(problem == nil ? "ok" : "ng") \(name)\(problem.map { " " + $0 } ?? "")\n", stderr)
         }
+        // LaunchCheck が --demo を見ているが、呼び出し方が変わっても、待つ間に「見本を終わる」で本物に切り替わっても、
+        // 本物のワークフローを消したり足したりしないよう、待ち直しのたびにここでも確かめる
+        guard model.demo else { return report(Self.demoOnly) }
         guard ["editor-cancel", "editor-save", "editor-delete", "editor-multiline"].contains(name) else {
             return report("その名前の自己テストはありません")
         }
@@ -188,7 +192,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
         model.page = .flows
         model.editing = name == "editor-delete" ? saved : name == "editor-multiline" ? multiline(catalog) : catalog.blank
-        after(2) {
+        // 編集画面が実際に描かれてから操作する。描かれる前に閉じると、再描画で落ちる不具合があっても通ってしまう
+        func whenShown(_ tries: Int, _ work: @escaping @MainActor () -> Void) {
+            guard model.demo else { return report(Self.demoOnly) }
+            guard let open = model.editing else { return report("編集画面が開いていません") }
+            if model.editorShown == open.id && mainWindows > 0 { return after(2) { work() } }
+            if tries == 0 { return report("編集画面が出ていません") }
+            after(0.2) { whenShown(tries - 1, work) }
+        }
+        whenShown(50) {
+            // 操作（裏側への送信）の直前にも確かめる
+            guard model.demo else { return report(Self.demoOnly) }
             guard let open = model.editing else { return report("編集画面が開いていません") }
             switch name {
             case "editor-save":
@@ -212,6 +226,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             self.after(3) { report(model.editing == nil ? nil : "編集画面が閉じていません") }
         }
     }
+
+    private static let demoOnly = "見本データのときだけ使えます"
 
     /// 改行のある文面を入れた「元の場所に返信する」と「Slack のチャンネルに投稿する」を並べた、新しいワークフロー。
     private func multiline(_ catalog: Catalog) -> Workflow {

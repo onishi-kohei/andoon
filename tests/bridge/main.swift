@@ -7,6 +7,23 @@ guard LaunchEdit(["Andoon", "--edit", "t-slack-mention", "--edit-place", "C1"]) 
       let e2 = LaunchEdit(["Andoon", "--demo", "--edit", "t-slack-canned"]), e2.id == "t-slack-canned", e2.place == nil
 else { print("NG: 起動引数 --edit の読み方が違います"); exit(3) }
 print("launch-edit ok")
+// 自己テストの起動引数も、見本データのときだけ効く。本物のデータで動くと、保存してあるワークフローを消す・足す。
+// 断るときは、理由を1行書くだけにする。--edit と並べたときは、同じ編集画面を取り合うので、どちらも動かさない
+func refusal(_ args: [String]) -> [String]? { if case .refused(let lines)? = LaunchCheck.read(args) { return lines }; return nil }
+let tests = ["editor-cancel", "editor-save", "editor-delete", "editor-multiline"]
+guard tests.allSatisfy({ LaunchCheck.read(["Andoon", "--demo", "--selftest", $0]) == .selfTest($0) }),
+      tests.allSatisfy({ refusal(["Andoon", "--selftest", $0]) == ["selftest: ng \($0) 見本データ（--demo）のときだけ使えます"] }),
+      refusal(["Andoon", "--selftest", "editor-delete", "--edit", "t-slack-mention"]) == ["selftest: ng editor-delete 見本データ（--demo）のときだけ使えます"],
+      refusal(["Andoon", "--demo", "--selftest", "editor-delete", "--edit", "t-slack-mention"])
+        == ["selftest: ng editor-delete --edit と一緒には使えません", "editor: ng t-slack-mention --selftest と一緒には使えません"],
+      refusal(["Andoon", "--demo", "--edit", "t-slack-mention", "--selftest", "editor-save"])?.first == "selftest: ng editor-save --edit と一緒には使えません",
+      refusal(["Andoon", "--demo", "--selftest", "editor-save", "--edit"]) == ["selftest: ng editor-save --edit と一緒には使えません"],
+      LaunchCheck.read(["Andoon"]) == nil, LaunchCheck.read(["Andoon", "--demo"]) == nil, LaunchCheck.read(["Andoon", "--demo", "--page", "flows"]) == nil,
+      LaunchCheck.read(["Andoon", "--selftest"]) == nil, LaunchCheck.read(["Andoon", "--demo", "--selftest"]) == nil,
+      LaunchCheck.read(["Andoon", "--edit", "t-slack-mention"]) == nil,
+      LaunchCheck.read(["Andoon", "--demo", "--edit", "t-slack-mention", "--edit-place", "C1"]) == .edit(e1)
+else { print("NG: 起動引数 --selftest の読み方が違います"); exit(3) }
+print("launch-selftest ok")
 let b = Backend(); var n = 0; var approved = false; var saved = false; var canned = false
 b.onState = { s in n += 1
   if !saved, s.workflows.count == 6 { saved = true
