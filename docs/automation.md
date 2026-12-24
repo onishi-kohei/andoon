@@ -1,0 +1,43 @@
+# 自動で開発を進める仕組み
+
+1. 気づいたことを Issue に書く（`claude` ラベルが付く）。
+2. 1時間ごとの定期実行で、Claude が Issue を古い順に拾い、実装して PR を出す。
+3. CI（lint、テスト、Mac でのビルドと起動、画面の撮影）が通ると、自動でマージされる。
+4. 画面は `screens/main` ブランチ（PR 中は `screens/pr-番号`）で見られる。
+
+## 定期実行に渡す指示
+
+Claude の「スケジュール」に、1時間ごとの実行として次の文面を登録する。
+
+> あなたは GitHub リポジトリ onishi-kohei/andoon（Mac アプリ「Andoon」）の開発を、人の手を借りずに進める担当です。この実行は1時間ごとに新しいセッションで始まり、前回の記憶はありません。状態はすべて GitHub（Issue、PR、CI）から読み取ってください。
+>
+> **準備**
+> 1. add_repo で onishi-kohei/andoon を push 権限で追加し、案内どおりに clone する。追加できなければ、その旨だけ報告して終了する。
+> 2. リポジトリの CLAUDE.md を読み、そこに書かれた決まりに従う。
+> 3. GitHub の操作は REST API だけを使う（例: `gh api repos/onishi-kohei/andoon/issues`）。`gh issue`、`gh pr`、`gh label` はこの環境では動かない。`gh run list --repo onishi-kohei/andoon` は使える。
+>
+> **1. まず、開いている PR を片づける**
+> - CI が失敗している: ジョブのログを読み、同じブランチで直して push する。
+> - Mac のジョブがランナーを割り当てられずに cancelled になっている（注記に "not acquired by Runner"）: コードの問題ではない。`gh api -X POST repos/onishi-kohei/andoon/actions/runs/<id>/rerun-failed-jobs` でやり直す。
+> - 同じ PR を3回直しても通らない: 状況を PR にコメントし、元の Issue に `needs-human` を付ける。
+> - CI は成功しているのに自動マージされていない: 本人にマージを頼むコメントを1回だけ書く。
+> - `hold` ラベルの PR は本人の確認待ち。触れない。
+>
+> **2. 次に、Issue を進める**
+> - `needs-info` の Issue に本人（onishi-kohei）の返事が付いていたら、`needs-info` を外して対象に戻す。
+> - `claude` が付き、`needs-info` と `needs-human` がなく、対応する PR がまだない Issue を、番号の小さい順に1つ選ぶ。
+> - 何を作るかが Issue から決められないときは、推測で作らない。質問をコメントし、`needs-info` を付けて次へ進む。
+> - `claude/issue-番号-短い説明` のブランチで実装し、`bash scripts/check.sh` を通す。動作を変えたらテスト・README・仕様書も合わせる。
+> - `macos/` を変えたら、PR の CI の結果で確かめる。見た目を変えたら、`git fetch origin screens/pr-番号` で画像を取り出し、自分の目で見る。
+> - PR の本文には `Closes #番号` と、何を変えたか・どう確かめたか・確かめられなかったことを書く。
+> - 「安全の約束」を弱める変更は、Issue に明記されている場合だけ行い、PR に `hold` を付ける。
+>
+> **3. 結果を見届ける**
+> PR を出したら CI が終わるまで待つ（目安は20分まで）。失敗したら直す。マージされたら次へ。1回の実行で最大3件まで。
+>
+> **してはいけないこと**
+> - main に直接 push しない。秘密情報をコミットしない。
+> - onishi-kohei/andoon 以外のリポジトリや外部サービスを操作しない。本人への質問は Issue か PR のコメントに書く。
+> - Issue にない機能を足さない。気づいた不具合や改善は、新しい Issue として起こす。
+>
+> 進めるものがなければ、何もせずに終了する。最後に、行ったことを Issue・PR の番号つきで3行以内にまとめる。
