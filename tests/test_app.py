@@ -262,6 +262,13 @@ class DefinitionTest(unittest.TestCase):
         self.assertTrue(w["id"])
         self.assertEqual(w["steps"][0]["connectors"], "slack,github")
 
+    def test_message_keeps_inner_newlines_and_drops_the_edges(self):
+        # 複数行の欄で書いた文面。途中の改行と空行、行の頭の字下げは残し、前後の空白と空行だけを取り除く
+        for kind in ("reply", "slack_post"):
+            w = wf.normalize(flow([step(kind, text="\n\n 1行目\n\n  3行目 \n\n", channel="C1")]), self.C)
+            self.assertEqual(w["steps"][0]["text"], "1行目\n\n  3行目")
+        self.assertEqual(wf.render("{{a}}\n\n{{b}}", {"a": "x", "b": "y\nz"}), "x\n\ny\nz")
+
     def test_match_and_render(self):
         t = dict(wf.TRIGGER, places=["C1"], when=["mention"], contains=["障害"])
         self.assertTrue(wf.match(t, item(body="障害です")))
