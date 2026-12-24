@@ -221,6 +221,26 @@ def _(w, channel, sender, text):
     w.receive(channel, sender, text)
 
 
+@step(r"Jira の課題「(\S+) (.+)」の期限が近づく")
+def _(w, key, summary):
+    project = key.rsplit("-", 1)[0]
+    due = time.strftime("%Y-%m-%d", time.localtime(time.time() + 86400))
+    # 期限の出来事には、起きた時刻がない（sources.Atlassian._jira が at を入れない）
+    it = item(uid="jira-due:" + key, version=due + ":soon", source="jira", kind="jira.due", tags=("soon",),
+              place_id=project, place=project, sender="", title="%s %s" % (key, summary), body="期限は " + due,
+              meta={"why": "期限が近い", "issue": key, "due": due})
+    it["at"] = None
+    w.app.take([it], [])
+    w.drain()
+
+
+@step(r"勤務時間になる")
+def _(w):
+    # 設定を読み直すのではなく、動いているアプリの時計の側（勤務時間の判定）だけを進める
+    w.app.c.update(workdays=list(range(7)), _start=0, _end=24 * 60)
+    w.drain()
+
+
 @step(r"ワークフローの編集画面を開く")
 def _(w):
     w.catalog = wf.catalog(w.app.c)

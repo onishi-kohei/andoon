@@ -125,11 +125,12 @@ class App:
             ctx["title"] = w["name"]
         wait = self.c["gather_seconds"] if item and item["source"] == "slack" and not test else 0
         late = bool(item and not test and now - (item["at"] or now) > LATE)
+        always = w["always"] and not (item and item["kind"] in wf.WORK_HOURS_ONLY)
         rid = self.store.insert(
             "INSERT INTO runs(wf_id,wf_name,item_id,title,steps,ctx,always,late,test,not_before,created,updated)"
             " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", w["id"], w["name"], item and item["id"], ctx["title"],
             json.dumps(w["steps"], ensure_ascii=False), json.dumps(ctx, ensure_ascii=False),
-            int(w["always"]), int(late), int(test), now + wait, now, now)
+            int(always), int(late), int(test), now + wait, now, now)
         self.wake.set()
         return rid
 
