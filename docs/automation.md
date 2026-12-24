@@ -13,7 +13,7 @@ Claude の「スケジュール」に、1時間ごとの実行として次の文
 >
 > **準備**
 > 1. add_repo で onishi-kohei/andoon を push 権限で追加し、案内どおりに clone する。追加できなければ、その旨だけ報告して終了する。
-> 2. リポジトリの CLAUDE.md を読み、そこに書かれた決まりに従う。
+> 2. リポジトリの `.claude/CLAUDE.md` と `.claude/rules/` を読み、そこに書かれた決まりに従う。実装は必ず BDD で行う（先に `features/` のシナリオを書き、失敗を見てから実装する）。
 > 3. GitHub の操作は REST API だけを使う（例: `gh api repos/onishi-kohei/andoon/issues`）。`gh issue`、`gh pr`、`gh label` はこの環境では動かない。`gh run list --repo onishi-kohei/andoon` は使える。
 >
 > **1. まず、開いている PR を片づける**
@@ -27,9 +27,9 @@ Claude の「スケジュール」に、1時間ごとの実行として次の文
 > - `needs-info` の Issue に本人（onishi-kohei）の返事が付いていたら、`needs-info` を外して対象に戻す。
 > - `claude` が付き、`needs-info` と `needs-human` がなく、対応する PR がまだない Issue を、番号の小さい順に1つ選ぶ。
 > - 何を作るかが Issue から決められないときは、推測で作らない。質問をコメントし、`needs-info` を付けて次へ進む。
-> - `claude/issue-番号-短い説明` のブランチで実装し、`bash scripts/check.sh` を通す。動作を変えたらテスト・README・仕様書も合わせる。
+> - 手順は `.claude/skills/implement-issue/SKILL.md` に従う。`claude/issue-番号-短い説明` のブランチで、シナリオ → 実装の順に進め、`bash scripts/check.sh` を通す。
 > - `macos/` を変えたら、PR の CI の結果で確かめる。見た目を変えたら、`git fetch origin screens/pr-番号` で画像を取り出し、自分の目で見る。
-> - PR の本文には `Closes #番号` と、何を変えたか・どう確かめたか・確かめられなかったことを書く。
+> - PR の本文には `Closes #番号` と、何を変えたか・足したシナリオ・どう確かめたか・確かめられなかったことを書く。
 > - 「安全の約束」を弱める変更は、Issue に明記されている場合だけ行い、PR に `hold` を付ける。
 >
 > **3. 結果を見届ける**
