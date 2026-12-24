@@ -18,6 +18,10 @@ echo "== テスト"
 echo "== 仕様書が作れること"
 "$PY" docs/spec/build.py "${TMPDIR:-/tmp}/andoon-spec.html"
 
+echo "== README の生成部分が、コードと合っているか"
+# ずれ（終了コード 1）では止めない。自動マージが直すので、人も CI も待たせない。作れない（2）ときは止める
+"$PY" scripts/sync-docs.py --check || { [ $? = 1 ] && echo "ずれていますが、マージのときに自動で直ります。手元で直すなら python3 scripts/sync-docs.py"; }
+
 if [ "${1:-}" = mac ]; then
   echo "== Mac アプリのビルド"
   BUILD_ONLY=1 bash build.sh

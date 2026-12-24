@@ -74,10 +74,51 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-      issues: write  # 「Closes #番号」の Issue を、マージと同時に閉じるため
+      issues: write  # 「Closes #番号」の Issue を、マージのあとで閉じるため
     steps:
-      - run: |
-          gh pr merge --squash --delete-branch "$PR"
+      # gh pr merge が手元のブランチを触らないよう、作業フォルダの直下ではなく src/ に取り出す
+      - uses: actions/checkout@v4
+        with:
+          path: src
+      # ドキュメントの直しを PR のブランチに積むため、CI が確かめた PR の先頭のコミットも pr/ に取り出す
+      - uses: actions/checkout@v4
+        with:
+          path: pr
+          ref: ${{ github.event.pull_request.head.sha }}
+      # コードから作る部分（README の「生成」の目印の中）がずれていたら、マージの前に直して PR に積む。
+      # GITHUB_TOKEN での push は CI を起こさないので、ここで直してもチェックのやり直しにはならない
+      - name: ドキュメントの生成部分をコードに合わせる
+        shell: bash
+        working-directory: pr
+        run: |
+          if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            echo "よそのリポジトリからの PR には push できないので、何もしません"; exit 0
+          fi
+          if [ ! -f scripts/sync-docs.py ]; then
+            echo "この PR のブランチには scripts/sync-docs.py がまだないので、何もしません"; exit 0
+          fi
+          python3 scripts/sync-docs.py
+          if git diff --quiet -- README.md; then
+            echo "ずれはありません"; exit 0
+          fi
+          git diff --stat -- README.md
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "ドキュメントをコードに合わせる（自動）" -- README.md
+          # 先頭が動いていたら（CI のあとに push があったら）失敗させる。確かめていないコミットを巻き込まない
+          git push origin "HEAD:refs/heads/$HEAD_REF"
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+      - shell: bash
+        run: |
+          # マージするのは、CI が確かめたコミット（と、上で積んだドキュメントの直し）に限る。
+          # push の直後は GitHub がマージできるかを計算し直しているので、少し待ってやり直す
+          head=$(git -C pr rev-parse HEAD)
+          for try in 1 2 3 4 5 6; do
+            gh pr merge --squash --delete-branch --match-head-commit "$head" "$PR" && break
+            if [ "$try" = 6 ]; then echo "::error::マージできませんでした"; exit 1; fi
+            sleep 10
+          done
           # マージした PR の画面を、main の画面として残す（GITHUB_TOKEN でのマージでは main の CI が動かないため）
           repo="repos/${{ github.repository }}"; pr="screens/pr-${{ github.event.pull_request.number }}"
           sha=$(gh api "$repo/git/ref/heads/$pr" --jq .object.sha) || exit 0
@@ -87,3 +128,45 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.html_url }}
+      # GITHUB_TOKEN でのマージでは、GitHub は本文の「Closes #番号」の Issue を閉じないので、ここで閉じる
+      - name: PR が閉じると書いた Issue を閉じる
+        shell: bash
+        run: |
+          repo="repos/${{ github.repository }}"
+          merged=false
+          for _ in 1 2 3; do
+            merged=$(gh api "$repo/pulls/$NUMBER" --jq .merged)
+            [ "$merged" = true ] && break
+            sleep 5
+          done
+          if [ "$merged" != true ]; then
+            echo "::error::#$NUMBER がマージ済みになっていないので、Issue は閉じません"; exit 1
+          fi
+          # 本文は引用符や記号を含むことがあるので、シェルの文字列に埋め込まず、取り直してそのままスクリプトに流す
+          numbers=$(gh api "$repo/pulls/$NUMBER" --jq '.body // ""' | python3 src/scripts/closing_issues.py)
+          failed=0
+          for n in $numbers; do
+            if ! issue=$(gh api "$repo/issues/$n" --jq '.state + (if has("pull_request") then " pr" else "" end)' 2>&1); then
+              if grep -qE 'HTTP (404|410)' <<<"$issue"; then
+                echo "#$n は存在しないので、何もしません"
+              else
+                echo "::error::#$n を調べられませんでした: $issue"; failed=1
+              fi
+              continue
+            fi
+            case "$issue" in
+              open) ;;
+              closed) echo "#$n はすでに閉じています"; continue ;;
+              *) echo "#$n は Issue ではない（$issue）ので、何もしません"; continue ;;
+            esac
+            if gh api -X POST "$repo/issues/$n/comments" -f body="#$NUMBER のマージで閉じました" --silent &&
+               gh api -X PATCH "$repo/issues/$n" -f state=closed -f state_reason=completed --silent; then
+              echo "#$n を閉じました"
+            else
+              echo "::error::#$n を閉じられませんでした"; failed=1
+            fi
+          done
+          exit "$failed"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}

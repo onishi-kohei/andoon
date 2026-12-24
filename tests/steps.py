@@ -1,15 +1,17 @@
 """シナリオのステップの定義。アプリは、外のサービスと Claude を代役に差し替えて動かす。"""
 import copy
+import io
 import json
 import os
 import subprocess
 import tempfile
 import time
+from unittest import mock
 
 from bdd import step
 from test_app import ALL_DAY, FakeEngine, FakeSource, item
 
-from andoon import config, core
+from andoon import config, core, host
 from andoon import workflows as wf
 from andoon.store import Store
 
@@ -25,6 +27,7 @@ class World:
         self.flows, self.conf, self.engine, self.slack = [], dict(ALL_DAY), FakeEngine(), FakeSource()
         self.notified, self.refused, self._app, self.n = [], None, None, 0
         self.mac, self.mac_log, self.mac_result = None, None, None
+        self.host, self.undo, self.keychain = None, [], {}
 
     def close(self):
         if self.mac:
@@ -39,6 +42,8 @@ class World:
             self.mac_log.close()
         if self._app:
             self.store.db.close()
+        for u in self.undo:
+            u()
         self.dir.cleanup()
 
     @property
@@ -280,3 +285,228 @@ def _(w, text):
 def _(w, text):
     data = json.loads(w.engine.calls[0]["prompt"].split("<data>\n")[1].split("\n</data>")[0])
     assert any(text in v for v in data.values()), "資料に含まれていませんでした"
+
+
+# ---- 設定が残る（features/settings.feature）----
+# ここからは、画面との会話役（Host）ごと動かす。保存先は一時フォルダ、キーチェーンは辞書に差し替える。
+
+CHANNEL = "C0123ABCD"
+OLD_TOKEN = "xoxp-old-0123456789"
+
+
+def home(w, which="new"):
+    """保存先（new）と、以前の名前の保存先（old）。最初に呼んだときに、環境とキーチェーンを差し替える。"""
+    if not w.undo:
+        def secret(name, service=config.SERVICE):
+            return w.keychain.get((service, name), "")
+
+        def set_secret(name, value):
+            w.keychain[(config.SERVICE, name)] = value
+        for p in (mock.patch.dict(os.environ, {"ANDOON_HOME": os.path.join(w.dir.name, "new"),
+                                               "ANDOON_LEGACY_HOME": os.path.join(w.dir.name, "old")}),
+                  mock.patch.object(config, "secret", secret), mock.patch.object(config, "set_secret", set_secret)):
+            p.start()
+            w.undo.append(p.stop)
+    d = os.path.join(w.dir.name, which)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def put(w, name, content, which="new"):
+    with open(os.path.join(home(w, which), name), "w", encoding="utf-8") as f:
+        f.write(content if isinstance(content, str) else json.dumps(content, ensure_ascii=False))
+
+
+def launch(w, demo_mode=False):
+    """入れ直しは、裏側を止めて、同じ保存先でもう一度起こすことにあたる。"""
+    home(w)
+    if w.host:
+        w.store.db.close()
+    w.host = host.Host(io.StringIO(), demo_mode)
+    w._app, w.store = w.host.app, w.host.store
+    return w.host
+
+
+def running(w):
+    return w.host or launch(w)
+
+
+def a_flow(name):
+    return dict(wf.WORKFLOW, id="", name=name, trigger=dict(wf.TRIGGER, event="schedule"),
+                steps=[dict(wf.STEP, type="notify", title=name)])
+
+
+def form(w):
+    return running(w).do("config_get", {})["config"]
+
+
+@step(r"設定で、Slack のチャンネル「(.+)」を受け取るようにしてある")
+def _(w, label):
+    f = form(w)
+    f["slack"]["channels"] = [{"key": CHANNEL, "value": label}]
+    w.host.do("config_save", {"config": f, "secrets": {}})
+
+
+@step(r"設定で、1日の費用の上限を (\d+) ドルにしてある")
+def _(w, usd):
+    f = form(w)
+    f["budget"]["daily_usd"] = float(usd)
+    w.host.do("config_save", {"config": f, "secrets": {}})
+
+
+@step(r"ワークフロー「(.+)」を(?:作ってある|新しく作る)")
+def _(w, name):
+    running(w).do("wf_save", {"workflow": a_flow(name)})
+
+
+@step(r"設定ファイルに、チャンネル「(.+)」と、知らない項目「(.+)」が書かれている")
+def _(w, label, key):
+    put(w, "config.json", {"slack": {"channels": {CHANNEL: label}}, key: True})
+
+
+@step(r"設定ファイルに、チャンネル「(.+)」と、数字でない費用の上限「(.+)」が書かれている")
+def _(w, label, value):
+    put(w, "config.json", {"slack": {"channels": {CHANNEL: label}}, "budget": {"daily_usd": value}})
+
+
+@step(r"設定ファイルが途中で切れている")
+def _(w):
+    put(w, "config.json", '{"slack": {"channels": {"%s": "決済"' % CHANNEL)
+
+
+@step(r"ワークフローのファイルに、「(.+)」と、読めない定義「(.+)」が書かれている")
+def _(w, name, broken):
+    put(w, "workflows.json", [dict(a_flow(name), id="w-ok"),
+                              dict(a_flow(broken), id="w-future", steps=[{"type": "まだない種類"}])])
+
+
+@step(r"ワークフローのファイルが途中で切れている")
+def _(w):
+    put(w, "workflows.json", json.dumps([dict(a_flow("朝の知らせ"), id="w-ok")], ensure_ascii=False)[:-20])
+
+
+@step(r"以前の名前の保存先に、チャンネル「(.+)」の設定とワークフロー「(.+)」がある")
+def _(w, label, name):
+    put(w, "config.json", {"slack": {"channels": {CHANNEL: label}}}, "old")
+    put(w, "workflows.json", [dict(a_flow(name), id="w-old")], "old")
+
+
+@step(r"以前の名前のキーチェーンに Slack のトークンがある")
+def _(w):
+    home(w)
+    w.keychain[("mimawari", "slack")] = OLD_TOKEN
+
+
+@step(r"アプリを起動する")
+def _(w):
+    launch(w)
+
+
+@step(r"アプリを入れ直して起動する")
+def _(w):
+    launch(w)
+
+
+@step(r"設定画面でそのまま保存する")
+def _(w):
+    w.host.do("config_save", {"config": form(w), "secrets": {}})
+
+
+@step(r"ワークフロー「(.+)」を停止にする")
+def _(w, name):
+    wid = [x["id"] for x in w.host.app.flows if x["name"] == name][0]
+    w.host.do("wf_toggle", {"id": wid, "on": False})
+
+
+@step(r"設定の保存が、書き込みの途中で失敗する")
+def _(w):
+    f = form(w)
+    f["slack"]["channels"] = []
+
+    def half(obj, fp, **k):
+        fp.write('{"slack": {"chan')
+        raise OSError("ディスクがいっぱいです")
+    with mock.patch.object(config.json, "dump", half):
+        try:
+            w.host.do("config_save", {"config": f, "secrets": {}})
+        except OSError:
+            return
+    raise AssertionError("保存が失敗しませんでした")
+
+
+@step(r"見本で試してから、ふつうに起動し直す")
+def _(w):
+    demo_host = launch(w, demo_mode=True)
+    try:
+        demo_host.do("config_save", {"config": form(w), "secrets": {}})
+    except ValueError:
+        pass  # 見本では保存を断る
+    demo_host.do("wf_toggle", {"id": demo_host.app.flows[0]["id"], "on": False})
+    launch(w)
+
+
+def channels(w):
+    return list(w.host.do("config_get", {})["config"]["slack"]["channels"][n]["value"]
+                for n in range(len(w.host.c["slack"]["channels"])))
+
+
+@step(r"受け取るチャンネルに「(.+)」がある")
+def _(w, label):
+    assert label in channels(w), "受け取るチャンネルは %r でした" % channels(w)
+
+
+@step(r"受け取るチャンネルに「(.+)」はない")
+def _(w, label):
+    assert label not in channels(w), "受け取るチャンネルは %r でした" % channels(w)
+
+
+@step(r"1日の費用の上限は (\d+) ドル")
+def _(w, usd):
+    got = w.host.c["budget"]["daily_usd"]
+    assert got == float(usd), "上限は %r ドルでした" % got
+
+
+@step(r"ワークフロー「(.+)」がある")
+def _(w, name):
+    got = [x["name"] for x in w.host.app.state()["workflows"]]
+    assert name in got, "ワークフローは %r でした" % got
+
+
+@step(r"エラーは出ていない")
+def _(w):
+    errors = w.host.app.state()["errors"]
+    assert not errors, "出ているエラーは %r でした" % errors
+
+
+@step(r"「(.+)」に「(.+)」が残っている")
+def _(w, name, text):
+    p = os.path.join(home(w), name)
+    assert os.path.exists(p), "%s がありません" % name
+    with open(p, encoding="utf-8") as f:
+        assert text in f.read(), "%s に含まれていませんでした" % name
+
+
+@step(r"記録に「(.+)」が残っている")
+def _(w, text):
+    got = [r["text"] for r in w.store.q("SELECT text FROM log")]
+    assert any(text in t for t in got), "記録は %r でした" % got
+
+
+@step(r"以前の名前の保存先は、そのまま残っている")
+def _(w):
+    for name in ("config.json", "workflows.json"):
+        assert os.path.exists(os.path.join(home(w, "old"), name)), "以前の %s がなくなりました" % name
+
+
+@step(r"「(.+)」のトークンは登録済み")
+def _(w, name):
+    saved = w.host.do("config_get", {})["saved"]
+    assert saved[name], "登録済みは %r でした" % saved
+
+
+@step(r"保存先のどのファイルにも、トークンの値は書かれていない")
+def _(w):
+    for folder, _dirs, names in os.walk(home(w)):
+        for name in names:
+            with open(os.path.join(folder, name), "rb") as f:
+                assert OLD_TOKEN.encode() not in f.read(), "%s にトークンが書かれていました" % name
