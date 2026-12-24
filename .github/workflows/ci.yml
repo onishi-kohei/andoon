@@ -69,6 +69,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      issues: write  # 「Closes #番号」の Issue を、マージと同時に閉じるため
     steps:
       - run: |
           gh pr merge --squash --delete-branch "$PR"
