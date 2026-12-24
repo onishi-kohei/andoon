@@ -2,12 +2,16 @@
 # リポジトリを作った直後に1回だけ実行する: ラベルと、最初の Issue を用意する。
 set -euo pipefail
 R="${1:?使い方: bash scripts/setup-github.sh 持ち主/andoon}"
-label() { gh label create "$1" --repo "$R" --color "$2" --description "$3" --force; }
+# gh の label / issue コマンドは使えない環境があるので、REST API を直接呼ぶ
+label() {
+  gh api -X POST "repos/$R/labels" -f name="$1" -f color="$2" -f description="$3" --silent 2>/dev/null ||
+    gh api -X PATCH "repos/$R/labels/$1" -f color="$2" -f description="$3" --silent
+}
 label claude 1f6feb "Claude が進めてよい"
 label needs-info d4a72c "質問中。本人の返事を待つ"
 label needs-human b60205 "本人の Mac や社内での確認が要る"
 label hold 6e7781 "自動マージしない"
-issue() { gh issue create --repo "$R" --title "$1" --label "$2" --body "$3"; }
+issue() { gh api -X POST "repos/$R/issues" -f title="$1" -f "labels[]=$2" -f body="$3" --jq '"#\(.number) \(.title)"'; }
 issue "実際の Claude Code で「Claude を試しに呼ぶ」が通るか確かめる" needs-human \
 "サインイン済みの Mac でアプリを作り、設定の「Claude を試しに呼ぶ」を押す。NG のときは表示をこの Issue に貼る。
 

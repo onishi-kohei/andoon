@@ -19,7 +19,7 @@ Andoon は、Slack・GitHub・Jira・Confluence の出来事を受け取り、�
     bash scripts/check.sh mac    # Mac があるとき: ビルドと会話のテストも
 
 - Mac がない環境では Swift をビルドできない。`macos/` を変えたら、PR の CI（`Mac でのビルドと動作`）の結果を必ず確かめ、失敗していたら直す。
-- CI は各画面のスクリーンショットを `screens` という成果物に残す。見た目を変えたら、ダウンロードして自分の目で確かめる。
+- CI は各画面のスクリーンショットを、成果物 `screens` と、ブランチ `screens/pr-番号`（main は `screens/main`）に残す。見た目を変えたら、`git fetch origin screens/pr-番号` で取り出して自分の目で確かめる。
 - 動作を変えたら、同じ PR でテストを足し、`README.md` と `docs/spec/build.py` も合わせる。
 - 外部ライブラリは足さない（Python は標準ライブラリのみ、Swift は Apple のフレームワークのみ）。
 
