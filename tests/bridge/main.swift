@@ -6,6 +6,22 @@ guard LaunchEdit(["Andoon", "--edit", "t-slack-mention", "--edit-place", "C1"]) 
       let e1 = LaunchEdit(["Andoon", "--demo", "--edit", "t-slack-mention", "--edit-place", "C1"]), e1.id == "t-slack-mention", e1.place == "C1",
       let e2 = LaunchEdit(["Andoon", "--demo", "--edit", "t-slack-canned"]), e2.id == "t-slack-canned", e2.place == nil
 else { print("NG: 起動引数 --edit の読み方が違います"); exit(3) }
+guard !e1.noPlaces, LaunchEdit(["Andoon", "--edit", "t-slack-mention", "--edit-no-places"]) == nil,
+      let e3 = LaunchEdit(["Andoon", "--demo", "--edit", "t-slack-mention", "--edit-no-places"]), e3.noPlaces, e3.place == nil
+else { print("NG: 起動引数 --edit-no-places の読み方が違います"); exit(3) }
+// 編集画面の「すべて」は、定義では「何も選んでいない」こと。ほかの選択と同時には選ばれない
+guard Narrow.isAll([]), !Narrow.isAll(["mention"]), Narrow.pickAll(["mention", "thread"]) == [], Narrow.pickAll([]) == [],
+      Narrow.pick([], "thread", on: true) == ["thread"], !Narrow.isAll(Narrow.pick([], "thread", on: true)),
+      Narrow.pick(["mention", "thread"], "mention", on: false) == ["thread"],
+      Narrow.pick(["mention"], "mention", on: true) == ["mention"],
+      Narrow.isAll(Narrow.pick(["mention"], "mention", on: false))
+else { print("NG: 「すべて」と個別の選択の切り替えが違います"); exit(3) }
+// 種類を持つきっかけと、場所を持つきっかけには、それぞれの言葉がある。時刻のきっかけには、場所の案内を出さない
+guard Narrow.allKinds("slack.message") == "すべての投稿", Narrow.allPlaces("slack.message") == "設定したすべてのチャンネル",
+      Narrow.placeHint("slack.message")?.contains("「受け取るチャンネル」") == true,
+      Narrow.placeHint("github.notification")?.contains("「受け取るリポジトリ」") == true,
+      Narrow.placeHint("schedule") == nil
+else { print("NG: 「すべて」の言葉か、場所の案内が違います"); exit(3) }
 print("launch-edit ok")
 let b = Backend(); var n = 0; var approved = false; var saved = false; var canned = false
 b.onState = { s in n += 1
