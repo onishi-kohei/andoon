@@ -188,7 +188,7 @@ def read(conf):
         assert isinstance(raw, list)
     except (ValueError, AssertionError):
         return [], ["workflows.json の書式が正しくありません。ワークフローを読めなかったので、何も動かしていません。"
-                    "元のファイルは %s に残しました" % config.backup(p)], []
+                    "%s" % config.kept(p)], []
     out, problems, kept = [], [], []
     for r in raw:
         try:

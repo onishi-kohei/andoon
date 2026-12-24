@@ -588,6 +588,96 @@ class KeepSettingsTest(unittest.TestCase):
         with self.assertRaises(config.ConfigError):  # 画面からの保存は、これまでどおり厳しく検査する
             config.load()
 
+    def backups(self, name="config.json"):
+        return sorted(n for n in os.listdir(config.data_dir()) if n.startswith(name + ".bak"))
+
+    def test_backup_keeps_the_previous_one_when_it_differs(self):
+        self.home()
+        bak = config.path() + ".bak"
+        with open(bak, "w", encoding="utf-8") as f:
+            f.write("1つめ")
+        os.utime(bak, (0, time.mktime((2026, 1, 2, 3, 4, 5, 0, 0, -1))))
+        for n, raw in enumerate(({"a": 1}, {"a": 1}, {"b": 2}, {"a": 1}, {"c": 3})):
+            self.write(raw)
+            self.assertIn("config.json.bak に残しました", config.read()[1][0])
+            # 続けて退避しても、同じ秒の名前で前の退避を置き換えない
+            self.assertEqual(len(self.backups()), (2, 2, 3, 4, 5)[n], self.backups())
+        self.assertIn("config.json.bak.20260102-030405", self.backups())
+        got = []
+        for name in self.backups():
+            p = os.path.join(config.data_dir(), name)
+            self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600, name)
+            with open(p, encoding="utf-8") as f:
+                got.append(f.read())
+        self.assertEqual(sorted(got), sorted(["1つめ", '{"a": 1}', '{"b": 2}', '{"a": 1}', '{"c": 3}']))
+        with open(bak, encoding="utf-8") as f:
+            self.assertEqual(f.read(), '{"c": 3}')  # いちばん新しい退避は、いつも同じ名前
+        self.assertEqual(stat.S_IMODE(os.stat(config.data_dir()).st_mode), 0o700)
+
+    def test_backup_of_workflows_keeps_the_previous_one(self):
+        self.home()
+        p = os.path.join(config.data_dir(), wf.FILE)
+        for text in ("[1", "[2"):
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(text)
+            self.assertIn("workflows.json.bak に残しました", wf.read(config.parse({}))[1][0])
+        self.assertEqual(len(self.backups(wf.FILE)), 2)
+
+    def test_failed_backup_does_not_stop_reading(self):
+        self.home()
+        self.write({"slack": {"channels": {"C0123ABCD": "決済"}}, "future": 1})
+        wp = os.path.join(config.data_dir(), wf.FILE)
+        with open(wp, "w", encoding="utf-8") as f:
+            f.write("[")
+        with mock.patch.object(os, "replace", side_effect=OSError(28, "No space left on device")):
+            c, problems = config.read()
+            flows, stuck, kept = wf.read(c)
+        self.assertEqual(c["slack"]["channels"], {"C0123ABCD": "決済"})
+        for text in problems + stuck:
+            self.assertIn("別名で残せませんでした", text)
+            self.assertIn("No space left on device", text)
+        self.assertEqual((len(problems), len(stuck), flows), (1, 1, []))
+        self.assertEqual(self.backups() + self.backups(wf.FILE), [])  # 書きかけを残さない
+
+    def test_failed_rotation_leaves_the_previous_backup(self):
+        self.home()
+        with open(config.path() + ".bak", "w", encoding="utf-8") as f:
+            f.write("1つめ")
+        self.write({"future": 1})
+        with mock.patch.object(os, "link", side_effect=OSError(1, "Operation not permitted")):
+            self.assertIn("別名で残せませんでした", config.read()[1][0])
+        self.assertEqual(self.backups(), ["config.json.bak"])
+        with open(config.path() + ".bak", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "1つめ")
+
+    def test_unknown_enabled_is_not_added(self):
+        self.home()
+        self.write({"budget": {"enabled": True}, "enabled": True, "work_folders": 3, "github": {"enabled": 1}})
+        c, problems = config.read()
+        self.assertEqual(c["budget"], config.DEFAULTS["budget"])
+        self.assertNotIn("enabled", c)
+        self.assertIs(c["github"]["enabled"], False)  # もとからある「有効」が読めないときは、これまでどおり止める側
+        self.assertEqual({k: v for k, v in c.items() if not k.startswith("_") and k != "github"},
+                         {k: v for k, v in config.DEFAULTS.items() if k != "github"})
+        for name in ("budget.enabled", "enabled（", "github.enabled"):
+            self.assertIn(name, problems[0])
+
+    def test_budget_must_be_finite(self):
+        self.home()
+        for bad in (float("inf"), float("-inf"), float("nan")):
+            for key in config.DEFAULTS["budget"]:
+                with self.assertRaises(config.ConfigError, msg=(key, bad)):
+                    config.parse({"budget": {key: bad}})
+        for text in ("Infinity", "1e999", "-Infinity", "NaN"):
+            with open(config.path(), "w", encoding="utf-8") as f:
+                f.write('{"budget": {"daily_usd": %s, "monthly_usd": 50}}' % text)
+            c, problems = config.read()
+            self.assertEqual((c["budget"]["daily_usd"], c["budget"]["monthly_usd"]), (10.0, 50), text)
+            self.assertIn("budget.daily_usd", problems[0])
+            with self.assertRaises(config.ConfigError, msg=text):
+                config.load()
+        self.assertEqual(config.parse({"budget": {"daily_usd": 1e300}})["budget"]["daily_usd"], 1e300)
+
     def test_read_survives_any_shape(self):
         self.home()
         for raw in ([], "x", {"budget": 3}, {"slack": []}, {"work_hours": [1, 2]}, {"github": {"repos": "a/b"}}):
