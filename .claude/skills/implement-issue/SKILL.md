@@ -12,9 +12,10 @@ description: Andoon の Issue を1つ、BDD で実装して PR を出す。Issue
 3. **シナリオを書く。** 「完了の条件」を `features/*.feature` のシナリオにする。足りないステップの定義を `tests/steps.py` に足す。
 4. **失敗するのを見る。** `python3 -m unittest tests/test_features.py -v`。新しいシナリオが、期待どおりの理由で失敗していること。
 5. **実装する。** シナリオが通る最小の変更にする。安全の約束（`.claude/rules/safety.md`）に触れるなら、Issue に明記があるかを確かめる。
-6. **周りを合わせる。** 細かい場合分けのテスト、`README.md`、`docs/spec/build.py`。裏側と画面の両方に関わる変更は、型や選択肢の対応を取る。
-7. **チェックを通す。** `bash scripts/check.sh`。
-8. **PR を出す。** 本文は次の形にする。
+6. **周りを合わせる。** 細かい場合分けのテストを足す。裏側と画面の両方に関わる変更は、型や選択肢の対応を取る。
+7. **ドキュメントの差分を直す。** `python3 scripts/sync-docs.py` で README の生成部分を作り直す。続けて、`.claude/rules/docs.md` の対応表で、今回の変更に当たる文章（README、`docs/spec/build.py`、`.claude/`、`docs/automation.md`）を確かめて直す。
+8. **チェックを通す。** `bash scripts/check.sh`。
+9. **PR を出す。** 本文は次の形にする。
 
        Closes #番号
 
@@ -24,4 +25,4 @@ description: Andoon の Issue を1つ、BDD で実装して PR を出す。Issue
        ## 確かめられなかったこと
 
    振る舞いを変えない変更なら `no-behavior-change`、安全の約束や CI を弱めるなら `hold` のラベルを付ける。
-9. **見届ける。** CI が終わるまで待つ。失敗したらログを読んで同じ PR で直す。`macos/` を変えたときは、スクリーンショットを取り出して見る。マージされ、Issue が閉じたことを確かめる。
+10. **見届ける。** CI が終わるまで待つ。失敗したらログを読んで同じ PR で直す。`macos/` を変えたときは、スクリーンショットを取り出して見る。マージされ、Issue が閉じたことを確かめる。
