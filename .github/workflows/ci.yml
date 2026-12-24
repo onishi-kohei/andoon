@@ -99,26 +99,8 @@ jobs:
       - name: 目印の間だけを書き換える
         shell: bash
         run: |
-          set -euo pipefail
-          repo="repos/${{ github.repository }}"
-          before=$(gh api "$repo/git/ref/heads/screens/main" --jq .object.sha) || before=""
-          : > before.json; : > after.json
-          [ -z "$before" ] || gh api "$repo/git/trees/$before" > before.json
-          [ -z "$AFTER" ] || gh api "$repo/git/trees/$AFTER" > after.json
-          gh api --paginate "$repo/pulls/$NUMBER/files" --jq '.[] | .filename, (.previous_filename // empty)' > changed.txt
-          # 説明は引用符や記号を含むことがあるので、シェルの文字列に埋め込まず、JSON のままスクリプトに流す
-          status=0
-          gh api "$repo/pulls/$NUMBER" | python3 scripts/pr_screens.py --repo "${{ github.repository }}" \
-            --before "$before" ${before:+--before-tree before.json} \
-            --after "$AFTER" ${AFTER:+--after-tree after.json} --changed changed.txt > body.json || status=$?
-          if [ "$status" = 0 ] || [ "$status" = 1 ]; then
-            gh api -X PATCH "$repo/pulls/$NUMBER" --input body.json --silent
-            echo "説明を書き換えました"
-          fi
-          if [ "$status" != 0 ]; then
-            echo "::error::PR の説明に画面の before / after を入れられませんでした（終了コード $status）。上の出力を見てください"
-          fi
-          exit "$status"
+          # GitHub とのやりとりも、失敗の扱いも、テストのあるスクリプトの中に置く。ここには書き足さない
+          python3 scripts/pr_screens.py --repo "$GITHUB_REPOSITORY" --number "$NUMBER" --after "$AFTER"
         env:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.pull_request.number }}

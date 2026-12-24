@@ -70,10 +70,58 @@ class ClosingIssuesTest(unittest.TestCase):
         self.assertEqual(done.stderr, b"")
 
 
-def _tree(**files):
-    """GitHub の git/trees の応答の形。名前=中身の印（同じ印なら同じ画像）。"""
+def _tree(logs=None, **files):
+    """GitHub の git/trees の応答の形。名前=中身の印（同じ印なら同じ画像）。logs は起動の記録（.log）がある画面。"""
+    names = [name.replace("_", "-") for name in files]
     return {"tree": [{"path": name.replace("_", "-") + ".png", "type": "blob", "sha": mark * 40} for name, mark in files.items()]
-            + [{"path": "notices.log", "type": "blob", "sha": "9" * 40}]}
+            + [{"path": name + ".log", "type": "blob", "sha": "9" * 40} for name in (names if logs is None else logs)]}
+
+
+class FakeGh:
+    """gh の代役。呼ばれ方を覚え、決めた応答を返す。fail に入れた種類の呼び出しは、その (終了コード, 標準出力, 標準エラー) にする。"""
+
+    BEFORE = "b" * 40
+    AFTER = "a" * 40
+
+    def __init__(self, body="Closes #64\n\n## 何を変えたか\n大事な本文\n", changed="macos/App.swift\n", before=None, after=None, fail=None):
+        self.pr = {"number": 66, "body": body}
+        self.changed = changed
+        self.before = _tree(notices="1", flows="2") if before is None else before
+        self.after = _tree(notices="3", flows="4") if after is None else after
+        self.fail = fail or {}
+        self.calls = []
+        self.patched = []
+
+    SERVER_ERROR = (1, '{"message":"Server Error","documentation_url":"https://docs.github.com/rest"}', "gh: Server Error (HTTP 500)\n")
+    NOT_FOUND = (1, '{"message":"Not Found","status":"404"}', "gh: Not Found (HTTP 404)\n")
+
+    def kind(self, args):
+        path = [a for a in args if a.startswith("repos/")][0]
+        if "PATCH" in args:
+            return "patch"
+        if path.endswith("/files"):
+            return "files"
+        if "/git/ref/" in path:
+            return "ref"
+        if "/git/trees/" in path:
+            return "before-tree" if path.endswith(self.BEFORE) else "after-tree"
+        return "pr"
+
+    def __call__(self, args, stdin=None):
+        kind = self.kind(args)
+        self.calls.append(kind)
+        if kind in self.fail:
+            return self.fail[kind]
+        if kind == "patch":
+            self.patched.append(json.loads(stdin))
+            return 0, "", ""
+        if kind == "files":
+            return 0, self.changed, ""
+        if kind == "ref":
+            return 0, json.dumps({"ref": "refs/heads/screens/main", "object": {"sha": self.BEFORE}}), ""
+        if kind == "pr":
+            return 0, json.dumps(self.pr), ""
+        return 0, json.dumps(self.before if kind == "before-tree" else self.after), ""
 
 
 class PrScreensTest(unittest.TestCase):
@@ -253,54 +301,215 @@ class PrScreensTest(unittest.TestCase):
         with self.assertRaises(pr_screens.FillError):
             self.fill("あ" * 65530)
 
-    # --- コマンドとして
+    # --- 画面を撮れなかったとき、画面を消したとき
 
-    def run_command(self, pr, changed="macos/App.swift\n", after=True, extra=()):
+    def test_起動の記録はあるのに画像がない画面は_撮れなかったと書いて_画面を変えた_PR_では失敗にする(self):
+        text, ok = self.block(after=_tree(logs=["notices", "flows"], notices="3"))
+        self.assertFalse(ok)
+        row = [line for line in text.splitlines() if "flows.png" in line]
+        self.assertEqual(len(row), 1)
+        self.assertIn("撮れませんでした", row[0])
+        self.assertNotIn("なくなった画面", text)
+        self.assertRegex(text, "撮れなかった画面.*ワークフロー")
+
+    def test_画面を変えていない_PR_では_撮れなかった画面があっても_そう書くだけで失敗にしない(self):
+        text, ok = self.block(after=_tree(logs=["notices", "flows"], notices="3"), changed=["README.md"])
+        self.assertTrue(ok)
+        self.assertIn("撮れませんでした", text)
+
+    def test_撮るのをやめた画面_記録も画像もない_は_なくなった画面と書いて通す(self):
+        text, ok = self.block(after=_tree(logs=["notices"], notices="3"))
+        self.assertTrue(ok)
+        self.assertIn("なくなった画面", text)
+        self.assertNotIn("撮れませんでした", text)
+
+    def test_新しく足した画面が撮れていなくても_撮れなかったと書く(self):
+        text, ok = self.block(after=_tree(logs=["notices", "flows", "editor"], notices="3", flows="4"))
+        self.assertFalse(ok)
+        row = [line for line in text.splitlines() if "<code>editor</code>" in line]
+        self.assertEqual(len(row), 1)
+        self.assertIn("撮れませんでした", row[0])
+
+    # --- 閉じていないコードの囲みのある説明
+
+    def test_閉じていないコードの囲みがあっても_足すのは1回だけ(self):
+        for body in ["説明\n```\nコード\n", "説明\n~~~~\nコード", "```\r\nコード\r\n"]:
+            with self.subTest(body=body):
+                once = self.fill(body, "1回め")
+                self.assertTrue(once.startswith(body))
+                self.assertEqual(pr_screens.find_markers(once)[0].__len__(), 1)  # 足した目印が、囲みの外にある
+                twice = self.fill(once, "2回め")
+                self.assertEqual(twice.count(pr_screens.HEADING), 1)
+                self.assertEqual(twice, once.replace("1回め", "2回め"))
+                self.assertEqual(self.fill(twice, "2回め"), twice)
+
+    # --- GitHub とのやりとり（gh は代役）
+
+    def run_with(self, gh, after=FakeGh.AFTER):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = pr_screens.run("someone/app", 66, after, gh)
+        return code, err.getvalue()
+
+    def test_説明を取り_目印の間だけを書き換えて_書き戻す(self):
+        gh = FakeGh()
+        code, _ = self.run_with(gh)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(gh.patched), 1)
+        self.assertEqual(list(gh.patched[0]), ["body"])
+        self.assertTrue(gh.patched[0]["body"].startswith(gh.pr["body"]))
+        self.assertIn("%s/notices.png" % gh.AFTER, gh.patched[0]["body"])
+        self.assertIn("%s/notices.png" % gh.BEFORE, gh.patched[0]["body"])
+        self.assertEqual(gh.calls[-1], "patch")
+
+    def test_本文のない_PR_も扱える(self):
+        gh = FakeGh(body=None)
+        self.assertEqual(self.run_with(gh)[0], 0)
+        self.assertTrue(gh.patched[0]["body"].startswith("## 画面の変更"))
+
+    def test_閉じていないコードの囲みのある説明でも_足すのは1回で_次からは置き換える(self):
+        gh = FakeGh(body="説明\n```\nコード\n")
+        self.assertEqual(self.run_with(gh)[0], 0)
+        once = gh.patched[0]["body"]
+        self.assertTrue(once.startswith("説明\n```\nコード\n```\n\n## 画面の変更"))
+        again = FakeGh(body=once.replace(gh.AFTER, "c" * 40))  # 前の実行の画像が入っている説明
+        self.assertEqual(self.run_with(again)[0], 0)
+        self.assertEqual(again.patched[0]["body"], once)
+
+    def test_書き換えても同じなら_書き戻さない(self):
+        gh = FakeGh()
+        self.run_with(gh)
+        again = FakeGh(body=gh.patched[0]["body"])
+        self.assertEqual(self.run_with(again)[0], 0)
+        self.assertEqual(again.patched, [])
+
+    def test_PR_の取得に失敗したら_説明を書き戻さずに止まる(self):
+        # gh api は、HTTP のエラーでもエラーの JSON を標準出力に出す。それを「説明が空の PR」と読むと、説明が丸ごと消える
+        gh = FakeGh(fail={"pr": FakeGh.SERVER_ERROR})
+        code, err = self.run_with(gh)
+        self.assertEqual(code, 2)
+        self.assertEqual(gh.patched, [])
+        self.assertIn("PR", err)
+
+    def test_取得したものが_PR_の形でなければ_説明を書き戻さずに止まる(self):
+        for answer in ['{"message":"Server Error"}', '{"number":66}', '{"number":67,"body":"別の PR"}', '{"number":66,"body":5}', "[]", "", "<html>"]:
+            with self.subTest(answer=answer):
+                gh = FakeGh(fail={"pr": (0, answer, "")})
+                self.assertEqual(self.run_with(gh)[0], 2)
+                self.assertEqual(gh.patched, [])
+
+    def test_main_の画像のブランチがないとき_404_だけは_before_なしで進める(self):
+        gh = FakeGh(fail={"ref": FakeGh.NOT_FOUND})
+        self.assertEqual(self.run_with(gh)[0], 0)
+        self.assertIn("main の画像がまだない", gh.patched[0]["body"])
+        self.assertNotIn("before-tree", gh.calls)
+
+    def test_main_の画像を一時的に読めないときは_before_なしにせず_止まる(self):
+        for name, fail in [("ref", FakeGh.SERVER_ERROR), ("ref", (0, '{"object":{}}', "")), ("ref", (0, "", "")), ("before-tree", FakeGh.SERVER_ERROR),
+                           ("before-tree", FakeGh.NOT_FOUND), ("before-tree", (0, '{"message":"x"}', ""))]:
+            with self.subTest(name=name, fail=fail):
+                gh = FakeGh(fail={name: fail})
+                self.assertEqual(self.run_with(gh)[0], 2)
+                self.assertEqual(gh.patched, [])
+
+    def test_この_PR_の画像や_変えたファイルの一覧を読めないときも_止まる(self):
+        for name in ["after-tree", "files"]:
+            with self.subTest(name=name):
+                gh = FakeGh(fail={name: FakeGh.SERVER_ERROR})
+                self.assertEqual(self.run_with(gh)[0], 2)
+                self.assertEqual(gh.patched, [])
+
+    def test_書き戻しに失敗したら_失敗にする(self):
+        gh = FakeGh(fail={"patch": FakeGh.SERVER_ERROR})
+        self.assertEqual(self.run_with(gh)[0], 2)
+
+    def test_画面を変えたのに撮れていなければ_そう書き戻してから_終了コード_3(self):
+        gh = FakeGh()
+        code, err = self.run_with(gh, after="")
+        self.assertEqual(code, 3)  # 1 は Python が例外で落ちたときの番号なので、使わない
+        self.assertIn("撮れませんでした", gh.patched[0]["body"])
+        self.assertTrue(gh.patched[0]["body"].startswith(gh.pr["body"]))
+        self.assertNotIn("after-tree", gh.calls)
+
+    def test_一部の画面だけ撮れたときも_書き戻してから_終了コード_3(self):
+        gh = FakeGh(after=_tree(logs=["notices", "flows"], notices="3"))
+        self.assertEqual(self.run_with(gh)[0], 3)
+        self.assertIn("撮れませんでした", gh.patched[0]["body"])
+
+    def test_目印が壊れていれば_書き戻さずに_終了コード_2(self):
+        gh = FakeGh(body="説明\n" + self.START + "\n")
+        code, err = self.run_with(gh)
+        self.assertEqual(code, 2)
+        self.assertEqual(gh.patched, [])
+        self.assertIn("目印", err)
+
+    def test_リポジトリやコミットの形がおかしければ_何も呼ばずに止まる(self):
+        for repo, after in [("a/b/c?x", FakeGh.AFTER), ("someone/app", "screens/pr-66"), ("someone/app", "main")]:
+            with self.subTest(repo=repo, after=after):
+                gh = FakeGh()
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(pr_screens.run(repo, 66, after, gh), 2)
+                self.assertEqual(gh.calls, [])
+
+    def test_歯止め_目印の外が変わる本文は_書き戻さない(self):
+        pair = self.START + "\n古い\n" + self.END + "\n"
+        pr_screens.check_outside("前\n" + pair + "後\n", "前\n" + self.START + "\n新しい\n" + self.END + "\n後\n")
+        pr_screens.check_outside("前\n", "前\n\n" + pr_screens.HEADING + "\n\n" + pair)
+        pr_screens.check_outside(None, pr_screens.HEADING + "\n\n" + pair)
+        for old, new in [
+            ("Closes #64\n\n大事な本文\n", pr_screens.HEADING + "\n\n" + pair),  # 本文が消える
+            ("前\n" + pair + "後\n", "前\n" + pair),  # 目印のうしろが消える
+            ("前\n" + pair + "後\n", "まえ\n" + pair + "後\n"),  # 目印の前が変わる
+            ("前\n" + pair + "後\n", "前\n後\n"),  # 目印ごと消える
+            ("前\n", "前\n"[:1]),  # 短くなる
+            ("前\n", "前\n目印のない書き足し\n"),  # 次の実行で置き換えられないものを足す
+            ("前\n", "前\n" + pair + pr_screens.HEADING + "\n\n" + pair),  # 目印を2組足す
+        ]:
+            with self.subTest(new=new):
+                with self.assertRaises(pr_screens.FillError):
+                    pr_screens.check_outside(old, new)
+
+    def test_歯止めは_書き換えの作りが壊れても効く(self):
+        gh = FakeGh()
+        with mock.patch.object(pr_screens, "fill", lambda body, block: pr_screens.HEADING + "\n\n" + block):
+            code, _ = self.run_with(gh)
+        self.assertEqual(code, 2)
+        self.assertEqual(gh.patched, [])
+
+    # --- コマンドとして（gh は PATH に置いた代役）
+
+    def run_command(self, fail_pull=False, extra=()):
         with tempfile.TemporaryDirectory() as tmp:
-            paths = {}
-            for name, value in [("before", _tree(notices="1")), ("after", _tree(notices="3")), ("changed", changed)]:
-                paths[name] = os.path.join(tmp, name)
-                with open(paths[name], "w", encoding="utf-8") as f:
-                    f.write(value if isinstance(value, str) else json.dumps(value))
-            args = ["--repo", self.REPO, "--before", self.BEFORE, "--before-tree", paths["before"], "--changed", paths["changed"]]
-            if after:
-                args += ["--after", self.AFTER, "--after-tree", paths["after"]]
-            return subprocess.run(
-                [sys.executable, os.path.join(SCRIPTS, "pr_screens.py")] + args + list(extra),
-                input=json.dumps(pr).encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            )
+            fake = os.path.join(tmp, "gh")
+            with open(fake, "w", encoding="utf-8") as f:
+                f.write(_FAKE_GH_COMMAND)
+            os.chmod(fake, 0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], FAKE_GH_OUT=os.path.join(tmp, "patched.json"),
+                       FAKE_GH_FAIL_PULL="1" if fail_pull else "")
+            done = subprocess.run(
+                [sys.executable, os.path.join(SCRIPTS, "pr_screens.py"), "--repo", "someone/app", "--number", "66", "--after", FakeGh.AFTER] + list(extra),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            patched = None
+            if os.path.exists(env["FAKE_GH_OUT"]):
+                with open(env["FAKE_GH_OUT"], encoding="utf-8") as f:
+                    patched = json.load(f)
+            return done, patched
 
-    def test_コマンドとして_PR_の応答を読み_書き換えた説明を_JSON_で出す(self):
-        body = "Closes #64\r\n\r\n説明 \"引用\" と $(記号)\r\n"
-        done = self.run_command({"number": 64, "body": body})
-        self.assertEqual(done.returncode, 0, done.stderr.decode())
-        out = json.loads(done.stdout.decode("utf-8"))
-        self.assertEqual(list(out), ["body"])
-        self.assertTrue(out["body"].startswith(body))
-        self.assertIn("%s/notices.png" % self.AFTER, out["body"])
+    def test_コマンドとして_説明を取って書き戻す(self):
+        done, patched = self.run_command()
+        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8"))
+        self.assertTrue(patched["body"].startswith("Closes #64\r\n\r\n説明 \"引用\" と $(記号)\r\n"))
+        self.assertIn("%s/notices.png" % FakeGh.AFTER, patched["body"])
 
-    def test_コマンドとして_本文のない_PR_も扱える(self):
-        done = self.run_command({"number": 64, "body": None})
-        self.assertEqual(done.returncode, 0, done.stderr.decode())
-        self.assertTrue(json.loads(done.stdout.decode("utf-8"))["body"].startswith("## 画面の変更"))
-
-    def test_コマンドとして_画面を変えたのに撮れていなければ_説明は出して_終了コード_1(self):
-        done = self.run_command({"body": "説明"}, after=False)
-        self.assertEqual(done.returncode, 1)
-        self.assertIn("撮れませんでした", json.loads(done.stdout.decode("utf-8"))["body"])
-
-    def test_コマンドとして_目印が壊れていれば_何も出さずに_終了コード_2(self):
-        done = self.run_command({"body": "説明\n" + self.START + "\n"})
+    def test_コマンドとして_PR_の取得だけが失敗しても_元の説明は消えない(self):
+        done, patched = self.run_command(fail_pull=True)
         self.assertEqual(done.returncode, 2)
-        self.assertEqual(done.stdout, b"")
-        self.assertIn("目印", done.stderr.decode("utf-8"))
+        self.assertIsNone(patched)
+        self.assertIn("書き換えませんでした", done.stderr.decode("utf-8"))
 
-    def test_コマンドとして_リポジトリやコミットの形がおかしければ_止まる(self):
-        for extra in [["--repo", "a/b/c?x"], ["--before", "main"], ["--before", "screens/main"]]:
-            with self.subTest(extra=extra):
-                done = self.run_command({"body": "説明"}, extra=extra)
-                self.assertEqual(done.returncode, 2)
-                self.assertEqual(done.stdout, b"")
+    def test_コマンドとして_番号が数字でなければ止まる(self):
+        done, patched = self.run_command(extra=["--number", "66; echo x"])
+        self.assertEqual(done.returncode, 2)
+        self.assertIsNone(patched)
 
     # --- テンプレートと CI
 
@@ -328,11 +537,57 @@ class PrScreensTest(unittest.TestCase):
             ci = f.read()
         jobs = dict(re.findall(r"^  ([a-z-]+):\n((?:    .*\n|\n)+)", ci.split("\njobs:\n")[1], re.MULTILINE))
         self.assertIn("scripts/pr_screens.py", jobs["screens-note"])
+        # 説明の読み書きは、テストのあるスクリプトの中だけで行う。シェルに gh の呼び出しや終了コードの読み替えを書かない
+        run = jobs["screens-note"].split("run: |\n")[1].split("        env:")[0]
+        self.assertNotIn("gh ", run)
+        self.assertNotIn("||", run)
+        self.assertNotIn("status", run)
+        self.assertEqual(len([line for line in run.splitlines() if line.strip() and not line.strip().startswith("#")]), 1)
         self.assertRegex(jobs["screens-note"], r"permissions:\n      contents: read\n      pull-requests: write\n    steps:")
         self.assertIn("head.repo.full_name == github.repository", jobs["screens-note"])  # よそのリポジトリからの PR では動かさない
         self.assertNotIn("pull-requests", jobs["mac"])
         self.assertNotIn("pull-requests", jobs["python"])
         self.assertRegex(jobs["automerge"], r"needs: \[[^\]]*\bscreens-note\b[^\]]*\]")
+
+
+    def test_CI_は_main_の画像を上書きせず_前の画像に届く形で積む(self):
+        # PR の説明に貼った画像はコミットを指す。screens/main を付け替えたり上書きしたりすると、前の画像に届かなくなる
+        with open(os.path.join(HERE, "..", ".github", "workflows", "ci.yml"), encoding="utf-8") as f:
+            ci = f.read()
+        jobs = dict(re.findall(r"^  ([a-z-]+):\n((?:    .*\n|\n)+)", ci.split("\njobs:\n")[1], re.MULTILINE))
+        pushes = [line.strip() for line in jobs["mac"].splitlines() if line.strip().startswith("git push")]
+        self.assertEqual(pushes, ['git push "$url" "$sha:refs/heads/$name"', 'git push -f "$url" "$sha:refs/heads/$name"'])
+        self.assertRegex(jobs["mac"], r'if \[ "\$name" = screens/main \]; then\n +git push "\$url"')
+        self.assertIn("parent=(-p FETCH_HEAD)", jobs["mac"])
+        self.assertNotIn("force", jobs["automerge"])
+        self.assertIn("parents: [$old, $sha]", jobs["automerge"])
+        self.assertRegex(jobs["automerge"], r'PATCH "\$repo/git/refs/heads/screens/main" -f sha="\$new" --silent')
+
+
+_FAKE_GH_COMMAND = r'''#!/usr/bin/env python3
+"""テスト用の gh の代役。PR の取得だけ、FAKE_GH_FAIL_PULL=1 で 500 のふりをする（本物の gh と同じく、エラーの JSON を標準出力に出す）。"""
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+path = [a for a in args if a.startswith("repos/")][0]
+if "PATCH" in args:
+    with open(os.environ["FAKE_GH_OUT"], "wb") as f:
+        f.write(sys.stdin.buffer.read())
+elif path.endswith("/files"):
+    print("macos/App.swift")
+elif "/git/ref/" in path:
+    print(json.dumps({"object": {"sha": "b" * 40}}))
+elif "/git/trees/" in path:
+    print(json.dumps({"tree": [{"path": "notices.png", "type": "blob", "sha": path[-1] * 40}, {"path": "notices.log", "type": "blob", "sha": "9" * 40}]}))
+elif os.environ.get("FAKE_GH_FAIL_PULL"):
+    print(json.dumps({"message": "Server Error", "documentation_url": "https://docs.github.com/rest"}))
+    sys.stderr.write("gh: Server Error (HTTP 500)\n")
+    sys.exit(1)
+else:
+    print(json.dumps({"number": 66, "body": "Closes #64\r\n\r\n説明 \"引用\" と $(記号)\r\n"}))
+'''
 
 
 def _load_sync_docs():
