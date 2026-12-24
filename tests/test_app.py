@@ -601,7 +601,8 @@ class KeepSettingsTest(unittest.TestCase):
             self.assertEqual(json.load(f), [odd, "文字だけ"])
         f = h.do("config_get", {})["config"]
         h.do("config_save", {"config": f, "secrets": {}})
-        self.assertEqual(len(h.app.state()["errors"]), 2)  # 設定を保存しても、読めないワークフローの知らせは消えない
+        stuck = [e for e in h.app.state()["errors"] if e.startswith("読めないワークフロー")]
+        self.assertEqual(len(stuck), 2)  # 設定を保存しても、読めないワークフローの知らせは消えない
 
     def legacy(self, keychain, **env):
         root = self.home(**env)
