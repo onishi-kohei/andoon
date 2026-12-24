@@ -1,5 +1,5 @@
 #!/bin/bash
-# 見本データでアプリを起動し、各画面を撮る。落ちたら失敗にする。撮影だけの失敗では止めない。
+# 見本データでアプリを起動し、各画面と編集画面を撮る。落ちたら失敗にする。撮影だけの失敗では止めない。
 set -uo pipefail
 cd "$(dirname "$0")/.."
 APP="build/Andoon.app/Contents/MacOS/Andoon"
@@ -18,6 +18,39 @@ for page in notices review flows runs settings; do
   osascript -e 'tell application "System Events" to set frontmost of (first process whose unix id is '"$pid"') to true' 2>/dev/null || true
   sleep 1
   screencapture -x "build/screens/$page.png" 2>/dev/null || echo "（$page は撮れませんでした）"
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+done
+
+# 編集画面（見本データのワークフローを開いた状態で起動する。開くだけで、保存も削除もしない）。
+# アプリが「editor: ok ID …」を書くのは、編集画面が実際に出たあと。待つだけにせず、その行で確かめる。
+#   名前:ワークフローのID:選んでおく場所（なければ空）
+for shot in "editor-slack-places:t-slack-mention:C1" "editor-slack-reply:t-slack-canned:"; do
+  IFS=: read -r name id place <<<"$shot"
+  log="build/screens/$name.log"
+  "$APP" --demo --edit "$id" ${place:+--edit-place "$place"} >"$log" 2>&1 &
+  pid=$!
+  for _ in $(seq 60); do  # 最長 60 秒。編集画面の行と、ウィンドウの行（起動の6秒後）の両方を待つ
+    kill -0 "$pid" 2>/dev/null || break
+    grep -q "^editor: " "$log" && grep -q "^windows: " "$log" && break
+    sleep 1
+  done
+  if ! kill -0 "$pid" 2>/dev/null; then
+    echo "NG: $name の画面で終了しました"; tail -20 "$log"; status=1; continue
+  fi
+  if ! grep -q "^windows: [1-9]" "$log"; then
+    echo "NG: $name でウィンドウが開いていません"; cat "$log"; status=1
+  fi
+  if ! grep -q "^editor: ok $id .*unchanged=true" "$log"; then
+    echo "NG: $name で編集画面が開いていないか、ワークフローが変わりました"; cat "$log"; status=1
+  fi
+  grep "^editor: " "$log" || true
+  osascript -e 'tell application "System Events" to set frontmost of (first process whose unix id is '"$pid"') to true' 2>/dev/null || true
+  sleep 1
+  screencapture -x "build/screens/$name.png" 2>/dev/null || echo "（$name は撮れませんでした）"
+  sleep 1
+  if ! kill -0 "$pid" 2>/dev/null; then
+    echo "NG: $name の画面を撮る間に終了しました"; tail -20 "$log"; status=1; continue
+  fi
   kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
 done
 ls -la build/screens

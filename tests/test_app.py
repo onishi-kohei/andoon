@@ -670,6 +670,57 @@ class KeepSettingsTest(unittest.TestCase):
             self.assertEqual(self.start().c["github"]["repos"], [])
             self.assertTrue(os.path.exists(os.path.join(old, "config.json")))
 
+    def both_old(self, config_text=None, flows_text=None):
+        """以前の保存先に、設定とワークフローの両方を置く。文字列を渡すと、その中身のまま（壊れたファイル）にする。"""
+        old = self.legacy({}, ANDOON_LEGACY_HOME="x")
+        os.environ["ANDOON_LEGACY_HOME"] = old  # home() の差し替えが、片づけのときに元へ戻す
+        with open(os.path.join(old, wf.FILE), "w", encoding="utf-8") as f:
+            f.write(flows_text or json.dumps([dict(flow([step("notify", title="x")], wid="w-old"), name="昔の知らせ")], ensure_ascii=False))
+        if config_text:
+            with open(os.path.join(old, "config.json"), "w", encoding="utf-8") as f:
+                f.write(config_text)
+        os.makedirs(config.data_dir(), exist_ok=True)
+        return old
+
+    def test_legacy_copies_nothing_when_only_one_current_file_exists(self):
+        # 片方だけ写すと、いまの設定と以前のワークフロー（またはその逆）が混ざる
+        mine = {"config.json": json.dumps({"github": {"repos": ["me/now"]}}),
+                wf.FILE: json.dumps([dict(flow([step("notify", title="x")], wid="w-now"), name="いまの知らせ")], ensure_ascii=False)}
+        for have, other in (("config.json", wf.FILE), (wf.FILE, "config.json")):
+            with self.subTest(have=have):
+                self.both_old()
+                with open(os.path.join(config.data_dir(), have), "w", encoding="utf-8") as f:
+                    f.write(mine[have])
+                h = self.start()
+                with open(os.path.join(config.data_dir(), have), encoding="utf-8") as f:
+                    self.assertEqual(f.read(), mine[have])
+                self.assertFalse(os.path.exists(os.path.join(config.data_dir(), other)))
+                self.assertEqual(h.c["github"]["repos"], ["me/now"] if have == "config.json" else [])
+                names = [w["name"] for w in h.app.flows]  # ワークフローのファイルがないときは、最初のひな形が並ぶ
+                self.assertNotIn("昔の知らせ", names)
+                self.assertEqual("いまの知らせ" in names, have == wf.FILE)
+                self.assertEqual(h.app.state()["errors"], [])
+                self.assertNotIn("引き継ぎました", " ".join(r["text"] for r in h.store.q("SELECT text FROM log")))
+
+    def test_broken_legacy_file_does_not_stop_startup_and_is_reported(self):
+        cut = '{"github": {"repos": ["acme/'
+        for name, texts in (("config.json", {"config_text": cut}), (wf.FILE, {"flows_text": '[{"id": "w-old", "na'})):
+            with self.subTest(broken=name):
+                old = self.both_old(**texts)
+                h = self.start()
+                errors = h.app.state()["errors"]
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(name, errors[0])
+                if name == "config.json":
+                    # 読めなかった設定は初期値で動かし、読めたワークフローはそのまま引き継ぐ
+                    self.assertEqual(h.c["github"]["repos"], [])
+                    self.assertEqual([w["name"] for w in h.app.flows], ["昔の知らせ"])
+                else:
+                    self.assertEqual(h.c["github"]["repos"], ["acme/api"])
+                    self.assertEqual(h.app.flows, [])
+                with open(os.path.join(old, name), encoding="utf-8") as f:
+                    self.assertEqual(f.read(), list(texts.values())[0])  # 元のデータには手を付けない
+
     def test_legacy_is_not_touched_when_only_the_data_folder_is_redirected(self):
         self.legacy({("mimawari", "slack"): "xoxp-old-000000"})
         self.assertIsNone(config.old_dir())
