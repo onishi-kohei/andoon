@@ -14,6 +14,7 @@
 4. PR の本文には `Closes #番号` と、何を変えたか・足したシナリオ・どう確かめたか・確かめられなかったことを書く。
 5. 1つの PR は1つの Issue だけ。ついでの修正は別の Issue にする。
 6. CI が通れば自動でマージされる。落ちたら同じ PR で直す。3回直しても通らなければ、状況をコメントして `needs-human` を付ける。
+   自動マージは、PR の本文に `Closes #番号`（`Fixes`、`Resolves` なども）で挙げた Issue を、「#PR番号 のマージで閉じました」とコメントして閉じる（GITHUB_TOKEN でのマージでは GitHub が閉じないため。`.github/workflows/ci.yml` の `automerge` と `scripts/closing_issues.py`）。
 7. 作業中に見つけた不具合や改善は、新しい Issue として起こす（`claude` を付けるのは、仕様の判断が要らないものだけ）。
 
 ## この開発環境での注意
