@@ -34,7 +34,10 @@ _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
 LIMIT = 65536  # GitHub が受け付ける説明の長さ
 UI_PATHS = ("macos/",)  # ここを変えた PR を「画面を変えた PR」とみなす
 # アプリの画面の並び順と、画面での呼び名。ここにない画像は、名前の順でうしろに並べる
-LABELS = {"notices": "知らせ", "review": "確認待ち", "flows": "ワークフロー", "runs": "実行の記録", "settings": "設定"}
+LABELS = {
+    "notices": "知らせ", "review": "確認待ち", "flows": "ワークフロー", "runs": "実行の記録", "settings": "設定",
+    "editor-slack-places": "編集画面（Slack のきっかけ、場所を選ぶ）", "editor-slack-reply": "編集画面（返信の文面）",
+}
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.png")
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _SHA = re.compile(r"[0-9a-f]{40}")
