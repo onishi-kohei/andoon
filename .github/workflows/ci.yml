@@ -72,7 +72,12 @@ jobs:
     steps:
       - run: |
           gh pr merge --squash --delete-branch "$PR"
-          gh api -X DELETE "repos/${{ github.repository }}/git/refs/heads/screens/pr-${{ github.event.pull_request.number }}" --silent || true
+          # マージした PR の画面を、main の画面として残す（GITHUB_TOKEN でのマージでは main の CI が動かないため）
+          repo="repos/${{ github.repository }}"; pr="screens/pr-${{ github.event.pull_request.number }}"
+          sha=$(gh api "$repo/git/ref/heads/$pr" --jq .object.sha) || exit 0
+          gh api -X PATCH "$repo/git/refs/heads/screens/main" -f sha="$sha" -F force=true --silent ||
+            gh api -X POST "$repo/git/refs" -f ref=refs/heads/screens/main -f sha="$sha" --silent || true
+          gh api -X DELETE "$repo/git/refs/heads/$pr" --silent || true
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.html_url }}
