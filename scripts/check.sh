@@ -9,6 +9,9 @@ PY="${PYTHON:-python3}"
 echo "== lint"
 "$PY" -m ruff check .
 
+echo "== シナリオ（features/）"
+"$PY" -W error::SyntaxWarning -m unittest tests/test_features.py
+
 echo "== テスト"
 "$PY" -W error::SyntaxWarning -m unittest discover -s tests
 

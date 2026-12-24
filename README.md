@@ -109,4 +109,5 @@ Slack アプリは**1人に1つ**作ってください。共用すると、出�
 - 要望や不具合は GitHub の Issue に書きます。`claude` ラベルが付いた Issue は、定期実行の Claude が拾って実装し、PR を出します。
 - PR は自動チェック（lint、テスト、Mac でのビルドと起動）を通ると自動でマージされます。止めたい PR には `hold` ラベルを付けます。
 - 各画面のスクリーンショットは、CI の成果物 `screens` から見られます。
-- 手元で確かめるときは `bash scripts/check.sh`（Mac なら `bash scripts/check.sh mac`）。決まりは `CLAUDE.md` にあります。
+- 手元で確かめるときは `bash scripts/check.sh`（Mac なら `bash scripts/check.sh mac`）。決まりは `.claude/` にまとめてあります。
+- 振る舞いの約束は `features/` の日本語のシナリオに書きます。実装は、先にシナリオを書いてから行います（BDD）。

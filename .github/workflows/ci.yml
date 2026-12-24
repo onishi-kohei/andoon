@@ -23,11 +23,16 @@ jobs:
         python: ["3.10", "3.13"]  # 3.9 は Mac のジョブで、利用者と同じ /usr/bin/python3 を使って確かめる
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install --quiet ruff
       - run: bash scripts/check.sh
+      - name: 振る舞いを変える PR に、シナリオの変更があるか
+        if: github.event_name == 'pull_request'
+        run: bash scripts/check-bdd.sh "origin/${{ github.base_ref }}" "${{ join(github.event.pull_request.labels.*.name, ',') }}"
 
   mac:
     name: Mac でのビルドと動作
