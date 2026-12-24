@@ -16,7 +16,8 @@ paths:
 
       git fetch origin screens/pr-番号 && git --work-tree=/tmp/shots checkout FETCH_HEAD -- . && git reset -q
 
-  撮っているのは見本データでの5画面（知らせ、確認待ち、ワークフロー、実行の記録、設定）。main の最新は `screens/main`。
-- CI は、見本での起動時にウィンドウが1つ以上出ていることも確かめる（`scripts/screens.sh`）。
+  撮っているのは見本データでの5画面（知らせ、確認待ち、ワークフロー、実行の記録、設定）と、編集画面の2枚（`editor-slack-places.png`: Slack のきっかけで場所を1つ選んだ状態、`editor-slack-reply.png`: 「元の場所に返信する」の文面の入力欄）。main の最新は `screens/main`。
+- CI は、見本での起動時にウィンドウが1つ以上出ていることも確かめる（`scripts/screens.sh`）。編集画面は、アプリが標準エラーに書く `editor: ok ID … unchanged=true` の行で、実際に出たことと、ワークフローが変わっていないことを確かめる。
+- 編集画面を開いた状態で起動する引数は `--demo --edit ワークフローのID [--edit-place 場所のID]`。見本データ（`--demo`）のときだけ効く（`Backend.swift` の `LaunchEdit`。`tests/bridge/main.swift` が確かめる）。開くだけで、保存も削除もしない。撮影のための引数を足すときも、本物のデータでは効かないようにし、裏側に何も送らない。
 - Optional の状態を画面に渡すとき、`Binding($optional)`（強制アンラップ）は使わない。nil にした直後の再描画で落ちる。`present($optional, or: 値)` を使う。
 - 画面の操作で起きる不具合は、`@mac` のシナリオ（`features/screens.feature`）で確かめる。操作は `App.swift` の `selfTest` に足し、`--demo --selftest 名前` で動かす（`editor-cancel`、`editor-save`、`editor-delete`、`editor-multiline`）。`bash scripts/check.sh mac` がビルドのあとに実行する。書き方は `.claude/rules/bdd.md`。
