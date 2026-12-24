@@ -206,7 +206,7 @@ class Host:
             config.save(c)
             self.c = app.c = app.engine.c = c
             # 読めないワークフローは、設定を保存しても直らないので、出したままにする
-            for k in [k for k in app.errors if not k.startswith("flows")]:
+            for k in [k for k in list(app.errors) if not k.startswith("flows")]:
                 del app.errors[k]
             app.sources = build_sources(c, s)
             try:
