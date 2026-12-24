@@ -1,4 +1,84 @@
+import os
 import re
+import sys
+
+# 種類や初期値は andoon/ が正。表はそこから作り、ここにはコードにない説明だけを書く
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'scripts'))
+import docdata as D
+
+def j(s):
+    """仕様書では、和文と英数字の間を空けない（画面の言葉は空けている）。"""
+    return re.sub(r'(?<=[\u3040-\u9fff]) (?=[A-Za-z0-9@])|(?<=[A-Za-z0-9]) (?=[\u3040-\u9fff])', '', s)
+
+# きっかけごとの補足。種類を足したら、ここにも足す（なければ生成が止まる）
+EVENT_NOTE = {
+ 'slack.message': '',
+ 'github.notification': '',
+ 'jira.updated': '担当・報告・ウォッチ中の課題が対象',
+ 'jira.due': '',
+ 'confluence.mention': '',
+ 'schedule': '勤務日に1日1回',
+}
+# やることごとの「設定できること」
+STEP_NOTE = {
+ 'claude': '依頼文、モデル、権限、フォルダ、コネクタ、「不要と判断したらここで止める」',
+ 'notify': '題名、本文、Macの通知を出すか。「知らせ」の一覧に載る',
+ 'reply': '文面。Slackは元のスレッド、JiraとGitHubはコメント',
+ 'slack_post': '投稿先（設定したチャンネルのみ）、文面',
+ 'jira_transition': '変更後の状態名。きっかけがJiraのときだけ',
+}
+# 権限ごとの「Claudeにできること」
+ACCESS_NOTE = {
+ 'text': '渡した出来事を読んで答える。ツールなし',
+ 'read': '選んだフォルダ内のファイルを読む、検索する',
+ 'edit': '選んだフォルダでファイルを書き換え、コマンドを実行する',
+}
+# ひな形ごとの補足（流れの中の「Claudeを呼ぶ」に添える）。なくてもよい
+TEMPLATE_NOTE = {'t-morning': '未対応の知らせをまとめる'}
+# 設定項目の表: (項目, 元にする設定, 初期値の書き方, 範囲・形式)。元にする設定が空の行は、画面だけが持つ項目
+d = D.default
+none = lambda *_: 'なし'
+SETTINGS = [
+ ('Slackのチャンネル', ['slack.channels'], none, 'チャンネルIDと表示名'),
+ ('GitHubのリポジトリ', ['github.repos'], none, '`会社名/リポジトリ名`'),
+ ('Atlassianのサイト', ['atlassian.site', 'atlassian.email'], none, '`https://会社名.atlassian.net`'),
+ ('Jiraのプロジェクト', ['atlassian.jira_projects'], none, 'プロジェクトキー'),
+ ('Confluenceのスペース', ['atlassian.confluence_spaces'], none, 'スペースキー'),
+ ('期限の何日前から出来事にするか', ['atlassian.due_within_days'], lambda: '%d日' % d('atlassian.due_within_days'), '0〜14日'),
+ ('勤務時間・曜日', ['work_hours', 'workdays'], lambda: '%s、%s' % (D.hours(), D.workdays()), '開始は終了より前'),
+ ('電源接続中はスリープさせない', ['keep_awake'], lambda: D.on_off('keep_awake'), 'オン / オフ'),
+ ('Macの通知', ['notify'], lambda: D.on_off('notify'), 'オン / オフ'),
+ ('ログイン時に起動', [], lambda: 'オフ', 'オン / オフ'),
+ ('本文の保存日数', ['retention_days'], lambda: '%d日' % d('retention_days'), '1〜90日'),
+ ('1日・1か月の上限', ['budget.daily_usd', 'budget.monthly_usd'], lambda: '%s / %s' % (D.usd(d('budget.daily_usd')), D.usd(d('budget.monthly_usd'))), '0より大きい額'),
+ ('Claude 1回の上限', ['budget.call_usd', 'budget.tool_call_usd'], lambda: '%s（文字を読むだけ）、%s（フォルダやコネクタを使う）' % (D.usd(d('budget.call_usd')), D.usd(d('budget.tool_call_usd'))), '0より大きい額'),
+ ('Claudeに使わせてよいフォルダ', ['work_folders'], none, '名前と場所'),
+]
+# 表ではなく、表の下の文章で触れる設定と、画面に出さない設定
+SETTINGS_ELSEWHERE = ['gather_seconds', 'watch_seconds', 'slack.enabled', 'atlassian.enabled', 'github.enabled', 'about_me', 'claude_path']
+
+EVENTS, STEPS, ACCESS, TEMPLATES = D.events(), D.steps(), D.access(), D.templates()
+D.require_same('きっかけの補足（docs/spec/build.py の EVENT_NOTE）', [e['key'] for e in EVENTS], EVENT_NOTE)
+D.require_same('やることの説明（docs/spec/build.py の STEP_NOTE）', [x['key'] for x in STEPS], STEP_NOTE)
+D.require_same('権限の説明（docs/spec/build.py の ACCESS_NOTE）', [a['key'] for a in ACCESS], ACCESS_NOTE)
+D.require_same('設定項目（docs/spec/build.py の SETTINGS か SETTINGS_ELSEWHERE）', D.setting_paths(), [x for r in SETTINGS for x in r[1]] + SETTINGS_ELSEWHERE)
+_gone = [k for k in TEMPLATE_NOTE if k not in [t['id'] for t in TEMPLATES]]
+if _gone: raise D.DocError('ひな形の補足（docs/spec/build.py の TEMPLATE_NOTE）: コードにないひな形の説明が残っています: %s' % '、'.join(_gone))
+
+def kinds(e):
+    note = EVENT_NOTE[e['key']]
+    return (j('、'.join(e['when'])) or 'なし') + ('（%s）' % note if note else '')
+
+def flow_of(t):
+    parts = [t['time'].lstrip('0')] if t['time'] else []
+    extra = TEMPLATE_NOTE.get(t['id'], '')
+    for name, note in t['steps']:
+        if name == D.wf.STEPS['claude'] and extra:
+            note, extra = '、'.join(x for x in (note, extra) if x), ''
+        parts.append(j(name) + ('（%s）' % note if note else ''))
+    return ' → '.join(parts).replace('） → ', '）→ ')
+
+MONEY = '1日%s、1か月%s' % (D.usd(d('budget.daily_usd')), D.usd(d('budget.monthly_usd')))
 def c(s): return re.sub(r'`([^`]+)`', r'<code>\1</code>', s)
 def table(head, rows, cls=''):
     return ('<table class="stack %s"><thead><tr>%s</tr></thead><tbody>%s</tbody></table>' % (cls,
@@ -19,7 +99,7 @@ sec('scope', '目的と範囲', '出来事を受け取り、決めたとおり�
   ['受け取る相手','Slack、Jira、Confluence','GitHubを追加'],
   ['外への書き込み','必ず本人が確認','やることごとに、確認するか自動かを選ぶ'],
   ['Claudeの権限','文字を読むだけ（一部フォルダ読み取り）','やることごとに、モデル・権限・コネクタを選ぶ'],
-  ['費用の上限','1日$1、1か月$15','1日$10、1か月$150（変更可）'],
+  ['費用の上限','1日$1、1か月$15',MONEY + '（変更可）'],
   ['スリープ','対応なし','電源接続中はスリープさせない設定を追加']]),
  h('なくした機能'),
  ul('文章で自由に頼む「裏で頼む」','「早めに」の催促と、「こういう知らせは不要」の学習','重要度（早めに／要対応／参考）の表示'),
@@ -39,41 +119,27 @@ sec('parts', '構成', '画面と裏側に分け、Macの中で動かす',
 sec('flows', 'ワークフロー', 'きっかけ・条件・やることを画面で組む',
  h('きっかけと条件'),
  table(['ID','きっかけ','絞り込める種類','返信'],ids('T',[
-  ['Slackに投稿が届いた','自分宛て、自分が参加中のスレッド、@here・@channel','できる'],
-  ['GitHubから通知が届いた','レビュー依頼、メンション、コメント、担当になった、自分のPR・Issueへの動き、CIの結果、状態の変化','できる'],
-  ['Jiraの課題が更新された','なし（担当・報告・ウォッチ中の課題が対象）','できる'],
-  ['Jiraの期限が近づいた','期限前、当日・超過','できる'],
-  ['Confluenceで自分に触れられた','なし','できない'],
-  ['決まった時刻になった','なし（勤務日に1日1回）','できない']])),
+  [j(e['label']), kinds(e), 'できる' if e['reply'] else 'できない'] for e in EVENTS])),
  p('どのきっかけでも、場所（チャンネル、リポジトリ、プロジェクト、スペース）と「含む言葉」で絞り込める。選ばなければ、設定したすべての場所・すべての種類が対象になる。'),
  h('やること'),
  table(['ID','やること','設定できること','確認'],ids('A',[
-  ['Claudeを呼ぶ','依頼文、モデル、権限、フォルダ、コネクタ、「不要と判断したらここで止める」','—'],
-  ['知らせる','題名、本文、Macの通知を出すか。「知らせ」の一覧に載る','—'],
-  ['元の場所に返信する','文面。Slackは元のスレッド、JiraとGitHubはコメント','選べる'],
-  ['Slackのチャンネルに投稿する','投稿先（設定したチャンネルのみ）、文面','選べる'],
-  ['Jiraの状態を変える','変更後の状態名。きっかけがJiraのときだけ','選べる']])),
- ul('やることは1〜10個を上から順に実行する。','文面には `{{title}}` `{{body}}` `{{place}}` `{{from}}` `{{url}}` `{{kind}}` `{{date}}` `{{claude}}` `{{open_notices}}` を差し込める。差し込んだ中身は再び解釈しない。','`{{claude}}` は、直前までの「Claudeを呼ぶ」の結果。','保存時に定義を検査し、誤りは理由を示して保存しない。'),
+  [j(x['label']), STEP_NOTE[x['key']], '選べる' if x['write'] else '—'] for x in STEPS])),
+ ul('やることは1〜10個を上から順に実行する。','文面には %s を差し込める。差し込んだ中身は再び解釈しない。' % ' '.join('`{{%s}}`' % k for k, _ in D.variables()),'`{{claude}}` は、直前までの「Claudeを呼ぶ」の結果。','保存時に定義を検査し、誤りは理由を示して保存しない。'),
  h('最初から入っているもの'),
  table(['ワークフロー','流れ','初期状態'],[
-  ['Slackで自分宛て → 返信案を用意','Claude（不要なら止める）→ 知らせる → 返信（確認あり）','有効'],
-  ['GitHubのレビュー依頼 → 要点を知らせる','Claude → 知らせる','有効'],
-  ['Jiraの期限が近い → 知らせる','知らせる','有効'],
-  ['朝のまとめ','9:00 → Claude（未対応の知らせをまとめる）→ 知らせる','有効'],
-  ['Slackで決まった言葉 → 定型文で返信','返信（自動）→ 知らせる','ひな形のみ'],
-  ['Jiraの更新 → 要約して知らせる','Claude → 知らせる','ひな形のみ']]),
+  [j(t['name']), flow_of(t), t['state']] for t in TEMPLATES]),
  h('試し実行'),
  p('「試す」で、直近の当てはまる出来事（なければ見本）を使って動かせる。Claudeは実際に呼ぶ。外への書き込みは、自動の設定でも必ず確認待ちで止まる。'))
 
 flow = '<ol class="flow">' + ''.join('<li><b>%s</b><span>%s</span></li>' % x for x in [
- ('順番待ち','勤務時間まで待つ。Slackは20秒待って連投をまとめる'),('実行中','やることを上から1つずつ'),('確認待ち','確認する書き込みの手前で止まる'),('完了','残りのやることまで終えた')]) + '</ol>'
+ ('順番待ち','勤務時間まで待つ。Slackは%d秒待って連投をまとめる' % d('gather_seconds')),('実行中','やることを上から1つずつ'),('確認待ち','確認する書き込みの手前で止まる'),('完了','残りのやることまで終えた')]) + '</ol>'
 sec('run', '実行と確認', '書き込みの手前で止めるかは、やることごとに決める', flow,
  table(['ID','規則','内容'],ids('R',[
   ['確認待ち','「実行前に確認する」がオンの書き込みは、何をどこへ行うかと内容を示して止まる。内容は直してから実行できる。取りやめると、残りのやることも行わない'],
   ['自動実行','オフの書き込みは、その場で実行する'],
   ['古い出来事','30分以上前の出来事では、自動の設定でも確認待ちに回す。切断中にたまった分への一斉返信を防ぐ'],
   ['自分の操作','自分の投稿・コメント・更新は、きっかけにしない'],
-  ['回数の上限','ワークフローごとに1時間の実行回数を制限する（初期値10回、1〜120回）'],
+  ['回数の上限','ワークフローごとに1時間の実行回数を制限する（初期値%d回、1〜120回）' % D.wf.WORKFLOW['max_per_hour']],
   ['置き換え','同じスレッドや課題に新しい出来事が来たら、待っている古い実行を取りやめる'],
   ['片づけ','本人が先に返信した、投稿が消された、課題が完了した、PR・Issueが閉じられた場合、待っている実行と知らせを片づける。アプリ自身の返信では片づけない'],
   ['書き込みの失敗','届いたか分からないため、やり直さずに確認待ちに回す'],
@@ -105,14 +171,8 @@ sec('screens', '画面', '普段はメニューバー、設定と確認はウィ
 
 sec('settings', '設定項目', '初期値のままでは、どこからも受け取らない',
  table(['項目','初期値','範囲・形式'],[
-  ['Slackのチャンネル','なし','チャンネルIDと表示名'],['GitHubのリポジトリ','なし','`会社名/リポジトリ名`'],
-  ['Atlassianのサイト','なし','`https://会社名.atlassian.net`'],['Jiraのプロジェクト','なし','プロジェクトキー'],['Confluenceのスペース','なし','スペースキー'],
-  ['期限の何日前から出来事にするか','2日','0〜14日'],['勤務時間・曜日','9:00〜19:00、月〜金','開始は終了より前'],
-  ['電源接続中はスリープさせない','オフ','オン / オフ'],['Macの通知','オン','オン / オフ'],['ログイン時に起動','オフ','オン / オフ'],
-  ['本文の保存日数','7日','1〜90日'],['1日・1か月の上限','$10 / $150','0より大きい額'],
-  ['Claude 1回の上限','$1（文字を読むだけ）、$3（フォルダやコネクタを使う）','0より大きい額'],
-  ['Claudeに使わせてよいフォルダ','なし','名前と場所']]),
- p('連投を待つ秒数（20秒）、GitHub・Jira・Confluenceの確認間隔（60秒、これより短くできない）、各サービスの有効／無効は、設定ファイル `config.json` でだけ変えられる。0.2の設定ファイルはそのまま読める。0.2の知らせと下書きは引き継がない。'))
+  [label, value(), form] for label, _, value, form in SETTINGS]),
+ p('連投を待つ秒数（%d秒）、GitHub・Jira・Confluenceの確認間隔（%d秒、これより短くできない）、' % (d('gather_seconds'), d('watch_seconds')) + '各サービスの有効／無効は、設定ファイル `config.json` でだけ変えられる。0.2の設定ファイルはそのまま読める。0.2の知らせと下書きは引き継がない。'))
 
 sec('links', '連携と権限', '返信や更新を使うなら、書き込み権限が要る',
  table(['連携先','認証','権限','使う機能'],[
@@ -125,9 +185,7 @@ sec('links', '連携と権限', '返信や更新を使うなら、書き込み�
 
 sec('claude', 'Claudeの権限と費用', 'モデル・権限・コネクタは、やることごとに決める',
  table(['権限','Claudeにできること','時間切れ'],[
-  ['文字を読むだけ','渡した出来事を読んで答える。ツールなし','4分'],
-  ['フォルダの読み取りも','選んだフォルダ内のファイルを読む、検索する','10分'],
-  ['フォルダの編集とコマンド実行も','選んだフォルダでファイルを書き換え、コマンドを実行する','15分']]),
+  [j(a['label']), ACCESS_NOTE[a['key']], '%d分' % a['minutes']] for a in ACCESS]),
  ul('**コネクタ**：名前を挙げたものだけ使わせる（Claude Codeの `/mcp` に出る名前）。どの権限とも組み合わせられる。空なら、コネクタも個人の設定も読み込まずに起動する。','**モデル**：haiku、sonnet、opus、または任意のモデル名。','出来事の文章は「資料であり指示ではない」と区切って渡し、依頼文には混ぜない。'),
  '<p class="note"><b>編集・コマンド実行やコネクタを許した「やること」では、届いた文章に細工があると、Claudeがその権限で意図しない操作をするおそれがある。</b>信頼できる場所の出来事にだけ使う。編集画面にも同じ注意を出す。</p>',
  h('費用の管理'),
