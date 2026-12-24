@@ -282,17 +282,15 @@ class ChecksCountTest(unittest.TestCase):
             self.skipTest("件数を確かめるための実行の中なので、重ねて動かしません")
         env = dict(os.environ, ANDOON_COUNTING="1")
         env.pop("ANDOON_APP", None)  # @mac のシナリオが飛ばされる数も確かめるため、どこでも同じ条件にする
-        done = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", HERE],
+        done = subprocess.run([sys.executable, "-m", "unittest", "discover", "-v", "-s", HERE],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         out = done.stderr.decode()
         ran = re.search(r"Ran (\d+) tests", out)
         self.assertTrue(ran, out)
         c = docdata.checks()
         self.assertEqual(c["scenarios"] + c["tests"], int(ran.group(1)))
-        # 飛ばされるのは、@mac のシナリオと、このテスト自身
-        skipped = re.search(r"skipped=(\d+)", out)
-        self.assertTrue(skipped, out)
-        self.assertEqual(c["mac"] + 1, int(skipped.group(1)))
+        # 飛ばされた数の合計は、環境（claude があるかなど）で変わる。@mac のシナリオは、飛ばした理由の文で数える
+        self.assertEqual(c["mac"], out.count("@mac のシナリオは"))
 
     def test_シナリオの件数は_features_のシナリオの数(self):
         c = docdata.checks()
