@@ -43,6 +43,8 @@ final class Model: ObservableObject {
     var editorShown: String?
     /// 編集画面に、場所の設定先の案内が出たか。自動チェックが確かめるのに使う
     var placeHintShown = false
+    /// 編集画面に、きっかけの切り替えで「すべて」になったことの表示が出たか。自動チェックが確かめるのに使う
+    var widenedShown = false
     /// 設定画面で値を表示している項目の名前（値そのものは Model に置かない。設定画面の中だけで持つ）。
     /// 自動チェックが、表示されたことと隠れたことを確かめるのに使う
     var secretShown: String?
@@ -230,6 +232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         guard model.demo else { return report(Self.demoOnly) }
         guard ["editor-cancel", "editor-save", "editor-delete", "editor-multiline",
                "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep", "editor-words-return", "editor-words-typing",
+               "editor-switch-service", "editor-switch-jira",
                "secret-toggle", "secret-timeout", "secret-leave",
                "settings-load-failure", "settings-load-retry"].contains(name) else {
             return report("その名前の自己テストはありません")
@@ -248,6 +251,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         case "editor-kinds-all", "editor-kinds-one":
             var w = catalog.blank
             w.name = "種類の選び方"
+            model.editing = w
+        case "editor-switch-service", "editor-switch-jira":  // 場所を1つ選んである状態から始める
+            let id = name == "editor-switch-jira" ? "t-jira-update" : "t-slack-mention"
+            guard var w = model.state.workflows.first(where: { $0.id == id }),
+                  let place = catalog.events.first(where: { $0.key == w.trigger.event })?.places.first else {
+                return report("見本のワークフローか、場所の選択肢がありません")
+            }
+            w.trigger.places = [place.key]
             model.editing = w
         case "editor-words-return", "editor-words-typing":
             var w = catalog.blank
@@ -275,6 +286,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             switch name {
             case "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep":
                 return self.kindsTest(name, open, report)
+            case "editor-switch-service", "editor-switch-jira":
+                return self.switchTest(name == "editor-switch-jira" ? "jira.due" : "github.notification", report)
             case "editor-words-return":
                 return self.wordsReturnTest(report)
             case "editor-words-typing":
@@ -337,6 +350,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 report(saved.trigger.when == open.trigger.when ? nil : "保存された種類が、画面で選んだ種類と違います")
             }
         }
+    }
+
+    /// 画面の「何が起きたら」で別のきっかけを選んで保存し、「すべて」になったことの表示と、保存された場所・種類を標準エラーに書く。
+    private func switchTest(_ event: String, _ report: @escaping @MainActor (String?) -> Void) {
+        let model = Model.shared
+        pickEvent(event) { problem in
+            if let problem { return report(problem) }
+            guard model.demo else { return report(Self.demoOnly) }
+            guard let open = model.editing else { return report("編集画面が開いていません") }
+            _ = fputs("widened-shown: \(model.widenedShown)\n", stderr)
+            model.saveFlow(open, thenTest: false)
+            self.after(3) {
+                guard model.editing == nil else { return report("保存できません: \(model.message ?? "")") }
+                guard let saved = model.state.workflows.first(where: { $0.id == open.id }) else {
+                    return report("保存されたワークフローが見つかりません")
+                }
+                _ = fputs("saved-event: \(saved.trigger.event)\n", stderr)
+                _ = fputs("saved-places: \(saved.trigger.places.joined(separator: " "))\n", stderr)
+                _ = fputs("saved-kinds: \(saved.trigger.when.joined(separator: " "))\n", stderr)
+                report(nil)
+            }
+        }
+    }
+
+    /// 編集画面の「何が起きたら」のメニューで、利用者が選ぶのと同じ項目を選ぶ。切り替わったことを確かめてから続ける。
+    private func pickEvent(_ event: String, done: @escaping @MainActor (String?) -> Void) {
+        let model = Model.shared
+        let label: (String?) -> String? = { key in model.catalog?.events.first { $0.key == key }?.label }
+        func find(_ view: NSView, _ title: String) -> NSPopUpButton? {
+            if let b = view as? NSPopUpButton, b.titleOfSelectedItem == title { return b }
+            for sub in view.subviews { if let b = find(sub, title) { return b } }
+            return nil
+        }
+        var menu: NSPopUpButton?
+        for window in NSApplication.shared.windows where window.isVisible && menu == nil {
+            if let content = window.contentView, let now = label(model.editing?.trigger.event) { menu = find(content, now) }
+        }
+        guard let menu, let title = label(event) else { return done("「何が起きたら」のメニューが見つかりません") }
+        let i = menu.indexOfItem(withTitle: title)
+        guard i >= 0 else { return done("「何が起きたら」に「\(title)」がありません: \(menu.itemTitles)") }
+        menu.menu?.performActionForItem(at: i)
+        after(1) { done(model.editing?.trigger.event == event ? nil : "きっかけが切り替わりません") }
     }
 
     /// 「この言葉を含むときだけ」に入れて、保存する前に別の画面へ移って戻り、戻ったときの入力と、保存された言葉を標準エラーに書く。
@@ -528,12 +583,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         model.editing = w
         waitEditor(edit.id, tries: 50) { shown in
             guard shown else { return report(false, "編集画面が出ていません") }
+            if let event = edit.event {
+                // 開いてから、画面のメニューで選ぶ。編集中の写しが変わるだけで、保存はしない
+                self.pickEvent(event) { problem in
+                    if let problem { report(false, problem) } else { settled() }
+                }
+            } else {
+                settled()
+            }
+        }
+        func settled() {
             // もし保存や削除が起きていれば、裏側から新しい状態が届く。それを待ってから見比べる
             self.after(3) {
                 guard let open = model.editing else { return report(false, "編集画面が閉じました") }
                 // 選択肢は、いま画面が持っているものを数える（途中で読み直されていれば、ここで分かる）
                 let shown = model.catalog?.events.first { $0.key == open.trigger.event }?.places.count ?? -1
-                report(true, "places=\(shown) chosen=\(open.trigger.places.count) hint=\(model.placeHintShown) steps=\(open.steps.count) "
+                report(true, "places=\(shown) chosen=\(open.trigger.places.count) hint=\(model.placeHintShown) widened=\(model.widenedShown) steps=\(open.steps.count) "
                     + "workflows=\(model.state.workflows.count) unchanged=\(model.state.workflows == before)")
             }
         }
@@ -1128,6 +1193,7 @@ struct FlowEditor: View {
     @Binding var w: Workflow
     var catalog: Catalog
     @State private var words = ""
+    @State private var widened = Narrow.Widened()
     /// 自動チェックが、画面からこの欄を探すのにも使う
     static let wordsLabel = "この言葉を含むときだけ（、区切り。空ならすべて）"
 
@@ -1197,19 +1263,19 @@ struct FlowEditor: View {
                 Image(systemName: eventSymbol(w.trigger.event))
                 Text("開始のきっかけ").font(.headline)
             }
-            Picker("何が起きたら", selection: $w.trigger.event) {
+            Picker("何が起きたら", selection: eventChoice) {
                 ForEach(catalog.events, id: \.key) { Text($0.label).tag($0.key) }
             }
             if w.trigger.event == "schedule" {
                 TextField("時刻（勤務日のみ）", text: $w.trigger.time, prompt: Text("09:00")).textFieldStyle(.roundedBorder)
             } else {
                 if let places = event?.places, !places.isEmpty {
-                    choices("場所", all: Narrow.allPlaces(w.trigger.event), places, \.places)
+                    choices("場所", all: Narrow.allPlaces(w.trigger.event), places, \.places, \.places)
                 } else if let hint = Narrow.placeHint(w.trigger.event) {
                     placeHint(hint)
                 }
                 if let kinds = event?.when, !kinds.isEmpty {
-                    choices("種類", all: Narrow.allKinds(w.trigger.event), kinds, \.when)
+                    choices("種類", all: Narrow.allKinds(w.trigger.event), kinds, \.when, \.when)
                 }
                 TextField(Self.wordsLabel, text: typedWords).textFieldStyle(.roundedBorder)
             }
@@ -1217,24 +1283,43 @@ struct FlowEditor: View {
     }
 
     /// 先頭の「すべて」と、個別の選択肢を並べる。「すべて」は、何も選んでいないときに選ばれて見える（定義には値を足さない）。
-    private func choices(_ title: String, all: String, _ items: [Pair], _ path: WritableKeyPath<Trigger, [String]>) -> some View {
+    private func choices(_ title: String, all: String, _ items: [Pair], _ path: WritableKeyPath<Trigger, [String]>,
+                         _ mark: WritableKeyPath<Narrow.Widened, Bool>) -> some View {
         VStack(alignment: .leading) {
             Text(title)
             // 選択肢が多くて1行に収まらないときは、「すべて」だけを上の行に分ける
             ViewThatFits(in: .horizontal) {
                 HStack {
-                    allChoice(all, path)
-                    itemChoices(items, path)
+                    allChoice(all, path, mark)
+                    itemChoices(items, path, mark)
                 }
                 VStack(alignment: .leading) {
-                    allChoice(all, path)
-                    HStack { itemChoices(items, path) }
+                    allChoice(all, path, mark)
+                    HStack { itemChoices(items, path, mark) }
                 }
             }
+            if widened[keyPath: mark] { widenedNote(all) }
         }
     }
 
-    private func allChoice(_ label: String, _ path: WritableKeyPath<Trigger, [String]>) -> some View {
+    /// 対象が黙って広がらないよう、切り替えで「すべて」になったことを、その欄のすぐ下に出す
+    private func widenedNote(_ all: String) -> some View {
+        Label(Narrow.widenedNote(all), systemImage: "exclamationmark.triangle")
+            .font(.callout).fixedSize(horizontal: false, vertical: true)
+            .onAppear { model.widenedShown = true }
+    }
+
+    private var eventChoice: Binding<String> {
+        Binding(get: { w.trigger.event }, set: { key in
+            guard key != w.trigger.event, let kind = catalog.events.first(where: { $0.key == key }) else { return }
+            let next = Narrow.switched(w.trigger, to: kind, widened: widened)
+            w.trigger = next.trigger
+            widened = next.widened
+        })
+    }
+
+    private func allChoice(_ label: String, _ path: WritableKeyPath<Trigger, [String]>,
+                           _ mark: WritableKeyPath<Narrow.Widened, Bool>) -> some View {
         Toggle(label, isOn: Binding(
             get: { Narrow.isAll(w.trigger[keyPath: path]) },
             // 選ばれているときに押しても、外れない（外すには、個別の選択肢を選ぶ）
@@ -1242,10 +1327,12 @@ struct FlowEditor: View {
                 var t = w.trigger
                 t[keyPath: path] = Narrow.pickAll(t[keyPath: path])
                 w.trigger = t
+                widened[keyPath: mark] = false  // 自分で選び直したので、知らせは要らない
             })).toggleStyle(.button)
     }
 
-    private func itemChoices(_ items: [Pair], _ path: WritableKeyPath<Trigger, [String]>) -> some View {
+    private func itemChoices(_ items: [Pair], _ path: WritableKeyPath<Trigger, [String]>,
+                             _ mark: WritableKeyPath<Narrow.Widened, Bool>) -> some View {
         ForEach(items, id: \.key) { item in
             Toggle(item.value, isOn: Binding(
                 get: { w.trigger[keyPath: path].contains(item.key) },
@@ -1253,6 +1340,7 @@ struct FlowEditor: View {
                     var t = w.trigger
                     t[keyPath: path] = Narrow.pick(t[keyPath: path], item.key, on: on)
                     w.trigger = t
+                    widened[keyPath: mark] = false
                 })).toggleStyle(.button)
         }
     }
@@ -1265,6 +1353,7 @@ struct FlowEditor: View {
                 Text(hint).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Button("設定を開く") { model.page = .settings }  // 編集中の内容は残したまま移る
             }
+            if widened.places { widenedNote(Narrow.allPlaces(w.trigger.event)) }
         }
         .onAppear { model.placeHintShown = true }
     }
