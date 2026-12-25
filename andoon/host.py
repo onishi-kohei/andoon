@@ -196,7 +196,8 @@ class Host:
             app.test(w)
         elif op == "config_get":
             # 見本では本物のキーチェーンを読まない。登録済みかどうかも、見本用の作りものから決める
-            return {"config": to_form(self.c),
+            # demo は、見本の設定だという印。画面は保存のときにそのまま付けて返す（config_save が確かめる）
+            return {"config": to_form(self.c), "demo": self.demo,
                     "saved": {k: k in demo.SECRETS if self.demo else bool(config.secret(k)) for k in config.SECRETS}}
         elif op == "secret_show":
             # トークンの値が画面へ渡るのは、この返事の1回だけ。state にも記録にも入れない
@@ -204,6 +205,9 @@ class Host:
         elif op == "config_save":
             if self.demo:
                 raise ValueError("見本モードでは保存できません")
+            if a.get("demo"):
+                # 画面が見本から切り替わったのに、前の中身が残っていたとき。画面の側でも捨てるが、本当の設定が消えるので、ここでも断る
+                raise ValueError("画面にあるのは見本の設定なので、保存しませんでした。設定画面を開き直してください")
             c = from_form(a["config"])
             for k, v in a["secrets"].items():
                 if v.strip():
