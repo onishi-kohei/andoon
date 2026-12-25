@@ -751,6 +751,7 @@ class FakeScreensRepo:
 
     def __init__(self, main=None, pr=None):
         self.commits, self.trees, self.refs, self.fail, self.count = {}, {}, {}, {}, 0
+        self.messages = {}
         for ref, files in [("screens/main", main), ("screens/pr-9", pr)]:
             if files is not None:
                 self.refs[ref] = self.commit(self.tree(files), [])
@@ -764,9 +765,10 @@ class FakeScreensRepo:
         self.trees[sha] = dict(files)
         return sha
 
-    def commit(self, tree, parents):
+    def commit(self, tree, parents, message=""):
         sha = self.sha()
         self.commits[sha] = (tree, parents)
+        self.messages[sha] = message
         return sha
 
     def files(self, ref):
@@ -801,7 +803,7 @@ class FakeScreensRepo:
         if (method, path) == ("POST", "trees"):
             return 0, json.dumps({"sha": self.tree({x["path"]: x["sha"] for x in data["tree"]})}), ""
         if (method, path) == ("POST", "commits"):
-            return 0, json.dumps({"sha": self.commit(data["tree"], data["parents"])}), ""
+            return 0, json.dumps({"sha": self.commit(data["tree"], data["parents"], data["message"])}), ""
         if (method, path) == ("POST", "refs"):
             self.refs[data["ref"][len("refs/heads/"):]] = data["sha"]
             return 0, "{}", ""
@@ -817,15 +819,73 @@ class FakeScreensRepo:
         raise AssertionError(args)
 
 
+class FakeKeepRepo(FakeScreensRepo):
+    """積む（--keep）が読む、コードの側の main と、PR のマージのコミット、祖先かどうかの応答を足した代役。"""
+
+    def __init__(self, main=None, pr=None):
+        """pr を渡すと、いまの main をもとに撮った PR 9 の画面として置き、マージ済みにする。"""
+        super().__init__(main=main)
+        self.codes, self.prs, self.shots = {}, {}, {}
+        self.code_head = self.code([])
+        if pr is not None:
+            self.shoot(9, pr)
+            self.merge(9)
+
+    def code(self, parents):
+        sha = self.sha()
+        self.codes[sha] = parents
+        return sha
+
+    def shoot(self, number, files, parents=None):
+        """PR の CI が、いまの main と PR を合わせたコミットで画面を撮り、そのコミットを説明に書いて置く（ci.yml の mac と同じ形）。"""
+        code = self.code(parents or [self.code_head, self.code([])])
+        self.shots[number] = self.refs["screens/pr-%d" % number] = self.commit(self.tree(files), [], "画面: " + code)
+
+    def merge(self, number):
+        self.prs[number] = self.code_head = self.code([self.code_head])
+
+    def __call__(self, args, stdin=None):
+        path = [a for a in args if a.startswith("repos/")][0][len("repos/someone/app/"):]
+        method = args[args.index("-X") + 1] if "-X" in args else "GET"
+        for (m, prefix), answers in self.fail.items():
+            if (m, prefix.startswith("/")) == (method, True) and path.startswith(prefix[1:]) and answers:
+                return answers.pop(0)
+        if path.startswith("pulls/"):
+            number = int(path[len("pulls/"):])
+            merged = self.prs.get(number)
+            return 0, json.dumps({"number": number, "state": "closed" if merged else "open", "merged": bool(merged), "merge_commit_sha": merged}), ""
+        if path == "git/ref/heads/main":
+            return 0, json.dumps({"object": {"sha": self.code_head}}), ""
+        if method == "GET" and path.startswith("git/commits/"):
+            sha = path[len("git/commits/"):]
+            if sha in self.codes:
+                return 0, json.dumps({"sha": sha, "message": "x", "tree": {"sha": "0" * 40}, "parents": [{"sha": x} for x in self.codes[sha]]}), ""
+            tree, parents = self.commits[sha]
+            return 0, json.dumps({"sha": sha, "message": self.messages[sha], "tree": {"sha": tree}, "parents": [{"sha": x} for x in parents]}), ""
+        if path.startswith("compare/"):
+            base, head = path[len("compare/"):].split("...")
+            if head not in self.codes:
+                return FakeGh.NOT_FOUND
+            seen, todo = set(), [head]
+            while todo:
+                sha = todo.pop()
+                seen.add(sha)
+                todo += self.codes[sha]
+            return 0, json.dumps({"status": "identical" if base == head else "ahead" if base in seen else "diverged"}), ""
+        return super().__call__(args, stdin)
+
+
 class KeepScreensTest(unittest.TestCase):
     """自動マージのあと、PR の画面を screens/main に積む（scripts/pr_screens.py --keep）。"""
 
-    def keep(self, repo):
-        with contextlib.redirect_stderr(io.StringIO()):
-            return pr_screens.keep("someone/app", 9, repo, wait=lambda seconds: None)
+    def keep(self, repo, number=9):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = pr_screens.keep("someone/app", number, repo, wait=lambda seconds: None)
+        self.err = err.getvalue()
+        return code
 
     def test_前の画面と_PR_の画面の_どちらのコミットにも届く(self):
-        repo = FakeScreensRepo(main={"notices.png": "old"}, pr={"notices.png": "new"})
+        repo = FakeKeepRepo(main={"notices.png": "old"}, pr={"notices.png": "new"})
         before, after = repo.refs["screens/main"], repo.refs["screens/pr-9"]
         self.assertEqual(self.keep(repo), 0)
         self.assertEqual(repo.files("screens/main"), {"notices.png": "new"})
@@ -834,24 +894,24 @@ class KeepScreensTest(unittest.TestCase):
 
     def test_PR_の画像にない画面は_前の_main_から引き継ぐ(self):
         # PR の CI のあとで main に入った画面は、その PR の画像にはない。消さずに残す
-        repo = FakeScreensRepo(main={"notices.png": "old", "editor.png": "e", "editor.log": "l"}, pr={"notices.png": "new", "added.png": "a"})
+        repo = FakeKeepRepo(main={"notices.png": "old", "editor.png": "e", "editor.log": "l"}, pr={"notices.png": "new", "added.png": "a"})
         self.assertEqual(self.keep(repo), 0)
         self.assertEqual(repo.files("screens/main"), {"notices.png": "new", "added.png": "a", "editor.png": "e", "editor.log": "l"})
 
     def test_main_の画面がまだなければ_PR_の画面をそのまま置く(self):
-        repo = FakeScreensRepo(pr={"notices.png": "new"})
+        repo = FakeKeepRepo(pr={"notices.png": "new"})
         self.assertEqual(self.keep(repo), 0)
         self.assertEqual(repo.files("screens/main"), {"notices.png": "new"})
         self.assertNotIn("screens/pr-9", repo.refs)
 
     def test_PR_の画面がなければ_何もしない(self):
-        repo = FakeScreensRepo(main={"notices.png": "old"})
+        repo = FakeKeepRepo(main={"notices.png": "old"})
         before = dict(repo.refs)
         self.assertEqual(self.keep(repo), 0)
         self.assertEqual(repo.refs, before)
 
     def test_ほかのマージと重なったら_取り直してやり直す(self):
-        repo = FakeScreensRepo(main={"notices.png": "old"}, pr={"notices.png": "new"})
+        repo = FakeKeepRepo(main={"notices.png": "old"}, pr={"notices.png": "new"})
 
         def other_merge(r):
             r.refs["screens/main"] = r.commit(r.tree({"notices.png": "old", "other.png": "o"}), [r.refs["screens/main"]])
@@ -860,14 +920,119 @@ class KeepScreensTest(unittest.TestCase):
         self.assertEqual(repo.files("screens/main"), {"notices.png": "new", "other.png": "o"})
 
     def test_積めなければ_失敗と知らせ_main_も_PR_の画面も消さない(self):
-        for step in [("GET", "ref/heads/screens/main"), ("GET", "ref/heads/screens/pr-9"), ("GET", "trees/"), ("POST", "trees"), ("POST", "commits"), ("PATCH", "refs/")]:
+        # 撮ったコードと main を比べるための読み取りの失敗も同じ。読めないまま、画像を進めも、画面のブランチを消しもしない
+        for step in [("GET", "ref/heads/screens/main"), ("GET", "ref/heads/screens/pr-9"), ("GET", "trees/"), ("POST", "trees"), ("POST", "commits"), ("PATCH", "refs/"),
+                     ("GET", "/pulls/9"), ("GET", "/git/ref/heads/main"), ("GET", "/git/commits/"), ("GET", "/compare/")]:
             with self.subTest(step=step):
-                repo = FakeScreensRepo(main={"notices.png": "old"}, pr={"notices.png": "new"})
+                repo = FakeKeepRepo(main={"notices.png": "old"}, pr={"notices.png": "new"})
                 before = dict(repo.refs)
                 repo.fail[step] = [FakeGh.SERVER_ERROR] * 9
                 self.assertEqual(self.keep(repo), 2)
                 self.assertEqual(repo.refs, before)
 
+    def assert_history_only(self, repo, before):
+        """main の画像はそのままで、PR の画像のコミットには履歴から届く。"""
+        after = repo.shots[9]
+        self.assertEqual(repo.files("screens/main"), repo.trees[repo.commits[before][0]])
+        self.assertLessEqual({before, after}, repo.reachable("screens/main"))
+        self.assertNotIn("screens/pr-9", repo.refs)
+        self.assertIn("進めません", self.err)
+
+    def test_古い_main_をもとに撮った_PR_があとからマージされても_先に入った_PR_の画面は戻らない(self):
+        # PR 72 が変えた編集画面が、その前の main をもとに撮った PR 115 のマージで、古い見た目に戻った（Issue 77）
+        repo = FakeKeepRepo(main={"notices.png": "1", "editor.png": "古い"})
+        repo.shoot(72, {"notices.png": "2", "editor.png": "新しい", "added.png": "足した"})
+        repo.shoot(115, {"notices.png": "3", "editor.png": "古い"})
+        shots = dict(repo.shots)
+        for number in [72, 115]:
+            repo.merge(number)
+            self.assertEqual(self.keep(repo, number), 0)
+            self.assertEqual(repo.files("screens/main"), {"notices.png": "2", "editor.png": "新しい", "added.png": "足した"})
+            self.assertNotIn("screens/pr-%d" % number, repo.refs)
+        # 説明に貼った画像の URL は、進めなかった PR の分も切れない
+        self.assertLessEqual(set(shots.values()), repo.reachable("screens/main"))
+        # そのあと、いまの main をもとに撮った PR が入れば、画像はまた進む
+        repo.shoot(118, {"notices.png": "4", "editor.png": "もっと新しい"})
+        repo.merge(118)
+        self.assertEqual(self.keep(repo, 118), 0)
+        self.assertEqual(repo.files("screens/main"), {"notices.png": "4", "editor.png": "もっと新しい", "added.png": "足した"})
+
+    def test_PR_のブランチが_main_を取り込んでいれば_進める(self):
+        # 撮ったコードの親が古い main でも、ブランチの側にいまの main が入っていれば、いまの main を含む
+        repo = FakeKeepRepo(main={"notices.png": "old"})
+        first = repo.code_head
+        repo.merge(8)
+        repo.shoot(9, {"notices.png": "new"}, parents=[first, repo.code([repo.code_head])])
+        repo.merge(9)
+        self.assertEqual(self.keep(repo), 0)
+        self.assertEqual(repo.files("screens/main"), {"notices.png": "new"})
+
+    def test_マージのあとで_main_がさらに進んでいたら_画像は進めない(self):
+        # 自動マージの実行をあとからやり直すと、古いコードで撮り直した画像が置かれる。もうそれより新しい画像があるかもしれない
+        repo = FakeKeepRepo(main={"notices.png": "old"}, pr={"notices.png": "new"})
+        repo.merge(10)
+        before = repo.refs["screens/main"]
+        self.assertEqual(self.keep(repo), 0)
+        self.assert_history_only(repo, before)
+
+    def test_どのコードで撮ったか分からなければ_画像は進めず_履歴にだけ積む(self):
+        for message in ["", "画面: ", "画面: main", "画面: " + "f" * 40, "画面: %s 追記"]:
+            with self.subTest(message=message):
+                repo = FakeKeepRepo(main={"notices.png": "old"}, pr={"notices.png": "new"})
+                shot, before = repo.shots[9], repo.refs["screens/main"]
+                repo.messages[shot] = message.replace("%s", repo.messages[shot][-40:])
+                self.assertEqual(self.keep(repo), 0)
+                self.assert_history_only(repo, before)
+
+    def test_CI_が画像のコミットに書く説明を_そのまま読み取れる(self):
+        # 書く側（ci.yml）と読む側の形がずれると、どの PR の画像も「どのコードで撮ったか分からない」になり、黙って進まなくなる
+        with open(os.path.join(HERE, "..", ".github", "workflows", "ci.yml"), encoding="utf-8") as f:
+            written = re.findall(r'commit-tree .* -m "([^"]*)"\)$', f.read(), re.M)
+        self.assertEqual(len(written), 1)
+        self.assertEqual(re.findall(r"\$\{\{ (.*?) \}\}", written[0]), ["github.sha"])
+        repo = FakeKeepRepo(main={"notices.png": "old"}, pr={"notices.png": "new"})
+        code = repo.messages[repo.shots[9]][-40:]
+        repo.messages[repo.shots[9]] = written[0].replace("${{ github.sha }}", code) + "\n"  # git は、説明の終わりに改行を足す
+        self.assertEqual(self.keep(repo), 0)
+        self.assertEqual(repo.files("screens/main"), {"notices.png": "new"}, self.err)
+
+    def test_祖先かどうかを読めなかったとき_何を比べていたかが分かる(self):
+        for answer in [FakeGh.SERVER_ERROR, (0, "{}", "")]:
+            with self.subTest(answer=answer):
+                repo = FakeKeepRepo(main={"notices.png": "old"}, pr={"notices.png": "new"})
+                repo.fail[("GET", "/compare/")] = [answer] * 3
+                self.assertEqual(self.keep(repo), 2)
+                self.assertIn("マージ直前の main（%s）が、撮ったコードに入っているか" % repo.codes[repo.prs[9]][0][:7], self.err)
+                self.assertNotIn("積んであるか", self.err)
+
+    def test_マージの直後で_main_がまだ前のままに見えたら_読み直してから決める(self):
+        repo = FakeKeepRepo(main={"notices.png": "old"}, pr={"notices.png": "new"})
+        merged = repo.prs[9]
+        stale = (0, json.dumps({"object": {"sha": repo.codes[merged][0]}}), "")
+        repo.fail[("GET", "/git/ref/heads/main")] = [stale]
+        repo.fail[("GET", "/pulls/9")] = [(0, json.dumps({"number": 9, "state": "open", "merged": False, "merge_commit_sha": "e" * 40}), "")]
+        self.assertEqual(self.keep(repo), 0)
+        self.assertEqual(repo.files("screens/main"), {"notices.png": "new"})
+
+    def test_マージのコミットを読み取れなければ_積まない(self):
+        good = {"number": 9, "state": "closed", "merged": True}
+        for pr in [dict(good, merge_commit_sha=None), dict(good, merge_commit_sha="main"), [], {}]:
+            with self.subTest(pr=pr):
+                repo = FakeKeepRepo(main={"notices.png": "old"}, pr={"notices.png": "new"})
+                before = dict(repo.refs)
+                repo.fail[("GET", "/pulls/9")] = [(0, json.dumps(pr), "")] * 3
+                self.assertEqual(self.keep(repo), 2)
+                self.assertEqual(repo.refs, before)
+        repo = FakeKeepRepo(main={"notices.png": "old"}, pr={"notices.png": "new"})
+        repo.fail[("GET", "/pulls/9")] = [(0, json.dumps(dict(good, number=8, merge_commit_sha=repo.prs[9])), "")] * 3
+        self.assertEqual(self.keep(repo), 2)
+
+    def test_マージされていない_PR_の画面は_積まない(self):
+        repo = FakeKeepRepo(main={"notices.png": "old"})
+        repo.shoot(9, {"notices.png": "new"})
+        before = dict(repo.refs)
+        self.assertEqual(self.keep(repo), 2)
+        self.assertEqual(repo.refs, before)
 
 
 class FakeCleanRepo(FakeScreensRepo):
@@ -1833,6 +1998,48 @@ class LockCiTest(unittest.TestCase):
         self.assertIn("lint の結果が CI と違うことがあります", text.split("すべて通りました")[1])
 
 
+# 初期値をどれも違う値に変えたもの。生成の関数どうしを比べると、関数の中身の誤り（別の設定を読む、値を直接書く）に
+# 気づけないので、変えた値が、決まった行に現れるかを見る
+CHANGED = {
+    "watch_seconds": 90, "gather_seconds": 25, "work_hours": ["00:30", "18:05"], "workdays": [1, 2, 3], "notify": False,
+    "retention_days": 30, "keep_awake": True,
+    "budget": {"daily_usd": 11.5, "monthly_usd": 170.0, "call_usd": 0.25, "tool_call_usd": 6.0},
+    "atlassian": dict(docdata.config.DEFAULTS["atlassian"], due_within_days=5),
+}
+CHANGED_MAX_PER_HOUR = 23
+# 60で割り切れない秒と、いまと違う「初期値」の権限
+CHANGED_TIMEOUT = {"text": 75, "read": 120, "edit": 1830}
+CHANGED_ACCESS = "read"
+
+
+class DocDataTest(unittest.TestCase):
+    """README と仕様書が一緒に使う、値の書き方。"""
+
+    def test_時刻は_頭の0を1つだけ取る(self):
+        for hours, want in [(["00:30", "19:00"], "0:30〜19:00"), (["09:00", "10:05"], "9:00〜10:05"),
+                            (["00:00", "00:01"], "0:00〜0:01"), (["9:00", "23:59"], "9:00〜23:59")]:
+            with self.subTest(hours=hours), mock.patch.dict(docdata.config.DEFAULTS, {"work_hours": hours}):
+                self.assertEqual(docdata.hours(), want)
+
+    def test_時間切れは_60で割り切れない秒を切り捨てない(self):
+        for seconds, want in [(240, "4分"), (3600, "60分"), (90, "1分30秒"), (601, "10分1秒"), (45, "45秒")]:
+            with self.subTest(seconds=seconds):
+                self.assertEqual(docdata.duration(seconds), want)
+
+    def test_変えた初期値は_どれもいまの初期値と違う(self):
+        # 同じ値が混ざると、その値を直接書いてしまっても、下のテストが通る
+        now = docdata.config.DEFAULTS
+        for k, v in CHANGED.items():
+            for key, new, old in ([(k + "." + x, v[x], now[k][x]) for x in v] if isinstance(v, dict) else [(k, v, now[k])]):
+                if not key.startswith("atlassian.") or key == "atlassian.due_within_days":
+                    with self.subTest(key=key):
+                        self.assertNotEqual(new, old)
+        self.assertNotEqual(CHANGED_MAX_PER_HOUR, docdata.wf.WORKFLOW["max_per_hour"])
+        self.assertNotEqual(CHANGED_ACCESS, docdata.wf.STEP["access"])
+        for k, v in docdata.engine.TIMEOUT.items():
+            self.assertNotEqual(CHANGED_TIMEOUT[k], v)
+
+
 class SyncDocsTest(unittest.TestCase):
     """README の生成部分。リポジトリの README がずれていても、自動マージが直すので、ここでは失敗にしない。"""
 
@@ -1851,6 +2058,11 @@ class SyncDocsTest(unittest.TestCase):
             code = sync_docs.main(list(argv), self.path)
         with open(self.path, encoding="utf-8") as f:
             return code, out.getvalue() + err.getvalue(), f.read()
+
+    def rows(self, name):
+        """作り直した README の、その生成部分にある表の行（見出しを含む）。"""
+        part = sync_docs._pattern(name).search(sync_docs.render(self.readme)).group(0)
+        return [[c.strip() for c in x.strip("|").split("|")] for x in part.splitlines() if x.startswith("| ")]
 
     def outside(self, text):
         """目印の外だけを残した文章。"""
@@ -1946,8 +2158,40 @@ class SyncDocsTest(unittest.TestCase):
         self.assertIn("| 新しいひな形 | Jira の期限が近づいた | Jira の状態を変える（自動） | ひな形から作る |", out)
 
     def test_設定の初期値を変えると_生成結果に現れる(self):
-        with mock.patch.dict(docdata.config.DEFAULTS, {"retention_days": 30}):
-            self.assertIn("| Mac に残す本文の保存日数 | 30日 |", sync_docs.render(self.readme))
+        with mock.patch.dict(docdata.config.DEFAULTS, CHANGED), \
+                mock.patch.dict(docdata.wf.WORKFLOW, {"max_per_hour": CHANGED_MAX_PER_HOUR}):
+            rows = self.rows("設定の初期値")
+        self.assertEqual(rows, [
+            ["項目", "初期値"],
+            ["1日・1か月の費用の上限", "$11.5 / $170"],
+            ["Claude 1回の費用の上限", "$0.25（文字を読むだけ）、$6（フォルダやコネクタを使う）"],
+            ["勤務時間・曜日", "0:30〜18:05、火〜木"],
+            ["Mac に残す本文の保存日数", "30日"],
+            ["GitHub・Jira・Confluence を確認する間隔", "90秒"],
+            ["Slack の連投をまとめるために待つ時間", "25秒"],
+            ["Jira の期限の何日前から知らせるか", "5日"],
+            ["Mac の通知", "オフ"],
+            ["電源につないでいる間は、Mac をスリープさせない", "オン"],
+            ["ワークフローごとの1時間の実行回数の上限", "23回"]])
+
+    def test_権限の時間切れと初期値の印を変えると_生成結果に現れる(self):
+        with mock.patch.dict(docdata.engine.TIMEOUT, CHANGED_TIMEOUT), \
+                mock.patch.dict(docdata.wf.STEP, {"access": CHANGED_ACCESS}):
+            rows = self.rows("Claude の権限")
+        label = docdata.wf.ACCESS
+        self.assertEqual(rows[1:], [
+            [label["text"], "1分15秒"],
+            [label["read"] + "（「Claude を呼ぶ」を足したときの初期値）", "2分"],
+            [label["edit"], "30分30秒"]])
+
+    def test_書き込みかどうかと返信できるかを変えると_生成結果に現れる(self):
+        wf = docdata.wf
+        with mock.patch.object(wf, "WRITES", ("notify",)), mock.patch.object(wf, "REPLY_EVENTS", ("schedule",)):
+            rows = self.rows("きっかけとやること")
+        for k, label in wf.STEPS.items():
+            self.assertIn([label, "はい（実行前に確認するかを選べる）" if k == "notify" else "いいえ"], rows)
+        can_reply = [r[0] for r in rows if len(r) == 3 and wf.STEPS["reply"] in r[2].split("、")]
+        self.assertEqual(can_reply, [wf.EVENTS["schedule"][0]])
 
     def test_設定に項目を足したのに扱いを決めていなければ_止まる(self):
         with mock.patch.dict(docdata.config.DEFAULTS, {"new_option": 1}):
@@ -2043,12 +2287,62 @@ class SpecBuildTest(unittest.TestCase):
             self.assertIn("<td>%s</td>" % t["name"].replace("Slack で", "Slackで").replace("GitHub の", "GitHubの").replace("Jira の", "Jiraの"), html)
         for k in wf.VARS:
             self.assertIn("<code>{{%s}}</code>" % k, html)
-        self.assertIn("<td>7日</td>", html)
+        self.assertIn(["本文の保存日数", "%d日" % docdata.config.DEFAULTS["retention_days"], "1〜90日"], self.rows(html))
+
+    @staticmethod
+    def rows(html):
+        """仕様書のすべての表の行。飾りの目印（<code> など）は外す。"""
+        return [[re.sub(r"<[^>]+>", "", c) for c in re.findall(r"<td>(.*?)</td>", r, re.S)]
+                for r in re.findall(r"<tr>(.*?)</tr>", html, re.S)]
 
     def test_初期値を変えると_仕様書に現れる(self):
-        code, err, html = self.build("config.DEFAULTS['retention_days'] = 30")
+        code, err, html = self.build("config.DEFAULTS.update(%r); wf.WORKFLOW['max_per_hour'] = %d" % (CHANGED, CHANGED_MAX_PER_HOUR))
         self.assertEqual(code, 0, err)
-        self.assertIn("<td>30日</td>", html)
+        got = {r[0]: r[1] for r in self.rows(html) if len(r) == 3}
+        for label, want in [("期限の何日前から出来事にするか", "5日"), ("勤務時間・曜日", "0:30〜18:05、火〜木"),
+                            ("電源接続中はスリープさせない", "オン"), ("Macの通知", "オフ"), ("本文の保存日数", "30日"),
+                            ("1日・1か月の上限", "$11.5 / $170"),
+                            ("Claude 1回の上限", "$0.25（文字を読むだけ）、$6（フォルダやコネクタを使う）")]:
+            with self.subTest(label=label):
+                self.assertEqual(got[label], want)
+        self.assertEqual({r[0]: r[2] for r in self.rows(html) if len(r) == 3}["費用の上限"], "1日$11.5、1か月$170（変更可）")
+        self.assertIn("（初期値23回、1〜120回）", html)
+        self.assertIn("Slackは25秒待って連投をまとめる", html)
+        self.assertIn("連投を待つ秒数（25秒）、GitHub・Jira・Confluenceの確認間隔（90秒、これより短くできない）", html)
+
+    def test_確認する間隔を変えると_受信の章に現れる(self):
+        code, err, html = self.build("config.DEFAULTS['watch_seconds'] = 90")
+        self.assertEqual(code, 0, err)
+        self.assertIn("ほかは90秒おきに受け取る", html)
+        got = {r[0]: r[1] for r in self.rows(html) if len(r) == 3}
+        self.assertEqual(got["GitHub"], "通知のAPIを、リポジトリごとに90秒おきに読む")
+        self.assertEqual(got["Jira"], "90秒おきに検索する")
+        self.assertEqual(got["Confluence"], "90秒おきに検索する")
+        self.assertNotIn("60秒", html.split('id="events"')[1].split("</section>")[0])
+
+    def test_権限の時間切れを変えると_仕様書に現れる(self):
+        code, err, html = self.build("from andoon import engine; engine.TIMEOUT.update(%r)" % CHANGED_TIMEOUT)
+        self.assertEqual(code, 0, err)
+        got = {r[0]: r[2] for r in self.rows(html) if len(r) == 3}
+        for k, want in [("text", "1分15秒"), ("read", "2分"), ("edit", "30分30秒")]:
+            with self.subTest(access=k):
+                self.assertEqual(got[docdata.wf.ACCESS[k]], want)
+
+    def test_返信できるかと_書き込みかどうかを変えると_仕様書に現れる(self):
+        wf = docdata.wf
+        code, err, html = self.build("wf.REPLY_EVENTS = ('schedule',); wf.WRITES = ('notify',)")
+        self.assertEqual(code, 0, err)
+        last = {r[0]: r[-1] for r in self.rows(html) if r}
+        self.assertEqual([last["T-%02d" % n] for n in range(1, len(wf.EVENTS) + 1)],
+                         ["できる" if e == "schedule" else "できない" for e in wf.EVENTS])
+        self.assertEqual([last["A-%02d" % n] for n in range(1, len(wf.STEPS) + 1)],
+                         ["選べる" if k == "notify" else "—" for k in wf.STEPS])
+
+    def test_ひな形の時刻は_頭の0を1つだけ取る(self):
+        code, err, html = self.build("[t for t in wf.TEMPLATES if t['id'] == 't-morning'][0]['trigger']['time'] = '00:30'")
+        self.assertEqual(code, 0, err)
+        flow = {r[0]: r[1] for r in self.rows(html) if len(r) == 3}["朝のまとめ"]
+        self.assertTrue(flow.startswith("0:30 → "), flow)
 
     def test_説明のない種類があれば_止まる(self):
         for patch, word in [("wf.STEPS['mail_send'] = 'メールを送る'", "mail_send"),

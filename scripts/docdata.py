@@ -70,8 +70,8 @@ def templates():
 
 
 def access():
-    """Claude の権限: 名前と、時間切れまでの分。"""
-    return [{"key": k, "label": label, "minutes": engine.TIMEOUT[k] // 60, "default": k == wf.STEP["access"]}
+    """Claude の権限: 名前と、時間切れまでの長さ。"""
+    return [{"key": k, "label": label, "timeout": duration(engine.TIMEOUT[k]), "default": k == wf.STEP["access"]}
             for k, label in wf.ACCESS.items()]
 
 
@@ -152,8 +152,20 @@ def usd(x):
     return "$%g" % x
 
 
+def duration(seconds):
+    """240 → 4分、90 → 1分30秒。割り切れない分を切り捨てると、実際より短い時間を載せてしまう。"""
+    m, s = divmod(seconds, 60)
+    return ("%d分" % m if m or not s else "") + ("%d秒" % s if s else "")
+
+
+def clock(hhmm):
+    """09:00 → 9:00。頭の 0 を全部取ると、00:30 が :30 になる。"""
+    h, m = hhmm.split(":")
+    return "%d:%s" % (int(h), m)
+
+
 def hours():
-    return "〜".join(x.lstrip("0") for x in default("work_hours"))
+    return "〜".join(clock(x) for x in default("work_hours"))
 
 
 def workdays():

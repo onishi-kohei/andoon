@@ -341,8 +341,50 @@ def _delete_branch(gh, repo, name):
         raise FillError("%s を消せませんでした: %s" % (name, err.strip()))
 
 
-def _stack(repo, name, gh):
+def _commit(gh, repo, sha):
+    """コミットの (画像かコードの一覧, 親の一覧, 説明)。"""
+    got = _read(gh, "コミット %s " % sha[:7], ["api", "repos/%s/git/commits/%s" % (repo, sha)])
+    try:
+        tree, parents, message = got["tree"]["sha"], [x["sha"] for x in got["parents"]], got["message"]
+        if all(_SHA.fullmatch(x) for x in [tree] + parents) and isinstance(message, str):
+            return tree, parents, message
+    except (KeyError, TypeError):
+        pass
+    raise FillError("コミット %s の中身を読み取れませんでした" % sha[:7])
+
+
+def _why_not_latest(gh, repo, number, shot):
+    """PR の画像 shot が、マージしたあとの main の画面といえなければ、その理由を返す。いえるなら空。
+
+    いえるのは、次の両方のとき。どちらも、GitHub にあるコミットの親子で確かめる（時刻では決めない）。
+    - 撮ったコードが、マージ直前の main を含む。含まなければ、先に入った PR の画面が古い見た目に写っている。
+      撮ったコードは、Mac のジョブが画像のコミットの説明に書いている（ci.yml の「画面: コミット」）。
+    - マージのあと、main がまだ進んでいない。進んでいれば、screens/main にもっと新しい画像があるかもしれない
+      （自動マージの実行をあとからやり直すと、古いコードで撮り直した画像がまた置かれる）。
+    """
+    pr = _read(gh, "PR %d " % number, ["api", "repos/%s/pulls/%d" % (repo, number)])
+    merge = pr.get("merge_commit_sha") if isinstance(pr, dict) and pr.get("number") == number and pr.get("merged") is True else None
+    if not isinstance(merge, str) or not _SHA.fullmatch(merge):
+        raise FillError("PR %d のマージのコミットを読み取れませんでした" % number)
+    parents = _commit(gh, repo, merge)[1]
+    if not parents:
+        raise FillError("PR %d のマージのコミットに、親がありません" % number)
+    head = _branch(gh, repo, "main")
+    if head == parents[0]:  # マージの直後は、GitHub がまだ前の main を返すことがある
+        raise FillError("main が、まだ PR %d のマージの前のままに見えます" % number)
+    if head != merge:
+        return "マージのあとで、main がさらに進んでいます"
+    found = re.fullmatch(r"画面: ([0-9a-f]{40})\s*", _commit(gh, repo, shot)[2])
+    if not found:
+        return "どのコードで撮ったかが、画像のコミットに書かれていません"
+    if not _reached(gh, repo, parents[0], found.group(1), "マージ直前の main（%s）が、撮ったコードに入っているか"):
+        return "撮ったコード（%s）が、マージ直前の main（%s）を含みません" % (found.group(1)[:7], parents[0][:7])
+    return ""
+
+
+def _stack(repo, number, gh):
     git = "repos/%s/git" % repo
+    name = "screens/pr-%d" % number
     new = _branch(gh, repo, name)
     if not new:
         print("%s はないので、何もしません" % name, file=sys.stderr)
@@ -351,13 +393,19 @@ def _stack(repo, name, gh):
     if not old:
         _write(gh, "screens/main を作るの", "POST", git + "/refs", {"ref": "refs/heads/screens/main", "sha": new})
     else:
-        files = {}
-        for sha in (old, new):  # 同じ名前は、あとから入れる PR の画像が勝つ
-            for entry in _tree_of(gh, "画像の一覧", repo, sha)["tree"]:
-                files[entry["path"]] = {k: entry[k] for k in ("path", "mode", "type", "sha")}
-        tree = _write(gh, "画像の一覧を作るの", "POST", git + "/trees", {"tree": [files[k] for k in sorted(files)]})
-        commit = _write(gh, "コミットを作るの", "POST", git + "/commits",
-                        {"message": "画面: %s のマージ" % name, "tree": tree["sha"], "parents": [old, new]})
+        message = "画面: %s のマージ" % name
+        reason = _why_not_latest(gh, repo, number, new)
+        if reason:
+            print("%s の画像では、screens/main の画像を進めません（履歴にだけ積みます）: %s" % (name, reason), file=sys.stderr)
+            message += "（画像は進めない）"
+            tree = _commit(gh, repo, old)[0]
+        else:
+            files = {}
+            for sha in (old, new):  # 同じ名前は、あとから入れる PR の画像が勝つ
+                for entry in _tree_of(gh, "画像の一覧", repo, sha)["tree"]:
+                    files[entry["path"]] = {k: entry[k] for k in ("path", "mode", "type", "sha")}
+            tree = _write(gh, "画像の一覧を作るの", "POST", git + "/trees", {"tree": [files[k] for k in sorted(files)]})["sha"]
+        commit = _write(gh, "コミットを作るの", "POST", git + "/commits", {"message": message, "tree": tree, "parents": [old, new]})
         _write(gh, "screens/main を進めるの", "PATCH", git + "/refs/heads/screens/main", {"sha": commit["sha"], "force": False})
     try:
         _delete_branch(gh, repo, name)
@@ -370,14 +418,18 @@ def keep(repo, number, gh=_gh, wait=time.sleep):
 
     - 前の main の画面と PR の画面の、両方を親にしたコミットにする。説明に貼った画像はコミットを指しているので、
       付け替えると前の画面（before）がどのブランチからも届かなくなり、いずれ消えうる。
-    - PR の画像にない画面は、前の main から引き継ぐ。PR の CI のあとで main に入った画面を、古い PR が消さないため。
+    - 画像を進めるのは、PR の画像がマージしたあとの main の画面といえるときだけ（_why_not_latest）。いえないときと、
+      決める材料がないときは、前の main の画像のまま、履歴にだけ積む。1つ古いままになっても、次に進んだときに追いつくが、
+      古い見た目に戻すと、変えていない画面まで、ほかの PR の説明で変わったように見えるため。
+      GitHub から読めないときは、積まずにやり直す。最後まで読めなければ、PR の画面のブランチを残して知らせる。
+    - PR の画像にない画面は、前の main から引き継ぐ。撮れなかった画面を消さないため。
       本当になくした画面も、ここでは見分けられず残る。main への push の CI は、撮った画面だけを置く（引き継がない）ので、そこで消える。
     """
     for left in (2, 1, 0):  # ほかの PR のマージと重なると、進めるのを断られる。取り直してやり直す
         try:
             if not _REPO.fullmatch(repo):
                 raise FillError("--repo は OWNER/REPO の形で渡してください")
-            _stack(repo, "screens/pr-%d" % number, gh)
+            _stack(repo, number, gh)
             return 0
         except FillError as error:
             print("積めませんでした: %s" % error, file=sys.stderr)
@@ -386,14 +438,15 @@ def keep(repo, number, gh=_gh, wait=time.sleep):
     return 2
 
 
-def _reached(gh, repo, sha, main):
-    """main（screens/main のコミット）の履歴に、sha が入っているか。"""
-    found = _read(gh, "%s が screens/main に積んであるか" % sha[:7], ["api", "repos/%s/compare/%s...%s" % (repo, sha, main)], missing_ok=True)
+def _reached(gh, repo, sha, tip, what="%s が screens/main に積んであるか"):
+    """コミット tip の履歴に、sha が入っているか。what は、読めなかったときの文に使う、確かめていることの言い方。"""
+    what = what % sha[:7]
+    found = _read(gh, what, ["api", "repos/%s/compare/%s...%s" % (repo, sha, tip)], missing_ok=True)
     if found is None:  # 履歴がつながっていないと 404 になる
         return False
     status = found.get("status") if isinstance(found, dict) else None
     if status not in ("ahead", "identical", "behind", "diverged"):
-        raise FillError("%s が screens/main に積んであるかを、応答から読み取れませんでした" % sha[:7])
+        raise FillError("%sを、応答から読み取れませんでした" % what)
     return status in ("ahead", "identical")
 
 

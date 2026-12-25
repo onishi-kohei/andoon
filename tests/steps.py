@@ -610,11 +610,20 @@ def _(w, name):
     w.my_login = name
 
 
+@step(r"自分の表示名は「(.+)」")
+def _(w, name):
+    w.my_name = name
+
+
 @step(r"表示名が「(.+)」の人から、(Slack の自分宛ての投稿|Jira のコメント|Confluence のメンション|GitHub のレビュー依頼)が届く")
-def _(w, name, what):
-    """相手の名前は、送り主のほかに、前の会話の発言者、文中のメンション、担当者、個人スペースの名前としても現れる。全部に入れる。"""
+def act(w, name, what, uid="A"):
+    """相手の名前は、送り主のほかに、前の会話の発言者、文中のメンション、担当者、個人スペースの名前としても現れる。全部に入れる。
+
+    uid は Jira と Confluence で操作した人の ID。"ME" なら自分。
+    """
     now = datetime.now().astimezone().isoformat()
-    person = {"accountId": "A", "displayName": name}
+    person = {"accountId": uid, "displayName": name}
+    myself = {"accountId": "ME", "displayName": getattr(w, "my_name", "自分")}
     conf = dict(config.DEFAULTS["atlassian"], site="https://a.atlassian.net", email="e")
     if what.startswith("Slack"):
         t = time.time()
@@ -633,15 +642,16 @@ def _(w, name, what):
         w.drain()
     elif what.startswith("Jira"):
         body = {"type": "paragraph", "content": [{"type": "mention", "attrs": {"text": "@" + name}}, {"type": "text", "text": " へ"}]}
+        # コメントの時刻を課題の更新の時刻とそろえる。違うと、コメントのあとにほかの更新があったことになる
         issue = {"key": "PAY-1", "fields": {"summary": "直す", "updated": now, "status": {"name": "進行中"}, "assignee": person,
-                                            "comment": {"comments": [{"author": person, "updated": "x", "body": body}]}}}
+                                            "comment": {"comments": [{"author": person, "updated": now, "body": body}]}}}
         fetched(w, sources.Atlassian(dict(conf, jira_projects=["PAY"]), "t", w.app.store),
-                [("myself", {"accountId": "ME"}), ("duedate+%3C%3D", {"issues": []}), ("search/jql", {"issues": [issue]})])
+                [("myself", myself), ("duedate+%3C%3D", {"issues": []}), ("search/jql", {"issues": [issue]})])
     elif what.startswith("Confluence"):
         page = {"id": 1, "title": "%s の手順" % name, "version": {"number": 2, "when": now, "by": person}, "space": {"key": "DEV", "name": name},
                 "body": {"view": {"value": "<p>%s さんへ</p>" % name}}, "_links": {"webui": "/spaces/DEV/pages/1"}}
         fetched(w, sources.Atlassian(dict(conf, confluence_spaces=["DEV"]), "t", w.app.store),
-                [("myself", {"accountId": "ME"}), ("content/search", {"results": [page]})])
+                [("myself", myself), ("content/search", {"results": [page]})])
     else:
         api = "https://api.github.com/repos/o/r/"
         note = {"id": "1", "reason": "review_requested", "updated_at": now,
@@ -650,6 +660,11 @@ def _(w, name, what):
                 [("/user", {"login": getattr(w, "my_login", "me")}), ("/notifications", [note]),
                  ("/pulls/7", {"number": 7, "body": "説明", "user": {"login": name}}),
                  ("/comments/9", {"body": "見てください", "user": {"login": name}})])
+
+
+@step(r"自分が、表示名「(.+)」で、(Jira にコメントする|Confluence のページを更新する)")
+def _(w, name, what):
+    act(w, name, {"Jira": "Jira のコメント", "Confluence": "Confluence のメンション"}[what.split(" ")[0]], uid="ME")
 
 
 @step(r"Jira の課題「(\S+) (.+)」の期限が近づく")
