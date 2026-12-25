@@ -127,6 +127,19 @@ class CiWorkflowTest(unittest.TestCase):
             "github.event_name == 'pull_request' && !github.event.pull_request.draft && "
             "!contains(github.event.pull_request.labels.*.name, 'hold')")
 
+    def test_ランナーは_標準のものだけを使う(self):
+        # 大きいランナーは public でも課金され、セルフホストは外の人の PR のコードを本人の機械で動かす
+        allowed = {"ubuntu-latest", "macos-15"}
+        folder = os.path.join(HERE, "..", ".github", "workflows")
+        found = []
+        for name in sorted(os.listdir(folder)):
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                for line in f:
+                    if line.split("#", 1)[0].strip().startswith("runs-on:"):
+                        found.append(line.split("#", 1)[0].split("runs-on:", 1)[1].strip())
+        self.assertTrue(found)
+        self.assertEqual(set(found) - allowed, set(), "標準でないランナーがあります（.claude/rules/issues.md）")
+
     def test_holdを外したときに_CIが動く(self):
         # hold を外す（unlabeled）と実行が始まり、そこで Mac のジョブが動いてからマージされる
         types = next(x for x in self.text.split("\n") if x.strip().startswith("types:"))
