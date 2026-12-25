@@ -1,0 +1,4 @@
+retention: notice
+retention: asked
+selftest: ok settings-retention-ask
+windows: 1
