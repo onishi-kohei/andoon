@@ -1,0 +1,4 @@
+settings: ready savable=true
+settings: failed savable=false
+selftest: ok settings-load-failure
+windows: 1
