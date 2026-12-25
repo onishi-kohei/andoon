@@ -19,6 +19,9 @@ _CLOSING = re.compile(
     re.IGNORECASE,
 )
 
+# これより長い番号の Issue はない。Python は 4300 桁を超える数字を整数にできずに落ちるので、整数にする前に除く
+_MAX_DIGITS = 10
+
 # 開く行は、箇条書きの記号と同じ行にあってもよい（「- ```sh」）
 _OPEN = re.compile(r"([ \t]*(?:(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)*)(`{3,}(?=[^`]*$)|~{3,})")
 _CLOSE = re.compile(r"([ \t]*)(`{3,}|~{3,})[ \t\r]*$")
@@ -126,8 +129,11 @@ def closing_issues(body):
     """本文に「Closes #番号」などで挙がった Issue の番号を、出てきた順に、重複なく返す。"""
     numbers = []
     for found in _CLOSING.finditer(_without_code(body or "")):
-        number = int(found.group(1))
-        if number > 0 and number not in numbers:
+        digits = found.group(1).lstrip("0")
+        if not 0 < len(digits) <= _MAX_DIGITS:
+            continue
+        number = int(digits)
+        if number not in numbers:
             numbers.append(number)
     return numbers
 

@@ -16,7 +16,8 @@
    **画面を変えた PR の説明には、before と after の画像を必ず並べる。** 画像は CI が入れる（下の「画面の before / after」）。
 5. 1つの PR は1つの Issue だけ。ついでの修正は別の Issue にする。
 6. CI が通れば自動でマージされる。落ちたら同じ PR で直す。3回直しても通らなければ、状況をコメントして `needs-human` を付ける。
-   自動マージは、PR の本文に `Closes #番号`（`Fixes`、`Resolves` なども）で挙げた Issue を、「#PR番号 のマージで閉じました」とコメントして閉じる（GITHUB_TOKEN でのマージでは GitHub が閉じないため。`.github/workflows/ci.yml` の `automerge` と `scripts/closing_issues.py`）。
+   自動マージは、PR の本文に `Closes #番号`（`Fixes`、`Resolves` なども）で挙げた Issue を、「#PR番号 のマージで閉じました」とコメントして閉じる（GITHUB_TOKEN でのマージでは GitHub が閉じないため。`.github/workflows/ci.yml` の `automerge` と `scripts/automerge.py`、番号の拾い方は `scripts/closing_issues.py`）。
+   閉じるのは、その実行がマージしたときだけ。マージ済みの PR でジョブをやり直しても、ラベルを変えても、Issue には触れず、警告だけを出す（開き直した Issue をまた閉じないため）。閉じる途中で失敗した・止まったときは、やり直しでは閉じないので、`::error::` などの表示を見て手で閉じる。
    コードの書式（バッククォートで囲んだ部分、``` や ~~~ のコードブロック）の中は拾わない。ただし、囲みの行がそろわない本文や、行をまたぐインラインコードでは拾う（迷ったら、閉じ忘れより拾いすぎに倒す）。引用（行頭が `>`）や HTML コメントの中、否定文の中は拾うので、閉じたくない Issue の番号を、閉じる言葉に続けて書かない。
 7. 作業中に見つけた不具合や改善は、新しい Issue として起こす（`claude` を付けるのは、仕様の判断が要らないものだけ）。
 

@@ -393,6 +393,16 @@ def _(w):
     w.mac_selftest("editor-kinds-keep")
 
 
+@step(r"ワークフローを新しく作り、「この言葉を含むときだけ」に入力し、別の画面へ移って戻ってから、「保存」を押す")
+def _(w):
+    w.mac_selftest("editor-words-return")
+
+
+@step(r"ワークフローを新しく作り、「この言葉を含むときだけ」に区切りと空白のある言葉を1文字ずつ入れ、先頭に「緊急、」を書き足す")
+def _(w):
+    w.mac_selftest("editor-words-typing")
+
+
 @step(r"「([^」]+)」に (\S+) から自分宛ての投稿「(.+)」が届く")
 def _(w, channel, sender, text):
     w.arrive(sender, text, tags=("mention",), channel=channel)
@@ -684,6 +694,31 @@ def _(w, labels):
     keys = {v: k for k, v in wf.EVENTS["slack.message"][1].items()}
     want = [keys[x] for x in re.findall(r"「([^」]+)」", labels)]
     assert saved_kinds(w) == want, "保存された種類は %r、期待は %r" % (saved_kinds(w), want)
+
+
+def mac_line(w, name):
+    """アプリが標準エラーに書いた「名前: 値」の行の値。空白も確かめるので、値は削らずに返す。"""
+    got = [x[len(name) + 2:] for x in w.mac_output().split("\n") if x.startswith(name + ": ")]
+    assert len(got) == 1, "「%s」の記録は %r でした" % (name, got)
+    return got[0]
+
+
+@step(r"戻ったときの「この言葉を含むときだけ」は「(.*)」")
+def _(w, text):
+    got = mac_line(w, "words-back")
+    assert got == text, "戻ったときの入力は「%s」でした" % got
+
+
+@step(r"保存された定義の含む言葉は((?:「[^」]+」)+)")
+def _(w, words):
+    got = mac_line(w, "saved-words").split("|")
+    assert got == re.findall(r"「([^」]+)」", words), "保存された含む言葉は %r でした" % got
+
+
+@step(r"入力欄の文字は「(.+)」で、カーソルは先頭から (\d+) 文字目の後ろ")
+def _(w, text, at):
+    got = mac_line(w, "words-typed").split("|", 1)
+    assert got == [at, text], "カーソルの位置と入力欄の文字は %r でした" % got
 
 
 @step(r"編集画面が開いていて、場所の選択肢はなく、設定の案内が出ている")
