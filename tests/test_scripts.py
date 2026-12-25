@@ -521,17 +521,23 @@ class SpecBuildTest(unittest.TestCase):
                 self.assertEqual(html, "")
 
     def test_検証状況の件数は_数えた結果から作る(self):
-        code, err, html = self.build()
-        self.assertEqual(code, 0, err)
-        c = docdata.checks()
-        self.assertIn("シナリオ%d件とテスト%d件" % (c["scenarios"], c["tests"]), html)
-        self.assertIn("%d件は、MacのCIでだけ動く" % c["mac"], html)
-        self.assertNotIn("33件", html)
+        real = docdata.checks()
+        # いまの件数だけで見ると、たまたま同じ数を手で書いてあっても通る。数えた結果を差し替えた場合も見る
+        for c in [real, {"scenarios": 133, "tests": 233, "mac": 33}, {"scenarios": 33, "tests": 1133, "mac": 3}]:
+            with self.subTest(checks=c):
+                patch = "" if c is real else "sys.path.insert(0, %r); import docdata; docdata.checks = lambda: %r" % (SCRIPTS, c)
+                code, err, html = self.build(patch)
+                self.assertEqual(code, 0, err)
+                part = html.split("<h3>検証状況</h3>")[1].split("<h3>")[0]
+                # 「133件」の中の「33件」を取り違えないよう、文字列を探さず、数字の全体を取り出して比べる
+                self.assertEqual([int(n) for n in re.findall(r"([0-9]+)件", part)],
+                                 [c["scenarios"], c["tests"], c["mac"], c["mac"]])
+                self.assertIn("シナリオ%d件とテスト%d件" % (c["scenarios"], c["tests"]), part)
 
     def test_検証状況の_Python_の版は_CI_の設定から作る(self):
         code, err, html = self.build()
         self.assertEqual(code, 0, err)
-        self.assertIn("Python %s" % "、".join(docdata.ci_pythons()), html)
+        self.assertIn("（Python %sと、Mac" % "、".join(docdata.ci_pythons()), html)  # 前後まで見て、版の過不足に気づく
 
 
 class ChecksCountTest(unittest.TestCase):
