@@ -54,6 +54,22 @@ class ClosingIssuesTest(unittest.TestCase):
     def test_ほかの単語の一部や_言葉のない番号は拾わない(self):
         self.assertEqual(closing_issues("encloses #3\nprefix #4\nunresolved #5\nCloses #6, #7"), [6])
 
+    def test_言葉と番号の間は_同じ行の空白だけを許す(self):
+        self.assertEqual(closing_issues("Closes#3\nFixes:#4\nResolves \t #5"), [5])
+        self.assertEqual(closing_issues("Closes\n#3\n\nFixes:\r\n#4\n\nResolves \n #5"), [])
+
+    def test_ハイフンやアンダースコアに続く言葉は拾わない(self):
+        self.assertEqual(closing_issues("auto-closes #3\npre-fix #4"), [])
+        self.assertEqual(closing_issues("_Closes #3 の例_\nauto_fix #4"), [])
+
+    def test_桁の多すぎる番号は_落ちずに無視して_ほかは拾う(self):
+        # Python は 4300 桁を超える数字を整数にできず、例外で落ちる。落ちると、同じ本文のほかの Issue も閉じられない
+        for digits in ["9" * 11, "9" * 5000]:
+            with self.subTest(digits=len(digits)):
+                self.assertEqual(closing_issues("Closes #%s\nCloses #14" % digits), [14])
+        self.assertEqual(closing_issues("Closes #" + "9" * 10), [9999999999])
+        self.assertEqual(closing_issues("Closes #0014\nFixes #%s3\nResolves #%s" % ("0" * 5000, "0" * 5000)), [14, 3])
+
     def test_よそのリポジトリの指定や_番号に続く文字があるものは拾わない(self):
         self.assertEqual(closing_issues("Closes someone/else#9\nFixes #10abc\nCloses #0"), [])
 
@@ -155,6 +171,24 @@ class ClosingIssuesTest(unittest.TestCase):
                 code = "import sys; sys.path.insert(0, %r); import closing_issues as c; c.closing_issues(sys.stdin.read())"
                 subprocess.run([sys.executable, "-c", code % SCRIPTS], input=body.encode(), check=True, timeout=20)
 
+    def test_打ち消した円記号のあとのバッククォートは_インラインコードを始める(self):
+        self.assertEqual(closing_issues("\\\\`Fixes #6` と Closes #14"), [14])
+
+    def test_対にならないバッククォートの影響は_次の項目や見出しやコードブロックの後ろに及ばない(self):
+        for body in [
+            "- 片方だけの ` がある\n- `Fixes #6` は例\n- Closes #14\n",
+            "片方だけの ` がある\n## `Fixes #6` の例\nCloses #14\n",
+            "片方だけの ` がある\n```\nx\n```\n`Fixes #6` は例。Closes #14\n",
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual(closing_issues(body), [14])
+
+    def test_コードを除いた前後の文字をつなげて_言葉にしない(self):
+        self.assertEqual(closing_issues("Clo`x`ses #6\nFixes `x`#7\nCloses #14"), [14])
+
+    def test_タブの字下げは_4文字と数える(self):
+        self.assertEqual(closing_issues("```\n\t```\nCloses #6\n```\nResolves #8\n"), [8])
+
     def test_改行が_CRLF_でも_コードの書式の中は拾わない(self):
         body = "Closes #14\r\n\r\n```\r\nCloses #6\r\n```\r\n`Fixes #7` と Resolves #8\r\n"
         self.assertEqual(closing_issues(body), [14, 8])
@@ -183,6 +217,10 @@ class ClosingIssuesTest(unittest.TestCase):
         )
         self.assertEqual(done.stdout.decode().split(), ["14", "3"])
         self.assertEqual(done.stderr, b"")
+
+    def test_コマンドとして_UTF_8_でないバイトがあっても_落ちずに拾う(self):
+        done = subprocess.run([sys.executable, os.path.join(SCRIPTS, "closing_issues.py")], input=b"\xff\xe3\x81 Closes #14\n", stdout=subprocess.PIPE, check=True)
+        self.assertEqual(done.stdout.split(), [b"14"])
 
 
 def _tree(logs=None, **files):
