@@ -1251,12 +1251,17 @@ struct FlowsPage: View {
                             .font(.headline)
                         if !w.enabled { Text("停止中").foregroundStyle(.secondary) }
                         Spacer()
+                        if w.trigger.event == "manual" {
+                            Button("実行") { model.starting = ManualStart(id: w.id) }
+                                .disabled(!w.enabled || startOpen)  // 書きかけの文章を、別の「実行」で消さない
+                        }
                         Button("試す") {
                             model.send("wf_test", FlowIdArgs(id: w.id, on: nil))
                             model.page = .runs
                         }
                         Button("編集") { model.editing = w }
                     }
+                    if startOpen, model.starting?.id == w.id { startPanel }
                     FlowDiagram(w: w, words: words)
                 }
             }
