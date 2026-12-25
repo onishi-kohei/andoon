@@ -23,6 +23,8 @@ EVENTS = {
     "schedule": ("決まった時刻になった", {}),
 }
 REPLY_EVENTS = ("slack.message", "github.notification", "jira.updated", "jira.due")
+# 急ぎではない出来事。「勤務時間外も動かす」がオンでも、夜中に知らせないよう勤務時間まで待つ
+WORK_HOURS_ONLY = ("jira.due",)
 
 STEPS = {"claude": "Claude を呼ぶ", "notify": "知らせる", "reply": "元の場所に返信する",
          "slack_post": "Slack のチャンネルに投稿する", "jira_transition": "Jira の状態を変える"}
