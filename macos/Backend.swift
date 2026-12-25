@@ -60,11 +60,93 @@ struct Pair: Codable, Equatable {
 struct LaunchEdit: Equatable {
     var id: String
     var place: String?
+    /// 場所の選択肢が1つもない状態（設定に受け取る場所を入れていないとき）の見た目を撮るため
+    var noPlaces = false
+    /// 開いたあとに選ぶ、別のきっかけ。切り替えで「すべて」になったときの表示を撮るため
+    var event: String?
 
     init?(_ args: [String]) {
         guard args.contains("--demo"), let i = args.firstIndex(of: "--edit"), i + 1 < args.count else { return nil }
         id = args[i + 1]
         if let j = args.firstIndex(of: "--edit-place"), j + 1 < args.count { place = args[j + 1] }
+        noPlaces = args.contains("--edit-no-places")
+        if let j = args.firstIndex(of: "--edit-switch"), j + 1 < args.count { event = args[j + 1] }
+    }
+}
+
+/// 編集画面の「場所」「種類」の選び方。
+/// 先頭の「すべて」は画面の上だけの選択肢で、定義には値を足さない。定義では、何も選んでいないことがすべてを表す。
+enum Narrow {
+    /// 先頭の「すべて」が選ばれて見えるか
+    static func isAll(_ chosen: [String]) -> Bool { chosen.isEmpty }
+
+    /// 「すべて」を押したあとの並び。ほかの選択は外れる。すでに「すべて」のときに押しても、すべてのまま
+    static func pickAll(_ chosen: [String]) -> [String] { [] }
+
+    /// 個別のボタンを押したあとの並び。最後の1つを外すと空になり、「すべて」に戻る
+    static func pick(_ chosen: [String], _ key: String, on: Bool) -> [String] {
+        chosen.filter { $0 != key } + (on ? [key] : [])
+    }
+
+    /// きっかけを切り替えたあとの定義。新しいきっかけの選択肢にない場所と種類は外し、ある分は残す
+    /// （残すと画面から外せず、どの出来事にも当てはまらないか、保存を断られる）。
+    /// widened は、選択がすべて外れて「すべて」になった欄。続けて切り替えても、選び直すまでは覚えておく
+    static func switched(_ t: Trigger, to kind: Catalog.EventKind, widened: Widened) -> (trigger: Trigger, widened: Widened) {
+        var out = t
+        out.event = kind.key
+        out.places = t.places.filter { key in kind.places.contains { $0.key == key } }
+        out.when = t.when.filter { key in kind.when.contains { $0.key == key } }
+        return (out, Widened(places: out.places.isEmpty && (widened.places || !t.places.isEmpty),
+                             when: out.when.isEmpty && (widened.when || !t.when.isEmpty)))
+    }
+
+    /// きっかけの切り替えで、選択が外れて「すべて」になった欄
+    struct Widened: Equatable {
+        var places = false
+        var when = false
+    }
+
+    static func widenedNote(_ all: String) -> String {
+        "きっかけを変えたので、前の選択を外しました。いまは「\(all)」が対象です。"
+    }
+
+    /// 「この言葉を含むときだけ」の欄の文字を、言葉に区切る。言葉の前後の空白と、空の言葉は捨てる
+    static func words(in text: String) -> [String] {
+        text.components(separatedBy: CharacterSet(charactersIn: ",、\n"))
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    /// 区切った言葉を、欄に見せる文字に戻す
+    static func text(of words: [String]) -> String { words.joined(separator: "、") }
+
+    /// きっかけごとの、場所の呼び名と、設定画面での入れ先
+    private static func place(_ event: String) -> (name: String, section: String, field: String)? {
+        switch event {
+        case "slack.message": return ("チャンネル", "Slack", "受け取るチャンネル")
+        case "github.notification": return ("リポジトリ", "GitHub", "受け取るリポジトリ")
+        case "jira.updated", "jira.due": return ("プロジェクト", "Jira・Confluence", "Jira のプロジェクトキー")
+        case "confluence.mention": return ("スペース", "Jira・Confluence", "Confluence のスペースキー")
+        default: return nil
+        }
+    }
+
+    static func allPlaces(_ event: String) -> String {
+        "設定したすべての" + (place(event)?.name ?? "場所")
+    }
+
+    static func allKinds(_ event: String) -> String {
+        switch event {
+        case "slack.message": return "すべての投稿"
+        case "github.notification": return "すべての通知"
+        case "jira.due": return "期限前も、当日・超過も"
+        default: return "すべて"
+        }
+    }
+
+    /// 場所の選択肢が1つもないときの案内。場所を持たないきっかけでは nil
+    static func placeHint(_ event: String) -> String? {
+        guard let p = place(event) else { return nil }
+        return "選べる\(p.name)が、まだありません。「設定」の「\(p.section)」にある「\(p.field)」に入れると、ここで選べるようになります。"
     }
 }
 
@@ -215,6 +297,8 @@ struct Reply: Decodable {
     var error: String?
     var config: Config?
     var saved: [String: Bool]?
+    /// 設定（config）が見本のものか
+    var demo: Bool?
     /// 設定画面の目のボタン（secret_show）の返事にだけ入る、トークンの値。受け取った画面が隠すときに捨てる。ほかへ写さない、記録しない
     var value: String?
     var checks: [Check]?
@@ -235,8 +319,42 @@ struct NoticeArgs: Encodable { var id: Int }
 struct RunArgs: Encodable { var id: Int; var act: String; var text: String? }
 struct FlowArgs: Encodable { var workflow: Workflow }
 struct FlowIdArgs: Encodable { var id: String; var on: Bool? }
-struct SaveArgs: Encodable { var config: Config; var secrets: [String: String] }
+/// demo は、この設定を読んだときの返事にあった印。見本の設定が本当の設定に書かれるのを、裏側でも断るために渡す
+struct SaveArgs: Encodable { var config: Config; var secrets: [String: String]; var demo: Bool }
 struct SecretArgs: Encodable { var name: String }
+
+/// 設定画面が読み込んだ設定。読めていない間は中身を持たない。前に読んだ設定（見本のものを含む）が残っていると、
+/// それを「保存」で本当の設定に書けてしまうため。画面に依存しないのは、tests/bridge から確かめるため。
+struct LoadedSettings {
+    var config: Config?
+    private(set) var demo = false
+    /// 読み込めなかった理由
+    private(set) var error: String?
+    private var turn = 0
+
+    /// 読み込みを始める。前の中身は、返事を待たずに捨てる。返す番号を finish に渡す
+    mutating func begin() -> Int {
+        turn += 1
+        config = nil
+        error = nil
+        return turn
+    }
+
+    /// 返事を受け取る。使える設定が入ったときだけ true。あとから始めた読み込みがあれば、遅れて届いた返事は使わない
+    mutating func finish(_ mine: Int, _ r: Reply) -> Bool {
+        guard mine == turn else { return false }
+        guard r.ok, let c = r.config, let from = r.demo else {
+            error = r.error ?? "裏側の返事に設定が入っていませんでした"
+            return false
+        }
+        config = c
+        demo = from
+        return true
+    }
+
+    /// 裏側が入れ替わったときに、読み直しが要るか。見本と通常が同じままなら、入力の途中の内容を残す
+    func needsReload(demo now: Bool) -> Bool { config == nil || demo != now }
+}
 
 /// Python を子プロセスとして動かし、1行1件の JSON で会話する。呼び出しも通知もメインスレッドで行う。
 final class Backend {
@@ -261,6 +379,8 @@ final class Backend {
     private var nextID = 1
     private var fatal: String?
     private var stopped = false
+    /// 裏側が動いていない理由。入っている間は、返事が来ることがないので、送らずにすぐ失敗を返す
+    private var gone: String?
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
@@ -293,15 +413,22 @@ final class Backend {
         process.terminationHandler = { [weak self] _ in
             DispatchQueue.main.async { self?.ended() }
         }
-        try process.run()
+        do {
+            try process.run()
+        } catch {
+            gone = "裏側を起動できませんでした"
+            throw error
+        }
     }
 
-    func stop() {
-        stopped = true
+    /// quietly でなければ、裏側がひとりでに止まったときと同じように知らせる（自己テスト用）
+    func stop(quietly: Bool = true) {
+        stopped = quietly
         try? input.fileHandleForWriting.close()
     }
 
     func send<A: Encodable>(_ op: String, _ args: A, done: @escaping (Reply) -> Void = { _ in }) {
+        if let gone { return done(Reply(ok: false, error: gone)) }
         let id = nextID
         nextID += 1
         waiting[id] = done
@@ -353,6 +480,7 @@ final class Backend {
     }
 
     private func ended() {
+        gone = "裏側が止まりました"
         for done in waiting.values { done(Reply(ok: false, error: "裏側が止まりました")) }
         waiting = [:]
         if !stopped { onEnd?(fatal ?? "裏側が止まりました") }

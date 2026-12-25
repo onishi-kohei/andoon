@@ -41,6 +41,10 @@ final class Model: ObservableObject {
     @Published var demo = false
     /// 最後に画面に出た編集画面のワークフローの ID。自動チェックが、編集画面が本当に出たかを確かめるのに使う
     var editorShown: String?
+    /// 編集画面に、場所の設定先の案内が出たか。自動チェックが確かめるのに使う
+    var placeHintShown = false
+    /// 編集画面に、きっかけの切り替えで「すべて」になったことの表示が出たか。自動チェックが確かめるのに使う
+    var widenedShown = false
     /// 設定画面で値を表示している項目の名前（値そのものは Model に置かない。設定画面の中だけで持つ）。
     /// 自動チェックが、表示されたことと隠れたことを確かめるのに使う
     var secretShown: String?
@@ -48,6 +52,13 @@ final class Model: ObservableObject {
     @Published var cover = 0
     /// 自動チェックが、設定画面の目のボタンと同じ処理を頼む口。項目の名前だけを運ぶ。見本データのときだけ効く
     @Published var eye: EyePress?
+    /// 裏側を起動するたびに進める。設定画面が、前の裏側から読んだ設定を捨てるきっかけにする
+    @Published private(set) var launch = 0
+    /// 設定画面に、設定の読み直しを頼むたびに進める
+    @Published var reread = 0
+    /// 設定画面にいま出ているものと、「保存」が押せるか。自動チェックが確かめるのに使う
+    var settingsShown: SettingsShown?
+    var settingsSavable = false
     var openMain: (() -> Void)?
     private var backend: Backend?
 
@@ -60,6 +71,7 @@ final class Model: ObservableObject {
         backend?.onNotify = nil
         backend?.stop()
         self.demo = demo
+        launch += 1
         cover += 1  // 裏側を入れ替えるので、前の裏側から取った値は見せたままにしない
         state = AppState()
         drafts = [:]
@@ -84,16 +96,25 @@ final class Model: ObservableObject {
         loadMeta()
     }
 
-    func stop() { backend?.stop() }
+    func stop(quietly: Bool = true) { backend?.stop(quietly: quietly) }
+
+    /// 設定画面の「もう一度読み込む」。裏側が止まっていれば読み直しても同じなので、動かし直す（画面は launch を見て読み直す）
+    func retrySettings() {
+        if dead != nil { start(demo: demo) } else { reread += 1 }
+    }
 
     func pressEye(_ name: String) { eye = EyePress(name: name, n: (eye?.n ?? 0) + 1) }
 
     func send<A: Encodable>(_ op: String, _ args: A, done: @escaping @MainActor (Reply) -> Void = { _ in }) {
         message = nil
         guard let backend else { return }
-        backend.send(op, args) { [weak self] r in
+        backend.send(op, args) { [weak self, weak backend] r in
             MainActor.assumeIsolated {
-                if !r.ok { self?.message = r.error }
+                // 待っている間に裏側が入れ替わったら、前の裏側の返事（見本の設定など）は渡さない。いまの画面にも理由は出さない
+                guard let self, let backend, self.backend === backend else {
+                    return done(Reply(ok: false, error: "裏側を動かし直したので、前の結果は使いませんでした"))
+                }
+                if !r.ok { self.message = r.error }
                 done(r)
             }
         }
@@ -210,17 +231,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         // 本物のワークフローを消したり足したりしないよう、待ち直しのたびにここでも確かめる
         guard model.demo else { return report(Self.demoOnly) }
         guard ["editor-cancel", "editor-save", "editor-delete", "editor-multiline",
-               "secret-toggle", "secret-timeout", "secret-leave"].contains(name) else {
+               "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep", "editor-words-return", "editor-words-typing",
+               "editor-switch-service", "editor-switch-jira",
+               "secret-toggle", "secret-timeout", "secret-leave",
+               "settings-load-failure", "settings-load-retry"].contains(name) else {
             return report("その名前の自己テストはありません")
         }
         if name.hasPrefix("secret-") { return secretTest(name, report: report) }
+        if name.hasPrefix("settings-") { return settingsTest(name, report: report) }
         // 見本データ（選択肢とワークフロー）が届き、ウィンドウが出るまで待つ
         guard let catalog = model.catalog, let saved = model.state.workflows.first, mainWindows > 0 else {
             if tries == 0 { return report("見本データかウィンドウの用意ができませんでした") }
             return after(0.2) { self.selfTest(name, tries: tries - 1) }
         }
         model.page = .flows
-        model.editing = name == "editor-delete" ? saved : name == "editor-multiline" ? multiline(catalog) : catalog.blank
+        switch name {
+        case "editor-delete": model.editing = saved
+        case "editor-multiline": model.editing = multiline(catalog)
+        case "editor-kinds-all", "editor-kinds-one":
+            var w = catalog.blank
+            w.name = "種類の選び方"
+            model.editing = w
+        case "editor-switch-service", "editor-switch-jira":  // 場所を1つ選んである状態から始める
+            let id = name == "editor-switch-jira" ? "t-jira-update" : "t-slack-mention"
+            guard var w = model.state.workflows.first(where: { $0.id == id }),
+                  let place = catalog.events.first(where: { $0.key == w.trigger.event })?.places.first else {
+                return report("見本のワークフローか、場所の選択肢がありません")
+            }
+            w.trigger.places = [place.key]
+            model.editing = w
+        case "editor-words-return", "editor-words-typing":
+            var w = catalog.blank
+            w.name = "含む言葉"
+            model.editing = w
+        case "editor-kinds-keep":  // 種類を2つ選んである見本
+            guard let kept = model.state.workflows.first(where: { $0.id == "t-slack-mention" }) else {
+                return report("見本のワークフローがありません")
+            }
+            model.editing = kept
+        default: model.editing = catalog.blank
+        }
         // 編集画面が実際に描かれてから操作する。描かれる前に閉じると、再描画で落ちる不具合があっても通ってしまう
         func whenShown(_ tries: Int, _ work: @escaping @MainActor () -> Void) {
             guard model.demo else { return report(Self.demoOnly) }
@@ -234,6 +284,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             guard model.demo else { return report(Self.demoOnly) }
             guard let open = model.editing else { return report("編集画面が開いていません") }
             switch name {
+            case "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep":
+                return self.kindsTest(name, open, report)
+            case "editor-switch-service", "editor-switch-jira":
+                return self.switchTest(name == "editor-switch-jira" ? "jira.due" : "github.notification", report)
+            case "editor-words-return":
+                return self.wordsReturnTest(report)
+            case "editor-words-typing":
+                return self.wordsTypingTest(report)
             case "editor-save":
                 model.saveFlow(open, thenTest: false)
             case "editor-multiline":
@@ -257,6 +315,150 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     private static let demoOnly = "見本データのときだけ使えます"
+
+    /// 種類の「すべて」と個別の選択を、ボタンと同じ処理（Narrow）で切り替えて保存し、保存された定義の種類を標準エラーに1行書く。
+    /// selfTest が、編集画面が描かれるのを待ってから呼ぶ。
+    private func kindsTest(_ name: String, _ opened: Workflow, _ report: @escaping @MainActor (String?) -> Void) {
+        let model = Model.shared
+        var open = opened
+        switch name {
+        case "editor-kinds-all":
+            open.trigger.when = Narrow.pick(Narrow.pickAll(open.trigger.when), "mention", on: true)
+            guard !Narrow.isAll(open.trigger.when) else { return report("種類を選んだのに、「すべて」が選ばれたままです") }
+            open.trigger.when = Narrow.pickAll(open.trigger.when)
+            guard Narrow.isAll(open.trigger.when) else { return report("「すべて」を選んだのに、選ばれていません") }
+        case "editor-kinds-one":
+            open.trigger.when = Narrow.pick(Narrow.pickAll(open.trigger.when), "thread", on: true)
+            guard !Narrow.isAll(open.trigger.when) else { return report("種類を選んだのに、「すべて」が選ばれたままです") }
+        default:
+            break  // 何も変えずに保存する。種類が残ることは、シナリオが saved-kinds の行で確かめる
+        }
+        model.editing = open
+        // 新しい選択で画面が描き直されたあとに保存する
+        after(1) {
+            // 待つ間に「見本を終わる」で本物に切り替わっていれば、保存しない
+            guard model.demo else { return report(Self.demoOnly) }
+            guard let open = model.editing else { return report("編集画面が開いていません") }
+            model.saveFlow(open, thenTest: false)
+            self.after(3) {
+                guard model.editing == nil else { return report("編集画面が閉じていません") }
+                // 裏側から届いた一覧（保存された定義）の種類を見る。新しく作ったものは、保存で ID が付くので名前で探す
+                guard let saved = model.state.workflows.first(where: { open.id.isEmpty ? $0.name == open.name : $0.id == open.id }) else {
+                    return report("保存されたワークフローが見つかりません")
+                }
+                _ = fputs("saved-kinds: \(saved.trigger.when.joined(separator: " "))\n", stderr)
+                report(saved.trigger.when == open.trigger.when ? nil : "保存された種類が、画面で選んだ種類と違います")
+            }
+        }
+    }
+
+    /// 画面の「何が起きたら」で別のきっかけを選んで保存し、「すべて」になったことの表示と、保存された場所・種類を標準エラーに書く。
+    private func switchTest(_ event: String, _ report: @escaping @MainActor (String?) -> Void) {
+        let model = Model.shared
+        pickEvent(event) { problem in
+            if let problem { return report(problem) }
+            guard model.demo else { return report(Self.demoOnly) }
+            guard let open = model.editing else { return report("編集画面が開いていません") }
+            _ = fputs("widened-shown: \(model.widenedShown)\n", stderr)
+            model.saveFlow(open, thenTest: false)
+            self.after(3) {
+                guard model.editing == nil else { return report("保存できません: \(model.message ?? "")") }
+                guard let saved = model.state.workflows.first(where: { $0.id == open.id }) else {
+                    return report("保存されたワークフローが見つかりません")
+                }
+                _ = fputs("saved-event: \(saved.trigger.event)\n", stderr)
+                _ = fputs("saved-places: \(saved.trigger.places.joined(separator: " "))\n", stderr)
+                _ = fputs("saved-kinds: \(saved.trigger.when.joined(separator: " "))\n", stderr)
+                report(nil)
+            }
+        }
+    }
+
+    /// 編集画面の「何が起きたら」のメニューで、利用者が選ぶのと同じ項目を選ぶ。切り替わったことを確かめてから続ける。
+    private func pickEvent(_ event: String, done: @escaping @MainActor (String?) -> Void) {
+        let model = Model.shared
+        let label: (String?) -> String? = { key in model.catalog?.events.first { $0.key == key }?.label }
+        func find(_ view: NSView, _ title: String) -> NSPopUpButton? {
+            if let b = view as? NSPopUpButton, b.titleOfSelectedItem == title { return b }
+            for sub in view.subviews { if let b = find(sub, title) { return b } }
+            return nil
+        }
+        var menu: NSPopUpButton?
+        for window in NSApplication.shared.windows where window.isVisible && menu == nil {
+            if let content = window.contentView, let now = label(model.editing?.trigger.event) { menu = find(content, now) }
+        }
+        guard let menu, let title = label(event) else { return done("「何が起きたら」のメニューが見つかりません") }
+        let i = menu.indexOfItem(withTitle: title)
+        guard i >= 0 else { return done("「何が起きたら」に「\(title)」がありません: \(menu.itemTitles)") }
+        menu.menu?.performActionForItem(at: i)
+        after(1) { done(model.editing?.trigger.event == event ? nil : "きっかけが切り替わりません") }
+    }
+
+    /// 「この言葉を含むときだけ」に入れて、保存する前に別の画面へ移って戻り、戻ったときの入力と、保存された言葉を標準エラーに書く。
+    private func wordsReturnTest(_ report: @escaping @MainActor (String?) -> Void) {
+        let model = Model.shared
+        guard let field = wordsField() else { return report("「この言葉を含むときだけ」の欄が見つかりません") }
+        enter("障害、本番", into: field) { problem in
+            if let problem { return report(problem) }
+            model.page = .notices  // 左の一覧で選んだときと同じ
+            self.after(1.5) {
+                guard self.wordsField() == nil else { return report("別の画面へ移っていません") }
+                model.page = .flows
+                self.after(1.5) {
+                    guard model.demo else { return report(Self.demoOnly) }
+                    guard let open = model.editing, let back = self.wordsField() else { return report("編集画面に戻っていません") }
+                    _ = fputs("words-back: \(back.stringValue)\n", stderr)
+                    model.saveFlow(open, thenTest: false)
+                    self.after(3) {
+                        guard model.editing == nil else { return report("編集画面が閉じていません") }
+                        guard let saved = model.state.workflows.first(where: { $0.name == open.name }) else {
+                            return report("保存されたワークフローが見つかりません")
+                        }
+                        _ = fputs("saved-words: \(saved.trigger.contains.joined(separator: "|"))\n", stderr)
+                        report(nil)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 区切り文字と空白を含む言葉を1文字ずつ入れ、先頭にも書き足して、欄の文字とカーソルの位置を標準エラーに書く。
+    private func wordsTypingTest(_ report: @escaping @MainActor (String?) -> Void) {
+        guard let field = wordsField() else { return report("「この言葉を含むときだけ」の欄が見つかりません") }
+        enter("障害、 本番 ,至急", into: field) { problem in
+            if let problem { return report(problem) }
+            field.currentEditor()?.selectedRange = NSRange(location: 0, length: 0)
+            self.enter("緊急、", into: field) { problem in
+                if let problem { return report(problem) }
+                guard let editor = field.currentEditor() else { return report("欄が入力中ではありません") }
+                _ = fputs("words-typed: \(editor.selectedRange.location)|\(editor.string)\n", stderr)
+                report(nil)
+            }
+        }
+    }
+
+    /// キーボードで打つのと同じ道（欄の入力中のエディタ）で、1文字ずつ入れる。1文字ごとに、画面の描き直しを待つ。
+    private func enter(_ text: String, into field: NSTextField, done: @escaping @MainActor (String?) -> Void) {
+        if field.currentEditor() == nil { field.window?.makeFirstResponder(field) }
+        guard let editor = field.currentEditor() as? NSTextView else { return done("欄に入力できません") }
+        guard let c = text.first else { return done(nil) }
+        editor.insertText(String(c), replacementRange: editor.selectedRange())
+        after(0.2) { self.enter(String(text.dropFirst()), into: field, done: done) }
+    }
+
+    /// 編集画面に出ている「この言葉を含むときだけ」の欄。
+    private func wordsField() -> NSTextField? {
+        func find(_ view: NSView) -> NSTextField? {
+            if let f = view as? NSTextField,
+               (f.placeholderString ?? f.placeholderAttributedString?.string) == FlowEditor.wordsLabel { return f }
+            for sub in view.subviews { if let f = find(sub) { return f } }
+            return nil
+        }
+        for window in NSApplication.shared.windows where window.isVisible {
+            if let content = window.contentView, let f = find(content) { return f }
+        }
+        return nil
+    }
 
     /// 設定画面の目のボタンの自己テスト。見本データ（作りものの値）でだけ動かす。本物のキーチェーンの値を画面に出さないため。
     /// ここでは項目の名前だけを扱う。値は見ないし、どこにも書かない。
@@ -296,6 +498,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
     }
 
+    /// 設定の読み込みに失敗したときの設定画面の自己テスト。設定が出てから裏側を止め、同じ画面のまま読み直させる。
+    ///   settings-load-failure: 失敗の画面のまま終える（この画面を CI が撮る） ／ settings-load-retry: 続けて「もう一度読み込む」を押す
+    private func settingsTest(_ name: String, report: @escaping @MainActor (String?) -> Void) {
+        let model = Model.shared
+        func wait(_ what: String, tries: Int = 150, _ met: @escaping @MainActor () -> Bool, _ next: @escaping @MainActor () -> Void) {
+            // 裏側を止める・動かし直す操作の前に、毎回見本かを確かめる
+            guard model.demo else { return report(Self.demoOnly) }
+            if met() { return next() }
+            if tries == 0 { return report("\(what)が、時間内に確かめられませんでした") }
+            after(0.2) { wait(what, tries: tries - 1, met, next) }
+        }
+        func shows(_ want: SettingsShown, savable: Bool) -> Bool {
+            model.page == .settings && model.settingsShown == want && model.settingsSavable == savable && mainWindows > 0
+        }
+        func note() {
+            _ = fputs("settings: \(model.settingsShown?.rawValue ?? "none") savable=\(model.settingsSavable)\n", stderr)
+        }
+        model.page = .settings
+        wait("設定が出ること", { shows(.ready, savable: true) }) {
+            note()
+            model.stop(quietly: false)
+            wait("裏側が止まること", { model.dead != nil }) {
+                model.reread += 1
+                wait("読み込めなかったと出ること", { shows(.failed, savable: false) }) {
+                    note()
+                    guard name == "settings-load-retry" else { return report(nil) }
+                    model.retrySettings()
+                    wait("もう一度読み込んだ設定が出ること", { shows(.ready, savable: true) }) {
+                        note()
+                        report(nil)
+                    }
+                }
+            }
+        }
+    }
+
     private func waitSecret(_ want: String?, tries: Int, done: @escaping @MainActor (Bool) -> Void) {
         if Model.shared.secretShown == want { return done(true) }
         if tries == 0 { return done(false) }
@@ -324,12 +562,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
         // LaunchEdit が --demo を見ているが、呼び出し方が変わっても本物のデータでは動かないよう、ここでも確かめる
         guard model.demo else { return report(false, "見本データのときだけ使えます") }
-        guard let catalog = model.catalog, !model.state.workflows.isEmpty, mainWindows > 0 else {
+        guard var catalog = model.catalog, !model.state.workflows.isEmpty, mainWindows > 0 else {
             if tries == 0 { return report(false, "見本データかウィンドウの用意ができませんでした") }
             return after(0.2) { self.openEditor(edit, tries: tries - 1) }
         }
         let before = model.state.workflows
         guard var w = before.first(where: { $0.id == edit.id }) else { return report(false, "その ID のワークフローはありません") }
+        if edit.noPlaces {
+            // 設定に受け取る場所を1つも入れていないときの見た目を撮るため。画面が持つ選択肢の写しを変えるだけで、設定は変えない
+            for i in catalog.events.indices { catalog.events[i].places = [] }
+            model.catalog = catalog
+        }
         let places = catalog.events.first { $0.key == w.trigger.event }?.places ?? []
         if let place = edit.place {
             guard places.contains(where: { $0.key == place }) else { return report(false, "その場所は選択肢にありません") }
@@ -340,10 +583,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         model.editing = w
         waitEditor(edit.id, tries: 50) { shown in
             guard shown else { return report(false, "編集画面が出ていません") }
+            if let event = edit.event {
+                // 開いてから、画面のメニューで選ぶ。編集中の写しが変わるだけで、保存はしない
+                self.pickEvent(event) { problem in
+                    if let problem { report(false, problem) } else { settled() }
+                }
+            } else {
+                settled()
+            }
+        }
+        func settled() {
             // もし保存や削除が起きていれば、裏側から新しい状態が届く。それを待ってから見比べる
             self.after(3) {
                 guard let open = model.editing else { return report(false, "編集画面が閉じました") }
-                report(true, "places=\(places.count) chosen=\(open.trigger.places.count) steps=\(open.steps.count) "
+                // 選択肢は、いま画面が持っているものを数える（途中で読み直されていれば、ここで分かる）
+                let shown = model.catalog?.events.first { $0.key == open.trigger.event }?.places.count ?? -1
+                report(true, "places=\(shown) chosen=\(open.trigger.places.count) hint=\(model.placeHintShown) widened=\(model.widenedShown) steps=\(open.steps.count) "
                     + "workflows=\(model.state.workflows.count) unchanged=\(model.state.workflows == before)")
             }
         }
@@ -938,6 +1193,9 @@ struct FlowEditor: View {
     @Binding var w: Workflow
     var catalog: Catalog
     @State private var words = ""
+    @State private var widened = Narrow.Widened()
+    /// 自動チェックが、画面からこの欄を探すのにも使う
+    static let wordsLabel = "この言葉を含むときだけ（、区切り。空ならすべて）"
 
     private var event: Catalog.EventKind? { catalog.events.first { $0.key == w.trigger.event } }
 
@@ -976,7 +1234,7 @@ struct FlowEditor: View {
             }
             .padding(14)
         }
-        .onAppear { words = w.trigger.contains.joined(separator: "、") }
+        .onAppear { words = Narrow.text(of: w.trigger.contains) }
     }
 
     private var arrow: some View {
@@ -984,10 +1242,18 @@ struct FlowEditor: View {
             .frame(maxWidth: .infinity, alignment: .center).accessibilityLabel("次に")
     }
 
+    /// 「この言葉を含むときだけ」の欄。別の画面へ移ると編集画面は作り直され、words は捨てられるので、入れるたびに下書きへ写す。
+    /// 欄に見せるのは、入れたままの文字（words）。区切り直した下書きから作り直すと、入力の途中の区切りや空白が消えるため
+    private var typedWords: Binding<String> {
+        Binding(get: { words }, set: {
+            words = $0
+            w.trigger.contains = Narrow.words(in: $0)
+        })
+    }
+
     private func save(test: Bool) {
         var out = w
-        out.trigger.contains = words.components(separatedBy: CharacterSet(charactersIn: ",、\n"))
-            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        out.trigger.contains = Narrow.words(in: words)
         model.saveFlow(out, thenTest: test)
     }
 
@@ -997,39 +1263,99 @@ struct FlowEditor: View {
                 Image(systemName: eventSymbol(w.trigger.event))
                 Text("開始のきっかけ").font(.headline)
             }
-            Picker("何が起きたら", selection: $w.trigger.event) {
+            Picker("何が起きたら", selection: eventChoice) {
                 ForEach(catalog.events, id: \.key) { Text($0.label).tag($0.key) }
             }
             if w.trigger.event == "schedule" {
                 TextField("時刻（勤務日のみ）", text: $w.trigger.time, prompt: Text("09:00")).textFieldStyle(.roundedBorder)
             } else {
                 if let places = event?.places, !places.isEmpty {
-                    choices("場所（選ばなければ、設定したすべて）", places, \.places)
+                    choices("場所", all: Narrow.allPlaces(w.trigger.event), places, \.places, \.places)
+                } else if let hint = Narrow.placeHint(w.trigger.event) {
+                    placeHint(hint)
                 }
                 if let kinds = event?.when, !kinds.isEmpty {
-                    choices("種類（選ばなければ、すべて）", kinds, \.when)
+                    choices("種類", all: Narrow.allKinds(w.trigger.event), kinds, \.when, \.when)
                 }
-                TextField("この言葉を含むときだけ（、区切り。空ならすべて）", text: $words).textFieldStyle(.roundedBorder)
+                TextField(Self.wordsLabel, text: typedWords).textFieldStyle(.roundedBorder)
             }
         }
     }
 
-    private func choices(_ title: String, _ items: [Pair], _ path: WritableKeyPath<Trigger, [String]>) -> some View {
+    /// 先頭の「すべて」と、個別の選択肢を並べる。「すべて」は、何も選んでいないときに選ばれて見える（定義には値を足さない）。
+    private func choices(_ title: String, all: String, _ items: [Pair], _ path: WritableKeyPath<Trigger, [String]>,
+                         _ mark: WritableKeyPath<Narrow.Widened, Bool>) -> some View {
         VStack(alignment: .leading) {
             Text(title)
-            HStack {
-                ForEach(items, id: \.key) { item in
-                    Toggle(item.value, isOn: Binding(
-                        get: { w.trigger[keyPath: path].contains(item.key) },
-                        set: { on in
-                            var t = w.trigger
-                            t[keyPath: path].removeAll { $0 == item.key }
-                            if on { t[keyPath: path].append(item.key) }
-                            w.trigger = t
-                        })).toggleStyle(.button)
+            // 選択肢が多くて1行に収まらないときは、「すべて」だけを上の行に分ける
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    allChoice(all, path, mark)
+                    itemChoices(items, path, mark)
+                }
+                VStack(alignment: .leading) {
+                    allChoice(all, path, mark)
+                    HStack { itemChoices(items, path, mark) }
                 }
             }
+            if widened[keyPath: mark] { widenedNote(all) }
         }
+    }
+
+    /// 対象が黙って広がらないよう、切り替えで「すべて」になったことを、その欄のすぐ下に出す
+    private func widenedNote(_ all: String) -> some View {
+        Label(Narrow.widenedNote(all), systemImage: "exclamationmark.triangle")
+            .font(.callout).fixedSize(horizontal: false, vertical: true)
+            .onAppear { model.widenedShown = true }
+    }
+
+    private var eventChoice: Binding<String> {
+        Binding(get: { w.trigger.event }, set: { key in
+            guard key != w.trigger.event, let kind = catalog.events.first(where: { $0.key == key }) else { return }
+            let next = Narrow.switched(w.trigger, to: kind, widened: widened)
+            w.trigger = next.trigger
+            widened = next.widened
+        })
+    }
+
+    private func allChoice(_ label: String, _ path: WritableKeyPath<Trigger, [String]>,
+                           _ mark: WritableKeyPath<Narrow.Widened, Bool>) -> some View {
+        Toggle(label, isOn: Binding(
+            get: { Narrow.isAll(w.trigger[keyPath: path]) },
+            // 選ばれているときに押しても、外れない（外すには、個別の選択肢を選ぶ）
+            set: { _ in
+                var t = w.trigger
+                t[keyPath: path] = Narrow.pickAll(t[keyPath: path])
+                w.trigger = t
+                widened[keyPath: mark] = false  // 自分で選び直したので、知らせは要らない
+            })).toggleStyle(.button)
+    }
+
+    private func itemChoices(_ items: [Pair], _ path: WritableKeyPath<Trigger, [String]>,
+                             _ mark: WritableKeyPath<Narrow.Widened, Bool>) -> some View {
+        ForEach(items, id: \.key) { item in
+            Toggle(item.value, isOn: Binding(
+                get: { w.trigger[keyPath: path].contains(item.key) },
+                set: { on in
+                    var t = w.trigger
+                    t[keyPath: path] = Narrow.pick(t[keyPath: path], item.key, on: on)
+                    w.trigger = t
+                    widened[keyPath: mark] = false
+                })).toggleStyle(.button)
+        }
+    }
+
+    /// 設定に受け取る場所が1つもないとき。ボタンが1つも出ないと、場所で絞り込めること自体に気づけないため
+    private func placeHint(_ hint: String) -> some View {
+        VStack(alignment: .leading) {
+            Text("場所")
+            HStack {
+                Text(hint).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Button("設定を開く") { model.page = .settings }  // 編集中の内容は残したまま移る
+            }
+            if widened.places { widenedNote(Narrow.allPlaces(w.trigger.event)) }
+        }
+        .onAppear { model.placeHintShown = true }
     }
 
     // 行を外した直後に古い行番号で読まれても落ちないようにする
@@ -1145,10 +1471,12 @@ struct EyePress: Equatable {
     var n: Int
 }
 
+enum SettingsShown: String { case loading, failed, ready }
+
 @MainActor
 struct SettingsPage: View {
     @EnvironmentObject var model: Model
-    @State private var config: Config?
+    @State private var loaded = LoadedSettings()
     @State private var saved: [String: Bool] = [:]
     @State private var secrets: [String: String] = [:]
     /// 目のボタンで表示している値。この画面の中だけで持ち、隠すときに捨てる。Model にも、裏側の状態にも置かない
@@ -1165,10 +1493,13 @@ struct SettingsPage: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let loaded = config {
-                form(present($config, or: loaded))
+            if let config = loaded.config {
+                form(present($loaded.config, or: config)).onAppear { model.settingsShown = .ready }
+            } else if let why = loaded.error {
+                failure(why).onAppear { model.settingsShown = .failed }
+                Spacer()
             } else {
-                Text("読み込んでいます").padding(24)
+                Text("読み込んでいます").padding(24).onAppear { model.settingsShown = .loading }
                 Spacer()
             }
             Divider()
@@ -1179,9 +1510,10 @@ struct SettingsPage: View {
                 Button("接続を確認") { check() }
                 Button("保存") { save() }.buttonStyle(.borderedProminent).keyboardShortcut("s")
             }
-            .disabled(working || config == nil)
+            .disabled(!usable)
             .padding(14)
         }
+        .onChange(of: usable) { on in model.settingsSavable = on }
         .onAppear {
             onScreen = true
             load()
@@ -1189,11 +1521,31 @@ struct SettingsPage: View {
         .onDisappear {
             onScreen = false
             hide()
+            model.settingsShown = nil
+            model.settingsSavable = false
         }
-        .onChange(of: model.demo) { _ in load() }
+        .onChange(of: model.launch) { _ in
+            working = false  // 前の裏側に頼んだ操作の返事は、もう来ない
+            if loaded.needsReload(demo: model.demo) { load() }
+        }
+        .onChange(of: model.reread) { _ in load() }
         .onChange(of: model.cover) { _ in hide() }
         // 自動チェック用。見本データ（作りものの値）のときだけ受け付ける
         .onChange(of: model.eye) { press in if let press, model.demo { toggle(press.name) } }
+    }
+
+    /// 下のボタン（保存、接続の確認）を押せるか。設定を読めていない間は押せない
+    private var usable: Bool { !working && loaded.config != nil }
+
+    private func failure(_ why: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("設定を読み込めませんでした", systemImage: "exclamationmark.triangle").font(.headline)
+            Text(why).foregroundStyle(.red).textSelection(.enabled)
+            Text("読み込めるまで、ここからは保存できません。保存してある設定は、そのまま残っています。").foregroundStyle(.secondary)
+            Button("もう一度読み込む") { model.retrySettings() }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(24)
     }
 
     private func form(_ c: Binding<Config>) -> some View {
@@ -1363,12 +1715,16 @@ struct SettingsPage: View {
 
     private func load() {
         checks = []
+        saved = [:]
+        secrets = [:]
+        hide()
+        let mine = loaded.begin()
         model.send("config_get", NoArgs()) { r in
-            guard let c = r.config else { return }
-            config = c
+            guard loaded.finish(mine, r), let c = loaded.config else {
+                if loaded.error != nil { model.message = nil }  // 同じ理由を、画面の中に出している
+                return
+            }
             saved = r.saved ?? [:]
-            secrets = [:]
-            hide()
             projects = c.atlassian.jiraProjects.joined(separator: "、")
             spaces = c.atlassian.confluenceSpaces.joined(separator: "、")
             repos = c.github.repos.joined(separator: "、")
@@ -1376,12 +1732,12 @@ struct SettingsPage: View {
     }
 
     private func save() {
-        guard var c = config else { return }
+        guard var c = loaded.config else { return }
         c.atlassian.jiraProjects = split(projects)
         c.atlassian.confluenceSpaces = split(spaces)
         c.github.repos = split(repos)
         working = true
-        model.send("config_save", SaveArgs(config: c, secrets: secrets)) { r in
+        model.send("config_save", SaveArgs(config: c, secrets: secrets, demo: loaded.demo)) { r in
             working = false
             if r.ok {
                 load()

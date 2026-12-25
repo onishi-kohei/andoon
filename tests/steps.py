@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 from datetime import datetime
 from unittest import mock
@@ -353,12 +354,59 @@ def _(w, then):
     w.mac_selftest(name, timeout=120 if name == "secret-timeout" else 60)
 
 
+@step(r"設定画面を開いたあとで裏側が止まり、設定を読み直す")
+def _(w):
+    w.mac_selftest("settings-load-failure")
+
+
+@step(r"設定画面を開いたあとで裏側が止まり、読み込めなかった画面で「もう一度読み込む」を押す")
+def _(w):
+    w.mac_selftest("settings-load-retry")
+
+
 @step(r"ワークフロー「([^」]+)」の編集画面を、場所「([^」]+)」を選んだ状態で開いて起動する")
 def _(w, name, place):
     # 起動の引数には ID を渡す。シナリオには、利用者が画面で見る名前を書く
     w.mac_name = next(f["id"] for f in demo.flows() if f["name"] == name)
     cid = next(k for k, v in demo.conf()["slack"]["channels"].items() if v == place)
     w.mac_launch(["--edit", w.mac_name, "--edit-place", cid], "editor:")
+
+
+@step(r"ワークフロー「([^」]+)」の編集画面を、場所の選択肢が1つもない状態で開いて起動する")
+def _(w, name):
+    w.mac_name = next(f["id"] for f in demo.flows() if f["name"] == name)
+    w.mac_launch(["--edit", w.mac_name, "--edit-no-places"], "editor:")
+
+
+@step(r"ワークフローを新しく作り、種類で「自分宛て」のあとに「すべての投稿」を選んで、「保存」を押す")
+def _(w):
+    w.mac_selftest("editor-kinds-all")
+
+
+@step(r"ワークフローを新しく作り、種類で「すべての投稿」のあとに「自分が参加中のスレッド」を選んで、「保存」を押す")
+def _(w):
+    w.mac_selftest("editor-kinds-one")
+
+
+@step(r"ワークフロー「Slack で自分宛て → 返信案を用意」を編集画面で開き、何も変えずに「保存」を押す")
+def _(w):
+    w.mac_selftest("editor-kinds-keep")
+
+
+@step(r"場所「(?:決済チーム|PAY)」(?:と種類)?を選んだ (Slack|Jira) のワークフローを編集画面で開き、きっかけを「[^」]+」に切り替えて、「保存」を押す")
+def _(w, service):
+    # 場所と切り替え先は、アプリの自己テスト（App.swift の selfTest）が決めている。切り替わった先は「きっかけは」のステップで確かめる
+    w.mac_selftest({"Slack": "editor-switch-service", "Jira": "editor-switch-jira"}[service])
+
+
+@step(r"ワークフローを新しく作り、「この言葉を含むときだけ」に入力し、別の画面へ移って戻ってから、「保存」を押す")
+def _(w):
+    w.mac_selftest("editor-words-return")
+
+
+@step(r"ワークフローを新しく作り、「この言葉を含むときだけ」に区切りと空白のある言葉を1文字ずつ入れ、先頭に「緊急、」を書き足す")
+def _(w):
+    w.mac_selftest("editor-words-typing")
 
 
 @step(r"「([^」]+)」に (\S+) から自分宛ての投稿「(.+)」が届く")
@@ -486,6 +534,60 @@ def _(w, a, b):
              ("/comments/9", {"body": at_cut(b, sources.GITHUB_MAX), "user": {"login": "sato"}})])
 
 
+@step(r"「([^」]+)」をきっかけに、Claude に聞いてから「([^」]+)」と知らせるワークフローが有効")
+def _(w, label, title):
+    event = next(k for k, v in wf.EVENTS.items() if v[0] == label)
+    w.flows.append(dict(wf.WORKFLOW, id="w-from", name="相手を知らせる", trigger=dict(wf.TRIGGER, event=event), steps=[
+        dict(wf.STEP, type="claude", prompt="要点をまとめてください"), dict(wf.STEP, type="notify", title=title, text="{{title}} {{body}}")]))
+
+
+@step(r"自分の GitHub のアカウント名は「(.+)」")
+def _(w, name):
+    w.my_login = name
+
+
+@step(r"表示名が「(.+)」の人から、(Slack の自分宛ての投稿|Jira のコメント|Confluence のメンション|GitHub のレビュー依頼)が届く")
+def _(w, name, what):
+    """相手の名前は、送り主のほかに、前の会話の発言者、文中のメンション、担当者、個人スペースの名前としても現れる。全部に入れる。"""
+    now = datetime.now().astimezone().isoformat()
+    person = {"accountId": "A", "displayName": name}
+    conf = dict(config.DEFAULTS["atlassian"], site="https://a.atlassian.net", email="e")
+    if what.startswith("Slack"):
+        t = time.time()
+        first = {"ts": "%f" % (t - 30), "user": "U1", "text": "確認中です"}
+        ev = {"type": "message", "channel": "C1", "user": "U1", "text": "<@ME> <@U1> です", "ts": "%f" % t, "thread_ts": first["ts"]}
+
+        def fake(method, url, headers, data=None):
+            if "auth.test" in url:
+                return {"ok": True, "user_id": "ME", "url": "https://t.slack.com/"}
+            if "users.info" in url:
+                return {"ok": True, "user": {"profile": {"display_name": "自分" if "user=ME" in url else name}}}
+            return {"ok": True, "messages": [first, ev]}
+        with mock.patch.object(sources, "http_json", fake):
+            items, closed = sources.Slack(w.app.c["slack"], "x", w.app.store).on_message(ev)
+        w.app.take(items, closed)
+        w.drain()
+    elif what.startswith("Jira"):
+        body = {"type": "paragraph", "content": [{"type": "mention", "attrs": {"text": "@" + name}}, {"type": "text", "text": " へ"}]}
+        issue = {"key": "PAY-1", "fields": {"summary": "直す", "updated": now, "status": {"name": "進行中"}, "assignee": person,
+                                            "comment": {"comments": [{"author": person, "updated": "x", "body": body}]}}}
+        fetched(w, sources.Atlassian(dict(conf, jira_projects=["PAY"]), "t", w.app.store),
+                [("myself", {"accountId": "ME"}), ("duedate+%3C%3D", {"issues": []}), ("search/jql", {"issues": [issue]})])
+    elif what.startswith("Confluence"):
+        page = {"id": 1, "title": "%s の手順" % name, "version": {"number": 2, "when": now, "by": person}, "space": {"key": "DEV", "name": name},
+                "body": {"view": {"value": "<p>%s さんへ</p>" % name}}, "_links": {"webui": "/spaces/DEV/pages/1"}}
+        fetched(w, sources.Atlassian(dict(conf, confluence_spaces=["DEV"]), "t", w.app.store),
+                [("myself", {"accountId": "ME"}), ("content/search", {"results": [page]})])
+    else:
+        api = "https://api.github.com/repos/o/r/"
+        note = {"id": "1", "reason": "review_requested", "updated_at": now,
+                "subject": {"title": "直す", "type": "PullRequest", "url": api + "pulls/7", "latest_comment_url": api + "issues/comments/9"}}
+        fetched(w, sources.GitHub({"repos": ["o/r"]}, "t", w.app.store),
+                [("/user", {"login": getattr(w, "my_login", "me")}), ("/notifications", [note]),
+                 ("/pulls/7", {"number": 7, "body": "説明", "user": {"login": name}}),
+                 ("/comments/9", {"body": "見てください", "user": {"login": name}})])
+
+
 @step(r"Jira の課題「(\S+) (.+)」の期限が近づく")
 def _(w, key, summary):
     project = key.rsplit("-", 1)[0]
@@ -566,11 +668,99 @@ def _(w):
         wf.FILE, w.mac_before.decode("utf-8", "replace"), after.decode("utf-8", "replace"))
 
 
+@step(r"設定画面は、(読み込めなかったことを出していて、「保存」は押せない|設定の中身を出していて、「保存」が押せる)")
+def _(w, want):
+    # アプリが、描かれた画面の種類と、「保存」が押せるかを、変わるたびに1行書く（App.swift の settingsTest）。最後の行がいまの画面
+    got = [x for x in w.mac_output().splitlines() if x.startswith("settings: ")]
+    line = "settings: failed savable=false" if want.startswith("読み込めなかった") else "settings: ready savable=true"
+    assert got and got[-1] == line, "「%s」のはずが、設定画面の記録は %r でした" % (line, got)
+
+
 @step(r"保存された返信と投稿の文面は、どちらも (\d+) 行のまま")
 def _(w, n):
     # アプリが、裏側から届いた保存後の定義の文面の行数を1行に書く（App.swift の selfTest）
     got = [x for x in w.mac_output().splitlines() if x.startswith("saved-lines:")]
     assert got == ["saved-lines: %s %s" % (n, n)], "保存された文面の行数の記録は %r でした" % got
+
+
+def saved_kinds(w):
+    # アプリが、裏側から届いた保存後の定義の種類を1行に書く（App.swift の selfTest）
+    got = [x for x in w.mac_output().splitlines() if x.startswith("saved-kinds:")]
+    assert len(got) == 1, "保存された種類の記録は %r でした" % got
+    return got[0].split()[1:]
+
+
+@step(r"保存された定義の種類は、何も選んでいない状態")
+def _(w):
+    assert saved_kinds(w) == [], "保存された種類: %r" % saved_kinds(w)
+
+
+@step(r"保存された定義の種類は((?:「[^」]+」)+)")
+def _(w, labels):
+    keys = {v: k for k, v in wf.EVENTS["slack.message"][1].items()}
+    want = [keys[x] for x in re.findall(r"「([^」]+)」", labels)]
+    assert saved_kinds(w) == want, "保存された種類は %r、期待は %r" % (saved_kinds(w), want)
+
+
+def saved_line(w, name):
+    # アプリが、裏側から届いた保存後の定義を1行に書く（App.swift の switchTest）
+    got = [x for x in w.mac_output().splitlines() if x.startswith(name + ":")]
+    assert len(got) == 1, "「%s」の記録は %r でした" % (name, got)
+    return got[0].split()[1:]
+
+
+@step(r"保存された定義のきっかけは「([^」]+)」")
+def _(w, label):
+    got = saved_line(w, "saved-event")
+    assert [wf.EVENTS[x][0] for x in got] == [label], "保存されたきっかけは %r でした" % got
+
+
+@step(r"保存された定義の場所は(?:、何も選んでいない状態|「([^」]+)」)")
+def _(w, place):
+    got = saved_line(w, "saved-places")
+    assert got == ([place] if place else []), "保存された場所は %r でした" % got
+
+
+@step(r"保存された定義に、「([^」]+)」で選べない種類はない")
+def _(w, label):
+    kinds = next(k for name, k in wf.EVENTS.values() if name == label)
+    assert not set(saved_kinds(w)) - set(kinds), "保存された種類は %r でした" % saved_kinds(w)
+
+
+@step(r"「すべて」が対象になったことが、保存の前に画面に出ている")
+def _(w):
+    assert saved_line(w, "widened-shown") == ["true"], "画面に出ていません。アプリの報告: %s" % w.mac_result
+
+
+def mac_line(w, name):
+    """アプリが標準エラーに書いた「名前: 値」の行の値。空白も確かめるので、値は削らずに返す。"""
+    got = [x[len(name) + 2:] for x in w.mac_output().split("\n") if x.startswith(name + ": ")]
+    assert len(got) == 1, "「%s」の記録は %r でした" % (name, got)
+    return got[0]
+
+
+@step(r"戻ったときの「この言葉を含むときだけ」は「(.*)」")
+def _(w, text):
+    got = mac_line(w, "words-back")
+    assert got == text, "戻ったときの入力は「%s」でした" % got
+
+
+@step(r"保存された定義の含む言葉は((?:「[^」]+」)+)")
+def _(w, words):
+    got = mac_line(w, "saved-words").split("|")
+    assert got == re.findall(r"「([^」]+)」", words), "保存された含む言葉は %r でした" % got
+
+
+@step(r"入力欄の文字は「(.+)」で、カーソルは先頭から (\d+) 文字目の後ろ")
+def _(w, text, at):
+    got = mac_line(w, "words-typed").split("|", 1)
+    assert got == [at, text], "カーソルの位置と入力欄の文字は %r でした" % got
+
+
+@step(r"編集画面が開いていて、場所の選択肢はなく、設定の案内が出ている")
+def _(w):
+    got = w.mac_editor()
+    assert (got.get("places"), got.get("hint")) == ("0", "true"), "アプリの報告: %s" % w.mac_result
 
 
 @step(r"表示は (\d+) 秒ほどで隠れている")
@@ -978,6 +1168,66 @@ def _(w):
     raise AssertionError("保存が失敗しませんでした")
 
 
+def overlap(w, commands):
+    """画面からの命令を、本物の入口（Host.loop）に続けて流す。最初の書き込みは、次の書き込みが追いつくまで（最長 0.5 秒）待たせる。"""
+    second, count, guard, real = threading.Event(), [], threading.Lock(), os.fsync
+
+    def slow(fd):
+        real(fd)
+        with guard:
+            count.append(fd)
+            first = len(count) == 1
+        if first:
+            second.wait(0.5)
+        else:
+            second.set()
+    start = len(w.host.out.getvalue())
+    lines = [json.dumps({"id": 1000 + n, "op": op, "args": args}) + "\n" for n, (op, args) in enumerate(commands)]
+    with mock.patch.object(config.os, "fsync", slow):
+        w.host.loop(lines)
+        end = time.time() + 20
+        while time.time() < end:
+            got = [json.loads(x) for x in w.host.out.getvalue()[start:].splitlines()]
+            w.replies = [x for x in got if (x.get("id") or 0) >= 1000]
+            if len(w.replies) == len(commands):
+                return
+            time.sleep(0.01)
+    raise AssertionError("返事は %d 件中 %d 件でした" % (len(commands), len(w.replies)))
+
+
+@step(r"チャンネルを「(.+)」「(.+)」「(.+)」に変える設定の保存が、続けて届いて重なる")
+def _(w, *labels):
+    forms = []
+    for label in labels:
+        f = form(w)
+        # 長さも変える。短いほうが長いほうの上に重なると、後ろに余りが残って読めなくなる
+        f["slack"]["channels"] = [{"key": CHANNEL, "value": label}]
+        f["about_me"] = label * (4000 // (len(forms) * 10 + 1))
+        forms.append(f)
+    w.forms = dict(zip(labels, forms))
+    overlap(w, [("config_save", {"config": f, "secrets": {}}) for f in forms])
+
+
+def flow_id(w, name):
+    return next(x["id"] for x in w.host.app.flows if x["name"] == name)
+
+
+@step(r"ワークフロー「([^」]+)」と「([^」]+)」を停止にする操作が、続けて届いて重なる")
+def _(w, *names):
+    overlap(w, [("wf_toggle", {"id": flow_id(w, n), "on": False}) for n in names])
+
+
+@step(r"ワークフロー「([^」]+)」を、停止、再開、停止と続けて押し、保存が重なる")
+def _(w, name):
+    overlap(w, [("wf_toggle", {"id": flow_id(w, name), "on": on}) for on in (False, True, False)])
+
+
+@step(r"保存先に、書きかけのまま残った「([^」]+)」と「([^」]+)」がある")
+def _(w, *names):
+    for name in names:
+        put(w, name, '{"slack": {"chan')
+
+
 @step(r"見本で試してから、ふつうに起動し直す")
 def _(w):
     demo_host = launch(w, demo_mode=True)
@@ -987,6 +1237,17 @@ def _(w):
         pass  # 見本では保存を断る
     demo_host.do("wf_toggle", {"id": demo_host.app.flows[0]["id"], "on": False})
     launch(w)
+
+
+@step(r"見本で設定画面を開いてチャンネルをすべて外し、ふつうに起動し直してから、その画面の中身を保存する")
+def _(w):
+    # 見本のチャンネルの ID（C1 など）は形の検査で断られる。それに頼らずに断ることを見るため、外しておく
+    got = launch(w, demo_mode=True).do("config_get", {})
+    got["config"]["slack"]["channels"] = []
+    launch(w)
+    # 画面（SaveArgs）と同じく、読んだときの返事にあった印を、そのまま付けて返す
+    w.answer = ask(w, "config_save", {"config": got["config"], "secrets": {}, "demo": got.get("demo")})
+    stand_in(w)
 
 
 def channels(w):
@@ -1002,6 +1263,32 @@ def _(w, label):
 @step(r"受け取るチャンネルに「(.+)」はない")
 def _(w, label):
     assert label not in channels(w), "受け取るチャンネルは %r でした" % channels(w)
+
+
+@step(r"重なった保存は、どれも失敗していない")
+def _(w):
+    bad = [x for x in w.replies if not x["ok"]]
+    assert not bad, "失敗した返事は %r でした" % bad
+
+
+@step(r"設定のファイルの中身は、チャンネル「(.+)」にした保存と完全に同じ")
+def _(w, label):
+    with open(config.path(), encoding="utf-8") as f:
+        got = f.read()
+    want = {k: v for k, v in host.from_form(w.forms[label]).items() if not k.startswith("_")}
+    assert got == json.dumps(want, ensure_ascii=False, indent=2), "ファイルの中身が違います（%d 字、始まりは %r）" % (len(got), got[:80])
+
+
+@step(r"ワークフロー「([^」]+)」は停止になっている")
+def _(w, name):
+    got = [x["enabled"] for x in w.host.app.flows if x["name"] == name]
+    assert got == [False], "「%s」の有効の印は %r でした" % (name, got)
+
+
+@step(r"保存先に、書きかけのファイルはない")
+def _(w):
+    left = [x for x in os.listdir(config.data_dir()) if x.endswith(".tmp")]
+    assert not left, "残っているのは %r でした" % left
 
 
 @step(r"1日の費用の上限は (\d+) ドル")

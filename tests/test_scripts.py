@@ -17,6 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.join(HERE, "..", "scripts")
 sys.path.insert(0, SCRIPTS)
 
+import automerge  # noqa: E402
 import docdata  # noqa: E402
 import pr_screens  # noqa: E402
 from closing_issues import closing_issues  # noqa: E402
@@ -53,6 +54,22 @@ class ClosingIssuesTest(unittest.TestCase):
 
     def test_ほかの単語の一部や_言葉のない番号は拾わない(self):
         self.assertEqual(closing_issues("encloses #3\nprefix #4\nunresolved #5\nCloses #6, #7"), [6])
+
+    def test_言葉と番号の間は_同じ行の空白だけを許す(self):
+        self.assertEqual(closing_issues("Closes#3\nFixes:#4\nResolves \t #5"), [5])
+        self.assertEqual(closing_issues("Closes\n#3\n\nFixes:\r\n#4\n\nResolves \n #5"), [])
+
+    def test_ハイフンやアンダースコアに続く言葉は拾わない(self):
+        self.assertEqual(closing_issues("auto-closes #3\npre-fix #4"), [])
+        self.assertEqual(closing_issues("_Closes #3 の例_\nauto_fix #4"), [])
+
+    def test_桁の多すぎる番号は_落ちずに無視して_ほかは拾う(self):
+        # Python は 4300 桁を超える数字を整数にできず、例外で落ちる。落ちると、同じ本文のほかの Issue も閉じられない
+        for digits in ["9" * 11, "9" * 5000]:
+            with self.subTest(digits=len(digits)):
+                self.assertEqual(closing_issues("Closes #%s\nCloses #14" % digits), [14])
+        self.assertEqual(closing_issues("Closes #" + "9" * 10), [9999999999])
+        self.assertEqual(closing_issues("Closes #0014\nFixes #%s3\nResolves #%s" % ("0" * 5000, "0" * 5000)), [14, 3])
 
     def test_よそのリポジトリの指定や_番号に続く文字があるものは拾わない(self):
         self.assertEqual(closing_issues("Closes someone/else#9\nFixes #10abc\nCloses #0"), [])
@@ -155,6 +172,24 @@ class ClosingIssuesTest(unittest.TestCase):
                 code = "import sys; sys.path.insert(0, %r); import closing_issues as c; c.closing_issues(sys.stdin.read())"
                 subprocess.run([sys.executable, "-c", code % SCRIPTS], input=body.encode(), check=True, timeout=20)
 
+    def test_打ち消した円記号のあとのバッククォートは_インラインコードを始める(self):
+        self.assertEqual(closing_issues("\\\\`Fixes #6` と Closes #14"), [14])
+
+    def test_対にならないバッククォートの影響は_次の項目や見出しやコードブロックの後ろに及ばない(self):
+        for body in [
+            "- 片方だけの ` がある\n- `Fixes #6` は例\n- Closes #14\n",
+            "片方だけの ` がある\n## `Fixes #6` の例\nCloses #14\n",
+            "片方だけの ` がある\n```\nx\n```\n`Fixes #6` は例。Closes #14\n",
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual(closing_issues(body), [14])
+
+    def test_コードを除いた前後の文字をつなげて_言葉にしない(self):
+        self.assertEqual(closing_issues("Clo`x`ses #6\nFixes `x`#7\nCloses #14"), [14])
+
+    def test_タブの字下げは_4文字と数える(self):
+        self.assertEqual(closing_issues("```\n\t```\nCloses #6\n```\nResolves #8\n"), [8])
+
     def test_改行が_CRLF_でも_コードの書式の中は拾わない(self):
         body = "Closes #14\r\n\r\n```\r\nCloses #6\r\n```\r\n`Fixes #7` と Resolves #8\r\n"
         self.assertEqual(closing_issues(body), [14, 8])
@@ -183,6 +218,10 @@ class ClosingIssuesTest(unittest.TestCase):
         )
         self.assertEqual(done.stdout.decode().split(), ["14", "3"])
         self.assertEqual(done.stderr, b"")
+
+    def test_コマンドとして_UTF_8_でないバイトがあっても_落ちずに拾う(self):
+        done = subprocess.run([sys.executable, os.path.join(SCRIPTS, "closing_issues.py")], input=b"\xff\xe3\x81 Closes #14\n", stdout=subprocess.PIPE, check=True)
+        self.assertEqual(done.stdout.split(), [b"14"])
 
 
 def _tree(logs=None, **files):
@@ -1000,70 +1039,245 @@ class CleanScreensTest(unittest.TestCase):
 
 
 class AutomergeStepsTest(unittest.TestCase):
-    """自動マージのシェルを、代役の gh で実際に動かす。"""
+    """自動マージの「マージする」と「Issue を閉じる」の手順を、ci.yml から取り出し、代役の gh で端から端まで動かす。"""
 
+    # 状態（PR と Issue）をファイルに持ち、呼ばれた順に覚える。fail に種類ごとの失敗を並べると、呼ばれるたびに先頭から1つずつ使う（空なら成功）
     GH = r'''#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
-log = os.environ["FAKE_LOG"]
-with open(log, "a") as f:
-    f.write(json.dumps(args) + "\n")
-with open(log) as f:
-    merged = '"merge"' in f.read()
+where = os.environ["FAKE_STATE"]
+with open(where, encoding="utf-8") as f:
+    state = json.load(f)
+path = ([a for a in args if a.startswith("repos/")] or [""])[0]
+number = path.split("/")[4] if path.count("/") >= 4 else ""
 if args[:2] == ["pr", "merge"]:
-    sys.exit(int(os.environ["FAKE_MERGE_EXIT"]))
-path = [a for a in args if a.startswith("repos/")][0]
-if "-X" in args:
-    sys.exit(0)
-if path.endswith("/pulls/9"):
-    print("Closes #5" if ".body" in args[-1] else json.dumps(merged and os.environ["FAKE_MERGED"] == "1"))
-elif path.endswith("/issues/5"):
-    print("open")
+    kind = "merge"
+elif path.endswith("/comments"):
+    kind = "comment"
+elif "/issues/" in path:
+    kind = "close" if "PATCH" in args else "issue"
+else:
+    kind = "pr"
+state["calls"].append([kind, number, args])
+error = (state["fail"].get(kind) or [""]).pop(0)
+out = ""
+if kind == "merge" and error in ("", "merged"):
+    state["pr"]["merged"] = True
+elif kind == "merge" and error == "nothing":
+    error = ""
+elif kind == "pr":
+    out = json.dumps(state["pr"])
+elif kind == "issue" and number not in state["issues"]:
+    error = error or "gh: Not Found (HTTP 404)"
+elif kind == "issue":
+    out = json.dumps(dict(state["issues"][number], number=int(number)))
+elif kind == "close" and error in ("", "closed"):
+    state["issues"][number]["state"] = "closed"
+with open(where, "w", encoding="utf-8") as f:
+    json.dump(state, f)
+if error:
+    sys.exit(error)
+print(out)
 '''
+    SERVER_ERROR = "gh: Server Error (HTTP 502)"
+    HEAD = "c" * 40
 
-    def run_steps(self, merge_exit, merged):
+    def steps(self):
+        """自動マージのジョブから、マージする手順と、Issue を閉じる手順の (env, シェル) を取り出す。"""
         with open(os.path.join(HERE, "..", ".github", "workflows", "ci.yml"), encoding="utf-8") as f:
-            text = f.read()
-        runs = [x for x in CiWorkflowTest.scripts(text) if "gh pr merge" in x or "closing_issues.py" in x]
-        self.assertEqual(len(runs), 2)
+            job = f.read().split("\n  automerge:\n")[1].split("\n  screens-clean:\n")[0]
+        found = []
+        for step in re.split(r"^      - ", job, flags=re.M)[1:]:
+            runs = CiWorkflowTest.scripts("      - " + step)
+            if runs and re.search(r"automerge\.py", runs[0]):
+                self.assertNotRegex(step, r"(?m)^        (if|continue-on-error):")  # 黙って飛ばされる・見逃される道を作らない
+                env = re.findall(r"^          (\w+): (.*)$", step.split("\n        env:\n")[1], re.M)
+                name = re.search(r"^        id: (\S+)$", step, re.M)
+                found.append((name.group(1) if name else "", dict(env), runs[0]))
+        self.assertEqual(len(found), 2)
+        return found
+
+    def run_steps(self, state, output=None):
+        """2つの手順を順に動かす。(それぞれの終了コード, 表示, 動かしたあとの状態) を返す。output は、前の手順の出力を差し替えるとき。"""
+        state = dict({"pr": {"number": 9, "merged": False, "body": "Closes #5"}, "issues": {"5": {"state": "open"}}, "fail": {}, "calls": []}, **state)
         with tempfile.TemporaryDirectory() as tmp:
-            for name, body in [("gh", self.GH), ("git", "#!/bin/sh\necho abc\n"), ("sleep", "#!/bin/sh\n")]:
+            # sitecustomize は、Python が始まるときに読む。やり直しの待ちを、本物のスクリプトを変えずに飛ばす
+            for name, body in [("gh", self.GH), ("git", "#!/bin/sh\necho %s\n" % self.HEAD), ("sleep", "#!/bin/sh\n"),
+                               ("sitecustomize.py", "import time\ntime.sleep = lambda seconds: None\n")]:
                 with open(os.path.join(tmp, name), "w", encoding="utf-8") as f:
                     f.write(body)
                 os.chmod(os.path.join(tmp, name), 0o755)
             os.symlink(os.path.abspath(os.path.join(HERE, "..")), os.path.join(tmp, "src"))
-            log = os.path.join(tmp, "log")
-            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], FAKE_LOG=log, FAKE_MERGE_EXIT=str(merge_exit),
-                       FAKE_MERGED="1" if merged else "0", PR="https://example.com/pull/9", NUMBER="9")
-            codes = []
-            for script in runs:
-                script = script.replace("${{ github.repository }}", "someone/app")
-                self.assertNotIn("${{", script)
-                done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            where = os.path.join(tmp, "state.json")
+            with open(where, "w", encoding="utf-8") as f:
+                json.dump(state, f)
+            values = {"github.token": "t", "github.repository": "someone/app", "github.event.pull_request.number": "9"}
+
+            def fill(text):
+                return re.sub(r"\$\{\{ (.*?) \}\}", lambda m: values[m.group(1)], text)
+
+            codes, shown = [], ""
+            for i, (name, env, script) in enumerate(self.steps()):
+                outputs = os.path.join(tmp, "output-%d" % i)
+                open(outputs, "w").close()
+                env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], PYTHONPATH=tmp, PYTHONIOENCODING="utf-8", FAKE_STATE=where,
+                           GITHUB_REPOSITORY="someone/app", GITHUB_OUTPUT=outputs, **{k: fill(v) for k, v in env.items()})
+                done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", fill(script)], cwd=tmp, env=env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 codes.append(done.returncode)
+                shown += done.stdout.decode("utf-8")
                 if done.returncode:
                     break
-            with open(log, encoding="utf-8") as f:
-                return codes, [json.loads(x) for x in f]
+                with open(outputs, encoding="utf-8") as f:
+                    got = dict(line.rstrip("\n").split("=", 1) for line in f)
+                values["steps.%s.outputs.merged" % name] = got.get("merged", "") if output is None else output
+            with open(where, encoding="utf-8") as f:
+                return codes, shown, json.load(f)
+
+    @staticmethod
+    def kinds(state, *names):
+        return [kind for kind, _, _ in state["calls"] if kind in names]
+
+    def test_この実行でマージしたら_Issue_を閉じてから_コメントを書く(self):
+        codes, shown, state = self.run_steps({})
+        self.assertEqual(codes, [0, 0], shown)
+        self.assertEqual(state["issues"]["5"]["state"], "closed")
+        self.assertEqual(self.kinds(state, "merge", "close", "comment"), ["merge", "close", "comment"])
+        merge = [args for kind, _, args in state["calls"] if kind == "merge"][0]
+        self.assertIn("--squash", merge)
+        self.assertIn("--delete-branch", merge)
+        # マージするのは、CI が確かめたコミットに限る
+        self.assertEqual(merge[merge.index("--match-head-commit") + 1], self.HEAD)
+        self.assertIn("https://github.com/someone/app/pull/9", merge)
+        close, comment = [args for kind, _, args in state["calls"] if kind in ("close", "comment")]
+        self.assertIn("state_reason=completed", close)
+        self.assertIn("body=#9 のマージで閉じました", comment)
 
     def test_ブランチを_GitHub_が先に消していても_マージのあとの手順が失敗しない(self):
         # リポジトリの設定「Automatically delete head branches」がオンだと、--delete-branch より先に消えることがある。
         # gh はそれを成功として扱うが、もしブランチの片づけだけで失敗しても、マージ済みなら先へ進む
-        for merge_exit in [0, 1]:
-            with self.subTest(merge_exit=merge_exit):
-                codes, calls = self.run_steps(merge_exit, merged=True)
-                self.assertEqual(codes, [0, 0])
-                merges = [x for x in calls if x[:2] == ["pr", "merge"]]
-                self.assertEqual(len(merges), 1)  # マージ済みの PR を、もう一度マージしようとしない
-                self.assertIn("--match-head-commit", merges[0])
-                self.assertIn("--delete-branch", merges[0])
-                self.assertTrue([x for x in calls if "PATCH" in x and "repos/someone/app/issues/5" in x])
+        codes, shown, state = self.run_steps({"fail": {"merge": ["merged"]}})
+        self.assertEqual(codes, [0, 0], shown)
+        self.assertEqual(self.kinds(state, "merge"), ["merge"])  # マージ済みの PR を、もう一度マージしようとしない
+        self.assertEqual(state["issues"]["5"]["state"], "closed")
+
+    def test_マージの1回目が失敗しても_やり直して_Issue_を閉じる(self):
+        codes, shown, state = self.run_steps({"fail": {"merge": ["Base branch was modified"]}})
+        self.assertEqual(codes, [0, 0], shown)
+        self.assertEqual(self.kinds(state, "merge"), ["merge", "merge"])
+        self.assertEqual(state["issues"]["5"]["state"], "closed")
 
     def test_マージできていなければ_失敗にして_Issue_は閉じない(self):
-        codes, calls = self.run_steps(1, merged=False)
+        codes, shown, state = self.run_steps({"fail": {"merge": ["not mergeable"] * 9}})
         self.assertEqual(codes, [1])
-        self.assertEqual(len([x for x in calls if x[:2] == ["pr", "merge"]]), 6)
-        self.assertFalse([x for x in calls if "PATCH" in x])
+        self.assertIn("::error::", shown)
+        self.assertEqual(self.kinds(state, "merge", "close", "comment"), ["merge"] * 6)
+
+    def test_マージ済みの_PR_で動かし直しても_開き直した_Issue_に触らない(self):
+        codes, shown, state = self.run_steps({"pr": {"number": 9, "merged": True, "body": "Closes #5"}})
+        self.assertEqual(codes, [0, 0], shown)
+        self.assertEqual(self.kinds(state, "merge", "close", "comment"), [])
+        self.assertEqual(state["issues"]["5"]["state"], "open")
+        self.assertIn("::warning::", shown)  # 前の実行が途中で止まっていたときに、閉じ残しに気づけるようにする
+
+    def test_マージする前の状態を読めなければ_マージも_Issue_を閉じることもしない(self):
+        # 読めないままマージすると、この実行がマージしたのかを決められない
+        codes, shown, state = self.run_steps({"fail": {"pr": [self.SERVER_ERROR] * 99}})
+        self.assertEqual(codes, [1])
+        self.assertIn("::error::", shown)
+        self.assertEqual(self.kinds(state, "merge", "close", "comment"), [])
+
+    def test_閉じられなければ_コメントを残さず_失敗にする(self):
+        codes, shown, state = self.run_steps({"fail": {"close": [self.SERVER_ERROR] * 99}})
+        self.assertEqual(codes, [0, 1])
+        self.assertIn("::error::#5 ", shown)
+        self.assertEqual(self.kinds(state, "comment"), [])
+
+    def test_閉じる操作の応答だけが失敗でも_閉じていればコメントを書いて成功にする(self):
+        codes, shown, state = self.run_steps({"fail": {"close": ["closed"]}})
+        self.assertEqual(codes, [0, 0], shown)
+        self.assertEqual(self.kinds(state, "close", "comment"), ["close", "comment"])
+
+    def test_閉じる操作と_Issue_の読み取りが一時的に失敗しても_やり直して閉じる(self):
+        codes, shown, state = self.run_steps({"fail": {"issue": [self.SERVER_ERROR], "close": [self.SERVER_ERROR]}})
+        self.assertEqual(codes, [0, 0], shown)
+        self.assertEqual(self.kinds(state, "close", "comment"), ["close", "close", "comment"])
+        self.assertEqual(state["issues"]["5"]["state"], "closed")
+
+    def test_コメントだけが書けなければ_警告にして_やり直さない(self):
+        # Issue は閉じているので失敗にはしない。届いていることもあるので、やり直すと同じコメントが並ぶ
+        codes, shown, state = self.run_steps({"fail": {"comment": [self.SERVER_ERROR]}})
+        self.assertEqual(codes, [0, 0], shown)
+        self.assertIn("::warning::#5 ", shown)
+        self.assertEqual(self.kinds(state, "close", "comment"), ["close", "comment"])
+
+    def test_1つを閉じられなくても_残りの_Issue_は閉じる(self):
+        issues = {"5": {"state": "open"}, "6": {"state": "open"}}
+        for kind in ["issue", "close"]:
+            with self.subTest(kind=kind):
+                codes, shown, state = self.run_steps({"pr": {"number": 9, "merged": False, "body": "Closes #5\nCloses #6"}, "issues": issues,
+                                                      "fail": {kind: [self.SERVER_ERROR] * automerge.READS}})
+                self.assertEqual(codes, [0, 1])
+                self.assertIn("::error::#5 ", shown)
+                self.assertEqual([x["state"] for x in state["issues"].values()], ["open", "closed"])
+
+    def test_ない番号と_PR_と_閉じている_Issue_には触らず_ほかは閉じる(self):
+        issues = {"6": {"state": "open", "pull_request": {}}, "7": {"state": "closed"}, "8": {"state": "open"}}
+        for gone in ["gh: Not Found (HTTP 404)", "gh: This issue was deleted (HTTP 410)"]:
+            with self.subTest(gone=gone):
+                body = "Closes #5\nCloses #6\nCloses #7\nCloses #8"
+                codes, shown, state = self.run_steps({"pr": {"number": 9, "merged": False, "body": body}, "issues": issues, "fail": {"issue": [gone]}})
+                self.assertEqual(codes, [0, 0], shown)
+                self.assertEqual([(kind, n) for kind, n, _ in state["calls"] if kind in ("close", "comment")], [("close", "8"), ("comment", "8")])
+                self.assertEqual(self.kinds(state, "issue"), ["issue"] * 4)  # ないと分かった番号は、読み直さない
+
+    def test_本文がなければ_何も閉じずに成功にする(self):
+        codes, shown, state = self.run_steps({"pr": {"number": 9, "merged": False, "body": None}})
+        self.assertEqual(codes, [0, 0], shown)
+        self.assertEqual(self.kinds(state, "issue", "close"), [])
+
+    def test_コミットが_40桁でなければ_何も呼ばずに止まる(self):
+        # 空のまま渡ると、どのコミットでもマージしてしまうおそれがある
+        for head in ["", "main", "c" * 39]:
+            with self.subTest(head=head), mock.patch.object(automerge, "merge") as merge, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(automerge.main(["--repo", "someone/app", "--number", "9", "--merge", head]), 1)
+                merge.assert_not_called()
+
+    def test_応答が_PR_の形でなければ_マージも閉じることもしない(self):
+        for out in ["", "[]", "{}", '{"number": 9}', '{"number": 9, "merged": "true", "body": ""}', '{"number": 8, "merged": true, "body": "Closes #5"}']:
+            for name, args in [("merge", (self.HEAD,)), ("close", ("true",))]:
+                with self.subTest(out=out, name=name), contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as shown:
+                    calls = []
+                    gh = lambda a, calls=calls, out=out: (calls.append(a), (0, out, ""))[1]
+                    self.assertEqual(getattr(automerge, name)("someone/app", 9, *args, gh=gh, wait=lambda seconds: None), 1)
+                    self.assertEqual({tuple(x) for x in calls}, {("api", "repos/someone/app/pulls/9")})
+                    self.assertEqual(shown.getvalue(), "")
+
+    def test_マージ済みの確認が一時的に失敗しても_やり直して閉じる(self):
+        # 1回目はマージの前の確認、2回目からがマージのあとの確認
+        codes, shown, state = self.run_steps({"fail": {"pr": ["", self.SERVER_ERROR, self.SERVER_ERROR]}})
+        self.assertEqual(codes, [0, 0], shown)
+        self.assertEqual(state["issues"]["5"]["state"], "closed")
+
+    def test_マージ済みを最後まで確かめられなければ_閉じずに_理由を出して失敗にする(self):
+        codes, shown, state = self.run_steps({"fail": {"pr": [""] + [self.SERVER_ERROR] * 99}})
+        self.assertEqual(codes, [0, 1])
+        self.assertRegex(shown, r"::error::.*HTTP 502")
+        self.assertEqual(self.kinds(state, "close", "comment"), [])
+
+    def test_マージが成功と返っても_マージ済みになっていなければ_閉じない(self):
+        codes, shown, state = self.run_steps({"fail": {"merge": ["nothing"]}})
+        self.assertEqual(codes, [0, 1])
+        self.assertIn("::error::", shown)
+        self.assertEqual(self.kinds(state, "close", "comment"), [])
+
+    def test_マージしたかどうかが前の手順から届かなければ_黙って飛ばさず失敗にする(self):
+        for output in ["", "True", "yes"]:
+            with self.subTest(output=output):
+                codes, shown, state = self.run_steps({}, output=output)
+                self.assertEqual(codes, [0, 1])
+                self.assertIn("::error::", shown)
+                self.assertEqual(self.kinds(state, "close", "comment"), [])
 
 
 def _load_sync_docs():

@@ -23,11 +23,15 @@ done
 
 # 編集画面（見本データのワークフローを開いた状態で起動する。開くだけで、保存も削除もしない）。
 # アプリが「editor: ok ID …」を書くのは、編集画面が実際に出たあと。待つだけにせず、その行で確かめる。
-#   名前:ワークフローのID:選んでおく場所（なければ空）
-for shot in "editor-slack-places:t-slack-mention:C1" "editor-slack-reply:t-slack-canned:"; do
-  IFS=: read -r name id place <<<"$shot"
+#   名前:ワークフローのID:選んでおく場所（なければ空）:場所の選択肢をなくすなら none:開いたあとに選ぶ別のきっかけ（なければ空）
+#   editor-github-kinds は種類の多いきっかけ（ボタンが1行に収まるか）、editor-no-places は設定に受け取る場所が1つもないときの案内、
+#   editor-switched はきっかけを切り替えて場所の選択が外れたときの表示
+for shot in "editor-slack-places:t-slack-mention:C1:" "editor-slack-reply:t-slack-canned::" \
+            "editor-github-kinds:t-github-review::" "editor-no-places:t-slack-mention::none" \
+            "editor-switched:t-slack-mention:C1::github.notification"; do
+  IFS=: read -r name id place none switch <<<"$shot"
   log="build/screens/$name.log"
-  "$APP" --demo --edit "$id" ${place:+--edit-place "$place"} >"$log" 2>&1 &
+  "$APP" --demo --edit "$id" ${place:+--edit-place "$place"} ${none:+--edit-no-places} ${switch:+--edit-switch "$switch"} >"$log" 2>&1 &
   pid=$!
   for _ in $(seq 60); do  # 最長 60 秒。編集画面の行と、ウィンドウの行（起動の6秒後）の両方を待つ
     kill -0 "$pid" 2>/dev/null || break
@@ -42,6 +46,12 @@ for shot in "editor-slack-places:t-slack-mention:C1" "editor-slack-reply:t-slack
   fi
   if ! grep -q "^editor: ok $id .*unchanged=true" "$log"; then
     echo "NG: $name で編集画面が開いていないか、ワークフローが変わりました"; cat "$log"; status=1
+  fi
+  if [ -n "$none" ] && ! grep -q "^editor: ok $id places=0 .*hint=true" "$log"; then
+    echo "NG: $name で、場所の選択肢が残っているか、設定の案内が出ていません"; cat "$log"; status=1
+  fi
+  if [ -n "$switch" ] && ! grep -q "^editor: ok $id .*chosen=0 .*widened=true" "$log"; then
+    echo "NG: $name で、前の場所が残っているか、「すべて」になったことが出ていません"; cat "$log"; status=1
   fi
   grep "^editor: " "$log" || true
   osascript -e 'tell application "System Events" to set frontmost of (first process whose unix id is '"$pid"') to true' 2>/dev/null || true
@@ -70,6 +80,27 @@ if ! kill -0 "$pid" 2>/dev/null; then
 else
   if ! grep -q "^secret-shown: slack" "$log" || grep -q "^selftest: " "$log"; then
     echo "NG: $name でトークンが表示されていません"; cat "$log"; status=1
+  fi
+  osascript -e 'tell application "System Events" to set frontmost of (first process whose unix id is '"$pid"') to true' 2>/dev/null || true
+  sleep 1
+  screencapture -x "build/screens/$name.png" 2>/dev/null || echo "（$name は撮れませんでした）"
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+fi
+
+# 設定を読み込めなかったときの設定画面（自己テスト settings-load-failure が、見本の裏側を止めてから読み直させ、そのまま終える）
+name=settings-load-failed; log="build/screens/$name.log"
+"$APP" --demo --page settings --selftest settings-load-failure >"$log" 2>&1 &
+pid=$!
+for _ in $(seq 60); do
+  kill -0 "$pid" 2>/dev/null || break
+  grep -q "^selftest: " "$log" && grep -q "^windows: " "$log" && break
+  sleep 1
+done
+if ! kill -0 "$pid" 2>/dev/null; then
+  echo "NG: $name の画面で終了しました"; tail -20 "$log"; status=1
+else
+  if ! grep -q "^selftest: ok settings-load-failure" "$log"; then
+    echo "NG: $name で、読み込めなかったことが出ていません"; cat "$log"; status=1
   fi
   osascript -e 'tell application "System Events" to set frontmost of (first process whose unix id is '"$pid"') to true' 2>/dev/null || true
   sleep 1
