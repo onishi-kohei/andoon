@@ -143,6 +143,94 @@ class WorkflowRunTest(Base):
         self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("waiting", []))
         self.assertIn("時間がたった", self.runs()[0]["note"])
 
+    def later(self, minutes):
+        """時計だけを進める（本当には待たない）。"""
+        real = time.time
+        clock = mock.patch("time.time", lambda: real() + minutes * 60)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def morning(self, a):
+        a.c.update(workdays=list(range(7)), _start=0, _end=24 * 60)
+
+    NIGHT = {"work_hours": ["00:00", "00:01"], "workdays": []}
+
+    def test_event_that_waited_too_long_never_writes_automatically(self):
+        # 受け付けたときは新しくても、実行するときに30分を超えていれば確認待ち（安全の約束 5）
+        a = self.app([flow([step("reply", text="x", confirm=False)])], **self.NIGHT)
+        a.take([item()], [])
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.runs()[0]["late"]), ("queued", 0))
+        self.later(31)
+        self.morning(a)
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("waiting", []))
+        self.assertIn("時間がたった", self.runs()[0]["note"])
+        # 本人が確かめたあとは、その内容で実行できる
+        a.approve(self.runs()[0]["id"], "x")
+        self.assertEqual(self.slack.sent, [("reply", "x")])
+
+    def test_event_that_waited_a_little_still_writes_automatically(self):
+        a = self.app([flow([step("reply", text="x", confirm=False)])], **self.NIGHT)
+        a.take([item()], [])
+        self.later(29)
+        self.morning(a)
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("done", [("reply", "x")]))
+
+    def test_event_without_time_counts_from_when_it_was_found(self):
+        # 期限の出来事には起きた時刻がない。見つけた時刻から数える
+        a = self.app([flow([step("slack_post", channel="C1", text="期限です", confirm=False)], event="jira.due")], **self.NIGHT)
+        due = item(uid="jira-due:PAY-1", source="jira", kind="jira.due", tags=("soon",), place_id="PAY", place="PAY")
+        due["at"] = None
+        a.take([due], [])
+        self.later(31)
+        self.morning(a)
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("waiting", []))
+
+    def test_event_without_time_found_in_work_hours_writes_automatically(self):
+        a = self.app([flow([step("slack_post", channel="C1", text="期限です", confirm=False)], event="jira.due")])
+        due = item(uid="jira-due:PAY-1", source="jira", kind="jira.due", tags=("soon",), place_id="PAY", place="PAY")
+        due["at"] = None
+        a.take([due], [])
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("done", [("C1", "期限です")]))
+
+    def post_at_nine(self, **conf):
+        a = self.app([flow([step("slack_post", channel="C1", text="朝です", confirm=False)], event="schedule", time="09:00")], **conf)
+        a.at = {"watch": 9e9, "sweep": 9e9}
+        return a
+
+    def test_schedule_started_late_still_writes_automatically(self):
+        # 定時を過ぎてから起動した日（スリープ明けなど）は、起動後にそのまま実行する。遅れて始まるのはふつうの使い方
+        a = self.post_at_nine()
+        a.tick(datetime(2026, 12, 24, 13, 0))
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("done", [("C1", "朝です")]))
+
+    def test_schedule_that_waited_too_long_in_the_queue_never_writes_automatically(self):
+        # 定時のきっかけには出来事がない。実行待ちに入った時刻から数える
+        a = self.post_at_nine()
+        a.tick(datetime(2026, 12, 24, 9, 0))
+        self.store.set("paused", True)
+        self.drain(a)
+        self.later(31)
+        self.store.set("paused", False)
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("waiting", []))
+
+    def test_retry_long_after_the_event_never_writes_automatically(self):
+        a = self.app([flow([step("claude", prompt="p"), step("reply", text="{{claude}}", confirm=False)])])
+        with mock.patch.object(self.eng, "ask", side_effect=BudgetError("今日の上限")):
+            a.take([item()], [])
+            self.drain(a)
+        self.assertEqual(self.runs()[0]["state"], "failed")
+        self.later(31)
+        a.decide(self.runs()[0]["id"], "retry")
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("waiting", []))
+
     def test_stop_if_unneeded(self):
         a = self.app([flow([step("claude", prompt="p", stop_if_unneeded=True), step("notify", title="x")])], FakeEngine(needed=False))
         a.take([item()], [])
@@ -726,6 +814,93 @@ class KeepSettingsTest(unittest.TestCase):
         self.assertIsNone(config.old_dir())
         h = self.start()
         self.assertEqual(h.do("config_get", {})["saved"]["slack"], False)
+
+    def show(self, h, name):
+        """画面と同じ道で表示を頼み、（返事, 裏側が画面へ書いた全部の行）を返す。"""
+        # 裏側が print したものは、本番では error.log に入る（標準出力を標準エラーに付け替えている）。ここで集めて、あとで探す
+        printed = io.StringIO()
+        with mock.patch.object(host.sys, "stdout", printed):
+            h.reply({"id": 7, "op": "secret_show", "args": {"name": name}})
+        self.printed = getattr(self, "printed", "") + printed.getvalue()
+        lines = h.out.getvalue().splitlines()
+        return json.loads(lines[-1]), "\n".join(lines)
+
+    def test_secret_show_reads_the_keychain_without_leaving_the_token_anywhere(self):
+        token = "xoxp-mejirushi-0123456789"
+        self.home()
+        h, err = self.start(), io.StringIO()
+        done = mock.Mock(returncode=0, stdout=token + "\n", stderr="")
+        with mock.patch.object(config.sys, "platform", "darwin"), mock.patch.object(config.sys, "stderr", err), \
+                mock.patch.object(config.subprocess, "run", return_value=done) as run:
+            r, wrote = self.show(h, "slack")
+            self.assertEqual((r["ok"], r["value"]), (True, token))
+            self.assertEqual(run.call_args[0][0][:2], ["/usr/bin/security", "find-generic-password"])
+            self.assertEqual(run.call_args[0][0][3:6], ["andoon", "-a", "slack"])
+            # 読めない（未登録ではない失敗）ときは、値のない文で断り、理由は error.log に残る
+            done.returncode, done.stdout, done.stderr = 36, "", "User interaction is not allowed."
+            r, _ = self.show(h, "slack")
+            self.assertEqual((r["ok"], "value" in r), (False, False))
+            self.assertIn("読めませんでした", r["error"])
+            self.assertIn("User interaction", err.getvalue())
+            # キーチェーンの呼び出しそのものが例外になっても、例外の中身（値が混ざりうる）を返事にも記録にも出さない
+            run.side_effect = config.subprocess.CalledProcessError(1, ["security"], output=token, stderr=token)
+            r, wrote = self.show(h, "slack")
+            self.assertEqual(r, {"id": 7, "ok": False, "error": "キーチェーンから読めませんでした（CalledProcessError）"})
+            run.side_effect = RuntimeError(token)
+            r, wrote = self.show(h, "slack")
+            self.assertEqual(r["error"], "キーチェーンから読めませんでした（RuntimeError）")
+        self.assertEqual(wrote.count(token), 1)  # はじめの、表示用の返事だけ
+        self.assertNotIn(token, err.getvalue())
+        self.assertNotIn(token, self.printed)
+        self.assertNotIn(token, json.dumps(h.app.state(), ensure_ascii=False))
+        self.assertNotIn(token, json.dumps(h.store.q("SELECT * FROM log"), ensure_ascii=False))
+        h.store.db.close()
+        for folder, _dirs, names in os.walk(os.environ["ANDOON_HOME"]):
+            for name in names:
+                with open(os.path.join(folder, name), "rb") as f:
+                    self.assertNotIn(token.encode(), f.read(), name)
+
+    def test_secret_show_takes_only_the_names_on_the_settings_screen(self):
+        self.home()
+        h = self.start()
+        with mock.patch.object(config, "secret", side_effect=AssertionError("読みに行ってはいけない")) as secret:
+            for name in ("", None, "SLACK", "slack ", "mimawari", "andoon", "../config.json", "slack -s mimawari",
+                         ["slack"], {"slack": 1}, 0, True):
+                r, _ = self.show(h, name)
+                self.assertEqual(r, {"id": 7, "ok": False, "error": "表示できるのは、設定画面にあるトークンだけです"}, name)
+            h.reply({"id": 7, "op": "secret_show"})  # 名前なし
+            self.assertFalse(json.loads(h.out.getvalue().splitlines()[-1])["ok"])
+            secret.assert_not_called()
+        with mock.patch.object(config, "secret", return_value="x" * 12) as secret:
+            for name in config.SECRETS:
+                self.assertEqual(self.show(h, name)[0]["value"], "x" * 12)
+            self.assertEqual([c[0] for c in secret.call_args_list], [(k,) for k in config.SECRETS])  # いまの名前（andoon）の分だけ
+        # 以前の名前（mimawari）の項目にしかない値は、見せない
+        with mock.patch.object(config, "secret", lambda name, service="andoon": "y" * 12 if service == "mimawari" else ""):
+            r, wrote = self.show(h, "slack")
+            self.assertEqual((r["ok"], "value" in r, "y" * 12 in wrote), (False, False, False))
+
+    def test_demo_shows_made_up_secrets_and_never_reads_the_keychain(self):
+        # 「読んだら例外」だけでは足りない（例外は返事の ok: false に変わり、未登録の項目では見分けがつかない）。呼び出しの回数で確かめる
+        with mock.patch.object(config, "secret", return_value="") as secret, \
+                mock.patch.object(config.sys, "platform", "darwin"), \
+                mock.patch.object(config.subprocess, "run", return_value=mock.Mock(returncode=44, stdout="", stderr="")) as run:
+            h = host.Host(io.StringIO(), demo_mode=True)
+            self.addCleanup(h.tmp.cleanup)
+            self.addCleanup(h.store.db.close)
+            saved = h.do("config_get", {})["saved"]
+            self.assertEqual(saved, {"slack": True, "slack_app": True, "atlassian": False, "github": True})
+            for name, on in saved.items():
+                r, _ = self.show(h, name)
+                self.assertEqual(r["ok"], on, name)
+                if on:
+                    # 作りものと分かる形で、本物の書き出し（xoxp- など）を持たない
+                    self.assertTrue(r["value"].startswith("見本の値-"), name)
+                    self.assertFalse(any(p and p in r["value"] for p in config.SECRETS.values()), name)
+                else:
+                    self.assertNotIn("value", r)
+            secret.assert_not_called()
+            run.assert_not_called()
 
     def test_keychain_failure_is_logged_without_the_token(self):
         self.home()
