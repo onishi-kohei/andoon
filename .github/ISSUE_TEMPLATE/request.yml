@@ -1,6 +1,5 @@
 name: 要望・気づいたこと
 description: こうしてほしい、ここが分かりにくい、など
-labels: ["claude"]
 body:
   - type: textarea
     id: what

@@ -32,6 +32,7 @@ class World:
         # 表示名 → ID。ids は設定にないチャンネルも含む（定義にだけ書かれた場所を表すため）
         self.channels, self.ids = {"C1": "dev"}, {"dev": "C1"}
         self.host, self.undo, self.keychain = None, [], {}
+        self.skew = 0  # 進めた時計の秒数
 
     def close(self):
         if self.mac:
@@ -125,6 +126,15 @@ class World:
         self.app.take(items, closed)
         self.drain()
 
+    def later(self, minutes):
+        """時計を進める。アプリは time.time() で時刻を見るので、そこだけをずらす（本当には待たない）。"""
+        if not self.skew:
+            real = time.time
+            clock = mock.patch("time.time", lambda: real() + self.skew)
+            clock.start()
+            self.undo.append(clock.stop)
+        self.skew += minutes * 60
+
     def drain(self):
         while self.app.work_once():
             pass
@@ -169,6 +179,11 @@ def _(w):
 @step(r"いまは勤務時間外")
 def _(w):
     w.conf.update(work_hours=["00:00", "00:01"], workdays=[])
+
+
+@step(r"届いた投稿は (\d+) 秒まとめてから扱う")
+def _(w, seconds):
+    w.conf.update(gather_seconds=int(seconds))
 
 
 @step(r"Claude は「(.+)」と答える")
@@ -264,6 +279,30 @@ def _(w, channel, sender, minutes, text):
 def _(w, channel, n):
     for _i in range(int(n)):
         w.arrive("高橋", "本番で障害が出ています", channel=channel)
+
+
+@step(r"(\d+) 分たってから勤務時間になる")
+def _(w, minutes):
+    w.later(int(minutes))
+    # 設定を読み直すのではなく、動いているアプリの勤務時間の判定だけを変える
+    w.app.c.update(workdays=list(range(7)), _start=0, _end=24 * 60)
+    w.drain()
+
+
+@step(r"休止し、(\d+) 分たってから再開する")
+def _(w, minutes):
+    w.app.store.set("paused", True)  # 画面の「休止」と同じ（host の pause）
+    w.drain()
+    w.later(int(minutes))
+    w.app.store.set("paused", False)
+    w.drain()
+
+
+@step(r"Mac がスリープし、(\d+) 分たってから戻る")
+def _(w, minutes):
+    # スリープ中はアプリが止まり、戻ると時計だけが進んでいる
+    w.later(int(minutes))
+    w.drain()
 
 
 @step(r"Slack から「([^」]+)」での (\S+) の投稿「(.+)」が届く")
@@ -559,6 +598,25 @@ def _(w):
     put(w, "config.json", '{"slack": {"channels": {"%s": "決済"' % CHANNEL)
 
 
+@step(r"前に退避した「(.+)」に「(.+)」が書かれている")
+def _(w, name, text):
+    put(w, name, text)
+
+
+@step(r"保存先に退避のファイルを作れない")
+def _(w):
+    home(w)
+    real = os.open
+
+    def full(path, *a, **k):
+        if ".bak" in os.path.basename(str(path)):
+            raise OSError(28, "No space left on device", str(path))
+        return real(path, *a, **k)
+    p = mock.patch.object(os, "open", full)
+    p.start()
+    w.undo.append(p.stop)
+
+
 @step(r"ワークフローのファイルに、「(.+)」と、読めない定義「(.+)」が書かれている")
 def _(w, name, broken):
     put(w, "workflows.json", [dict(a_flow(name), id="w-ok"),
@@ -692,6 +750,24 @@ def _(w, name, text):
     assert os.path.exists(p), "%s がありません" % name
     with open(p, encoding="utf-8") as f:
         assert text in f.read(), "%s に含まれていませんでした" % name
+
+
+def backups(w, name):
+    return sorted(n for n in os.listdir(home(w)) if n.startswith(name + ".bak"))
+
+
+@step(r"「(.+)」の退避のどれかに「(.+)」が残っている")
+def _(w, name, text):
+    for n in backups(w, name):
+        with open(os.path.join(home(w), n), encoding="utf-8") as f:
+            if text in f.read():
+                return
+    raise AssertionError("退避 %r のどれにも含まれていませんでした" % backups(w, name))
+
+
+@step(r"「(.+)」の退避は (\d+) つだけ")
+def _(w, name, n):
+    assert len(backups(w, name)) == int(n), "退避は %r でした" % backups(w, name)
 
 
 @step(r"記録に「(.+)」が残っている")
@@ -990,6 +1066,18 @@ def _(w):
     run = [r for r in w.host.app.state()["runs"] if r["state"] == "waiting"][0]
     w.host.do("run", wire({"id": run["id"], "act": "approve", "text": run["pending"]}))
     w.drain()
+
+
+@step(r"保存したそのワークフローを、画面から試す")
+def _(w):
+    # 画面の「試す」と同じ口。保存してある定義で動くので、保存で文面が変わっていれば、ここにも出る
+    w.host.do("wf_test", {"id": w.saved["id"]})
+    w.drain()
+
+
+@step(r"「([^」]+)」に (\S+) から投稿" + LINES + r"が届く")
+def _(w, channel, sender, quoted, n):
+    w.arrive(sender, lines(quoted, n), channel=channel)
 
 
 @step(r"ワークフロー「([^」]+)」の「([^」]+)」の(文面|依頼文)は" + LINES)

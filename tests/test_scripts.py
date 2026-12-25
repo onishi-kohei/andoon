@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -105,6 +106,48 @@ class CiWorkflowTest(unittest.TestCase):
             out.append(x.strip())
         return " ".join(x for x in out if x)
 
+    def step(self, job, name):
+        """ジョブの中の、名前のついた1つのステップの文を取り出す。"""
+        lines = self.job(job).split("\n")
+        start = lines.index("      - name: %s" % name)
+        end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("      - ")), len(lines))
+        return "\n".join(lines[start:end])
+
+    def checkouts(self, job):
+        """ジョブの中の actions/checkout のステップを、それぞれ次のステップの手前まで取り出す。"""
+        lines = self.job(job).split("\n")
+        out = []
+        for i, x in enumerate(lines):
+            if x.strip().startswith("- uses: actions/checkout@"):
+                end = next((j for j in range(i + 1, len(lines)) if lines[j].startswith("      - ")), len(lines))
+                out.append("\n".join(y for y in lines[i:end] if not y.strip().startswith("#")))
+        return out
+
+    @staticmethod
+    def scripts(text):
+        """ワークフローの文から、シェルやスクリプトとして実行される部分（run: と script:）を取り出す。"""
+        lines = text.split("\n")
+        out, i = [], 0
+        while i < len(lines):
+            m = re.match(r"^(\s*)(?:- )?(?:run|script):\s*(.*)$", lines[i])
+            if not m:
+                i += 1
+                continue
+            indent = len(lines[i]) - len(lines[i].lstrip(" "))
+            if lines[i].lstrip().startswith("- "):
+                indent += 2
+            value = m.group(2)
+            i += 1
+            if re.match(r"^[|>][+-]?\d*\s*(#.*)?$", value):
+                block = []
+                while i < len(lines) and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip(" ")) > indent):
+                    block.append(lines[i])
+                    i += 1
+                out.append("\n".join(block))
+            else:
+                out.append(value)
+        return out
+
     def test_Macのジョブは_holdのないPRとmainでは必ず動く(self):
         self.assertEqual(
             self.condition("mac"),
@@ -121,11 +164,98 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertNotIn("continue-on-error", self.job("mac"))
         self.assertNotIn("continue-on-error", self.job("python"))
 
-    def test_自動マージは_holdと下書きでは動かない(self):
+    def test_自動マージは_holdと下書きとフォークのPRでは動かない(self):
         self.assertEqual(
             self.condition("automerge"),
             "github.event_name == 'pull_request' && !github.event.pull_request.draft && "
+            "github.event.pull_request.head.repo.full_name == github.repository && "
             "!contains(github.event.pull_request.labels.*.name, 'hold')")
+
+    def test_画面を置くステップは_フォークのPRでは動かない(self):
+        # フォークの PR のトークンは読み取りだけなので、push すると CI がいつも赤になる。main への push では動かす
+        step = [x.strip() for x in self.step("mac", "画面を screens/ ブランチにも置く（git だけで見られるようにする）").split("\n")]
+        self.assertIn(
+            "if: always() && (github.event_name == 'push' || "
+            "github.event.pull_request.head.repo.full_name == github.repository)", step)
+
+    def test_チェックのジョブは_取り出しのあとにトークンを残さない(self):
+        # PR のコード（テスト、ビルド）を動かすジョブでは、.git/config にトークンを置かない
+        for job in ["python", "mac"]:
+            found = self.checkouts(job)
+            self.assertTrue(found, job)
+            for text in found:
+                self.assertIn("persist-credentials: false", [x.strip() for x in text.split("\n")], job)
+
+    # run: の中に ${{ }} で直接書いてよいのは、外の人が中身を決められない値だけ。
+    # ブランチ名・題名・本文・ラベル名・作者名などは env: に入れ、シェルの変数として読む（文字列がそのまま命令になるのを防ぐ）
+    SAFE_IN_RUN = {
+        "github.sha",
+        "github.token",
+        "github.repository",
+        "github.run_id",
+        "github.event.pull_request.number",
+        "matrix.python",
+    }
+
+    def unsafe_in_run(self, text):
+        found = []
+        for script in self.scripts(text):
+            for inner in re.findall(r"\$\{\{(.*?)\}\}", script, re.S):
+                if inner.strip() not in self.SAFE_IN_RUN:
+                    found.append(inner.strip())
+        return found
+
+    def workflows(self):
+        folder = os.path.join(HERE, "..", ".github", "workflows")
+        for name in sorted(os.listdir(folder)):
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                yield name, f.read()
+
+    def test_run_の中に直接書く値は_決まった安全なものだけ(self):
+        seen = 0
+        for name, text in self.workflows():
+            seen += len(self.scripts(text))
+            self.assertEqual(self.unsafe_in_run(text), [], "%s: env: 経由にしてください" % name)
+        self.assertTrue(seen)
+
+    def test_run_の中の値の検査は_外の人が決められる値を見つける(self):
+        # 検査そのものが働いていることを、書いてはいけない例で確かめる
+        for bad in ["github.head_ref", "github.base_ref", "github.event.pull_request.title",
+                    "github.event.pull_request.body", "github.event.pull_request.head.ref",
+                    "github.event.pull_request.user.login",
+                    "join(github.event.pull_request.labels.*.name, ',')",
+                    "github.event.pull_request.number && github.head_ref"]:
+            for form in ["      - run: echo \"${{ %s }}\"\n",
+                         "      - name: x\n        run: |\n          echo ok\n\n          echo \"${{%s}}\"\n        env:\n          A: b\n",
+                         "        run: >-\n          echo ${{ %s }}\n",
+                         "      - uses: actions/github-script@v7\n        with:\n          script: |\n            core.info('${{ %s }}')\n"]:
+                with self.subTest(bad=bad, form=form):
+                    self.assertEqual(self.unsafe_in_run(form % bad), [bad])
+        ok = ("      - run: echo ${{ github.sha }} ${{matrix.python}}\n"
+              "        env:\n          REF: ${{ github.head_ref }}\n"
+              "      - name: y\n        if: github.head_ref == 'x'\n        run: |\n          echo \"$REF\"\n"
+              "        env:\n          TITLE: ${{ github.event.pull_request.title }}\n")
+        self.assertEqual(self.unsafe_in_run(ok), [])
+
+    def test_権限の強いきっかけは使わない(self):
+        # pull_request_target と workflow_run は、フォークの PR でも書き込みのトークンとシークレットを持って動く
+        for name, text in self.workflows():
+            code = "\n".join(x.split("#", 1)[0] for x in text.split("\n"))
+            for word in ["pull_request_target", "workflow_run"]:
+                self.assertNotIn(word, code, name)
+
+    def test_ruff_は版を固定して入れる(self):
+        # 版を固定しないと、新しい版の規則で、関係のない PR の lint が急に落ちる
+        installs = [x.strip() for x in self.text.split("\n") if "pip install" in x]
+        self.assertTrue(installs)
+        versions = set()
+        for line in installs:
+            found = re.findall(r"pip install [^|&]*?\bruff(\S*)", line)
+            self.assertTrue(found, line)
+            for v in found:
+                self.assertRegex(v, r"^==\d+\.\d+\.\d+$", line)
+                versions.add(v)
+        self.assertEqual(len(versions), 1, "Python のジョブと Mac のジョブで、同じ版にします")
 
     def test_ランナーは_標準のものだけを使う(self):
         # 大きいランナーは public でも課金され、セルフホストは外の人の PR のコードを本人の機械で動かす
@@ -144,6 +274,22 @@ class CiWorkflowTest(unittest.TestCase):
         # hold を外す（unlabeled）と実行が始まり、そこで Mac のジョブが動いてからマージされる
         types = next(x for x in self.text.split("\n") if x.strip().startswith("types:"))
         self.assertIn("unlabeled", types)
+
+
+class IssueTemplateTest(unittest.TestCase):
+    """外の人が立てた Issue に、Claude が進めてよい印（claude ラベル）が自動で付かない。"""
+
+    def test_テンプレートは_ラベルを自動で付けない(self):
+        folder = os.path.join(HERE, "..", ".github", "ISSUE_TEMPLATE")
+        names = sorted(os.listdir(folder))
+        self.assertTrue(names)
+        for name in names:
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                for line in f:
+                    with self.subTest(name=name):
+                        self.assertFalse(re.match(r"^labels\s*:", line), line)
+                        if name.endswith(".md"):
+                            self.assertFalse(re.match(r"^\s*labels\s*:", line), line)
 
 
 class SyncDocsTest(unittest.TestCase):
@@ -280,6 +426,54 @@ class SyncDocsTest(unittest.TestCase):
         self.assertIn(done.returncode, (0, 1), done.stderr.decode())
 
 
+class CheckShTest(unittest.TestCase):
+    """scripts/check.sh の、README の生成部分を確かめる行。
+
+    本物の check.sh を、何もしない代役の Python（PYTHON）で動かす。lint もテストも仕様書の生成も素通りするので、
+    結果を決めるのは sync-docs.py --check の終了コードを受ける行だけになる（先に走るテストが落ちるから止まる、に頼らない）。
+    """
+
+    DONE = "すべて通りました"
+    GUIDE = "ずれていますが"
+
+    def run_check(self, code):
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(d))
+        fake = os.path.join(d, "python")
+        with open(fake, "w", encoding="utf-8") as f:
+            f.write('#!/bin/bash\ncase "$*" in *"sync-docs.py --check"*) exit %d;; esac\nexit 0\n' % code)
+        os.chmod(fake, 0o755)
+        done = subprocess.run(["bash", os.path.join(SCRIPTS, "check.sh")], env=dict(os.environ, PYTHON=fake),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return done.returncode, done.stdout.decode()
+
+    def test_ずれがなければ_案内を出さずに通す(self):
+        code, out = self.run_check(0)
+        self.assertEqual(code, 0, out)
+        self.assertIn(self.DONE, out)
+        self.assertNotIn(self.GUIDE, out)
+
+    def test_ずれ_終了コード1_は_案内を出して通す(self):
+        code, out = self.run_check(1)
+        self.assertEqual(code, 0, out)
+        self.assertIn(self.GUIDE, out)
+        self.assertIn(self.DONE, out)
+
+    def test_作れない_終了コード2_ときは_同じ終了コードで止まる(self):
+        code, out = self.run_check(2)
+        self.assertEqual(code, 2, out)
+        self.assertNotIn(self.DONE, out)
+        self.assertNotIn(self.GUIDE, out)
+
+    def test_それ以外の_0でない終了コードでも止まる(self):
+        for rc in (3, 127, 139):
+            with self.subTest(rc=rc):
+                code, out = self.run_check(rc)
+                self.assertEqual(code, rc, out)
+                self.assertNotIn(self.DONE, out)
+                self.assertNotIn(self.GUIDE, out)
+
+
 class SpecBuildTest(unittest.TestCase):
     """機能仕様書。表はコードから作り、説明のない種類があれば止まる。"""
 
@@ -325,6 +519,67 @@ class SpecBuildTest(unittest.TestCase):
                 self.assertIn("DocError", err)
                 self.assertIn(word, err)
                 self.assertEqual(html, "")
+
+    def test_検証状況の件数は_数えた結果から作る(self):
+        code, err, html = self.build()
+        self.assertEqual(code, 0, err)
+        c = docdata.checks()
+        self.assertIn("シナリオ%d件とテスト%d件" % (c["scenarios"], c["tests"]), html)
+        self.assertIn("%d件は、MacのCIでだけ動く" % c["mac"], html)
+        self.assertNotIn("33件", html)
+
+    def test_検証状況の_Python_の版は_CI_の設定から作る(self):
+        code, err, html = self.build()
+        self.assertEqual(code, 0, err)
+        self.assertIn("Python %s" % "、".join(docdata.ci_pythons()), html)
+
+
+class ChecksCountTest(unittest.TestCase):
+    """仕様書に載せるシナリオとテストの件数。手で書かず、数えたものを載せる。"""
+
+    def test_数えた件数は_実際に実行した件数と同じ(self):
+        # 下で同じテスト一式をもう一度動かす。その中でさらに動かして終わらなくなるのを防ぐ
+        if os.environ.get("ANDOON_COUNTING"):
+            self.skipTest("件数を確かめるための実行の中なので、重ねて動かしません")
+        env = dict(os.environ, ANDOON_COUNTING="1")
+        env.pop("ANDOON_APP", None)  # @mac のシナリオが飛ばされる数も確かめるため、どこでも同じ条件にする
+        done = subprocess.run([sys.executable, "-m", "unittest", "discover", "-v", "-s", HERE],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        out = done.stderr.decode()
+        ran = re.search(r"Ran (\d+) tests", out)
+        self.assertTrue(ran, out)
+        c = docdata.checks()
+        self.assertEqual(c["scenarios"] + c["tests"], int(ran.group(1)))
+        # 飛ばされた数の合計は、環境（claude があるかなど）で変わる。@mac のシナリオは、飛ばした理由の文で数える
+        self.assertEqual(c["mac"], out.count("@mac のシナリオは"))
+
+    def test_シナリオの件数は_features_のシナリオの数(self):
+        c = docdata.checks()
+        n = mac = 0
+        for name in os.listdir(os.path.join(HERE, "..", "features")):
+            with open(os.path.join(HERE, "..", "features", name), encoding="utf-8") as f:
+                lines = [x.strip() for x in f]
+            n += sum(x.startswith("シナリオ:") for x in lines)
+            mac += sum(x == "@mac" for x in lines)
+        self.assertEqual((c["scenarios"], c["mac"]), (n, mac))
+        self.assertGreater(c["tests"], 0)
+
+    def test_読み込めないテストがあれば_止まる(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "test_broken.py"), "w", encoding="utf-8") as f:
+                f.write("import no_such_module_andoon\n")
+            with self.assertRaisesRegex(docdata.DocError, "test_broken"):
+                docdata.checks(tests=d)
+
+    def test_CI_の_Python_の版を_設定から読む(self):
+        self.assertEqual(docdata.ci_pythons('        python: ["3.10", "3.13"]  # 説明\n'), ["3.10", "3.13"])
+        self.assertEqual(docdata.ci_pythons(), docdata.ci_pythons(open(
+            os.path.join(HERE, "..", ".github", "workflows", "ci.yml"), encoding="utf-8").read()))
+        self.assertTrue(docdata.ci_pythons())
+
+    def test_CI_の設定に版が見つからなければ_止まる(self):
+        with self.assertRaisesRegex(docdata.DocError, "Python"):
+            docdata.ci_pythons("jobs:\n  python:\n    runs-on: ubuntu-latest\n")
 
 
 if __name__ == "__main__":
