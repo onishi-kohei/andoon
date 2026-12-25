@@ -26,6 +26,7 @@ Slack・GitHub・Jira・Confluence の出来事を受け取り、利用者が組
 | `scripts/check.sh` | チェック一式。CI も同じものを使う |
 | `scripts/sync-docs.py` | README の生成部分（目印で囲んだ表）を、コードから作り直す |
 | `scripts/pr_screens.py` | PR の説明の「画面の変更（before / after）」に、CI が撮った画像を入れる |
+| `scripts/automerge.py` | 自動マージの、マージと、PR の本文に挙げた Issue を閉じる手順（CI の `automerge` が使う） |
 | `scripts/docdata.py` | README と仕様書に載せる一覧を、コードから取り出す |
 | `scripts/lock-ci.py` | CI と手元のチェックの道具のロックファイル（`requirements-ci.txt`）を作る |
 | `requirements-ci.txt` | CI の道具（`ruff`）の版とハッシュ。アプリには入らない |

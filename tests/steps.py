@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 from datetime import datetime
 from unittest import mock
@@ -392,6 +393,22 @@ def _(w):
     w.mac_selftest("editor-kinds-keep")
 
 
+@step(r"場所「(?:決済チーム|PAY)」(?:と種類)?を選んだ (Slack|Jira) のワークフローを編集画面で開き、きっかけを「[^」]+」に切り替えて、「保存」を押す")
+def _(w, service):
+    # 場所と切り替え先は、アプリの自己テスト（App.swift の selfTest）が決めている。切り替わった先は「きっかけは」のステップで確かめる
+    w.mac_selftest({"Slack": "editor-switch-service", "Jira": "editor-switch-jira"}[service])
+
+
+@step(r"ワークフローを新しく作り、「この言葉を含むときだけ」に入力し、別の画面へ移って戻ってから、「保存」を押す")
+def _(w):
+    w.mac_selftest("editor-words-return")
+
+
+@step(r"ワークフローを新しく作り、「この言葉を含むときだけ」に区切りと空白のある言葉を1文字ずつ入れ、先頭に「緊急、」を書き足す")
+def _(w):
+    w.mac_selftest("editor-words-typing")
+
+
 @step(r"「([^」]+)」に (\S+) から自分宛ての投稿「(.+)」が届く")
 def _(w, channel, sender, text):
     w.arrive(sender, text, tags=("mention",), channel=channel)
@@ -683,6 +700,61 @@ def _(w, labels):
     keys = {v: k for k, v in wf.EVENTS["slack.message"][1].items()}
     want = [keys[x] for x in re.findall(r"「([^」]+)」", labels)]
     assert saved_kinds(w) == want, "保存された種類は %r、期待は %r" % (saved_kinds(w), want)
+
+
+def saved_line(w, name):
+    # アプリが、裏側から届いた保存後の定義を1行に書く（App.swift の switchTest）
+    got = [x for x in w.mac_output().splitlines() if x.startswith(name + ":")]
+    assert len(got) == 1, "「%s」の記録は %r でした" % (name, got)
+    return got[0].split()[1:]
+
+
+@step(r"保存された定義のきっかけは「([^」]+)」")
+def _(w, label):
+    got = saved_line(w, "saved-event")
+    assert [wf.EVENTS[x][0] for x in got] == [label], "保存されたきっかけは %r でした" % got
+
+
+@step(r"保存された定義の場所は(?:、何も選んでいない状態|「([^」]+)」)")
+def _(w, place):
+    got = saved_line(w, "saved-places")
+    assert got == ([place] if place else []), "保存された場所は %r でした" % got
+
+
+@step(r"保存された定義に、「([^」]+)」で選べない種類はない")
+def _(w, label):
+    kinds = next(k for name, k in wf.EVENTS.values() if name == label)
+    assert not set(saved_kinds(w)) - set(kinds), "保存された種類は %r でした" % saved_kinds(w)
+
+
+@step(r"「すべて」が対象になったことが、保存の前に画面に出ている")
+def _(w):
+    assert saved_line(w, "widened-shown") == ["true"], "画面に出ていません。アプリの報告: %s" % w.mac_result
+
+
+def mac_line(w, name):
+    """アプリが標準エラーに書いた「名前: 値」の行の値。空白も確かめるので、値は削らずに返す。"""
+    got = [x[len(name) + 2:] for x in w.mac_output().split("\n") if x.startswith(name + ": ")]
+    assert len(got) == 1, "「%s」の記録は %r でした" % (name, got)
+    return got[0]
+
+
+@step(r"戻ったときの「この言葉を含むときだけ」は「(.*)」")
+def _(w, text):
+    got = mac_line(w, "words-back")
+    assert got == text, "戻ったときの入力は「%s」でした" % got
+
+
+@step(r"保存された定義の含む言葉は((?:「[^」]+」)+)")
+def _(w, words):
+    got = mac_line(w, "saved-words").split("|")
+    assert got == re.findall(r"「([^」]+)」", words), "保存された含む言葉は %r でした" % got
+
+
+@step(r"入力欄の文字は「(.+)」で、カーソルは先頭から (\d+) 文字目の後ろ")
+def _(w, text, at):
+    got = mac_line(w, "words-typed").split("|", 1)
+    assert got == [at, text], "カーソルの位置と入力欄の文字は %r でした" % got
 
 
 @step(r"編集画面が開いていて、場所の選択肢はなく、設定の案内が出ている")
@@ -1096,6 +1168,66 @@ def _(w):
     raise AssertionError("保存が失敗しませんでした")
 
 
+def overlap(w, commands):
+    """画面からの命令を、本物の入口（Host.loop）に続けて流す。最初の書き込みは、次の書き込みが追いつくまで（最長 0.5 秒）待たせる。"""
+    second, count, guard, real = threading.Event(), [], threading.Lock(), os.fsync
+
+    def slow(fd):
+        real(fd)
+        with guard:
+            count.append(fd)
+            first = len(count) == 1
+        if first:
+            second.wait(0.5)
+        else:
+            second.set()
+    start = len(w.host.out.getvalue())
+    lines = [json.dumps({"id": 1000 + n, "op": op, "args": args}) + "\n" for n, (op, args) in enumerate(commands)]
+    with mock.patch.object(config.os, "fsync", slow):
+        w.host.loop(lines)
+        end = time.time() + 20
+        while time.time() < end:
+            got = [json.loads(x) for x in w.host.out.getvalue()[start:].splitlines()]
+            w.replies = [x for x in got if (x.get("id") or 0) >= 1000]
+            if len(w.replies) == len(commands):
+                return
+            time.sleep(0.01)
+    raise AssertionError("返事は %d 件中 %d 件でした" % (len(commands), len(w.replies)))
+
+
+@step(r"チャンネルを「(.+)」「(.+)」「(.+)」に変える設定の保存が、続けて届いて重なる")
+def _(w, *labels):
+    forms = []
+    for label in labels:
+        f = form(w)
+        # 長さも変える。短いほうが長いほうの上に重なると、後ろに余りが残って読めなくなる
+        f["slack"]["channels"] = [{"key": CHANNEL, "value": label}]
+        f["about_me"] = label * (4000 // (len(forms) * 10 + 1))
+        forms.append(f)
+    w.forms = dict(zip(labels, forms))
+    overlap(w, [("config_save", {"config": f, "secrets": {}}) for f in forms])
+
+
+def flow_id(w, name):
+    return next(x["id"] for x in w.host.app.flows if x["name"] == name)
+
+
+@step(r"ワークフロー「([^」]+)」と「([^」]+)」を停止にする操作が、続けて届いて重なる")
+def _(w, *names):
+    overlap(w, [("wf_toggle", {"id": flow_id(w, n), "on": False}) for n in names])
+
+
+@step(r"ワークフロー「([^」]+)」を、停止、再開、停止と続けて押し、保存が重なる")
+def _(w, name):
+    overlap(w, [("wf_toggle", {"id": flow_id(w, name), "on": on}) for on in (False, True, False)])
+
+
+@step(r"保存先に、書きかけのまま残った「([^」]+)」と「([^」]+)」がある")
+def _(w, *names):
+    for name in names:
+        put(w, name, '{"slack": {"chan')
+
+
 @step(r"見本で試してから、ふつうに起動し直す")
 def _(w):
     demo_host = launch(w, demo_mode=True)
@@ -1131,6 +1263,32 @@ def _(w, label):
 @step(r"受け取るチャンネルに「(.+)」はない")
 def _(w, label):
     assert label not in channels(w), "受け取るチャンネルは %r でした" % channels(w)
+
+
+@step(r"重なった保存は、どれも失敗していない")
+def _(w):
+    bad = [x for x in w.replies if not x["ok"]]
+    assert not bad, "失敗した返事は %r でした" % bad
+
+
+@step(r"設定のファイルの中身は、チャンネル「(.+)」にした保存と完全に同じ")
+def _(w, label):
+    with open(config.path(), encoding="utf-8") as f:
+        got = f.read()
+    want = {k: v for k, v in host.from_form(w.forms[label]).items() if not k.startswith("_")}
+    assert got == json.dumps(want, ensure_ascii=False, indent=2), "ファイルの中身が違います（%d 字、始まりは %r）" % (len(got), got[:80])
+
+
+@step(r"ワークフロー「([^」]+)」は停止になっている")
+def _(w, name):
+    got = [x["enabled"] for x in w.host.app.flows if x["name"] == name]
+    assert got == [False], "「%s」の有効の印は %r でした" % (name, got)
+
+
+@step(r"保存先に、書きかけのファイルはない")
+def _(w):
+    left = [x for x in os.listdir(config.data_dir()) if x.endswith(".tmp")]
+    assert not left, "残っているのは %r でした" % left
 
 
 @step(r"1日の費用の上限は (\d+) ドル")

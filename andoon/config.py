@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 SERVICE = "andoon"
@@ -284,12 +285,37 @@ def kept(p):
 
 
 def write_json(p, obj):
-    tmp = p + ".tmp"
-    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=2)
-        f.flush()
-        os.fsync(f.fileno())  # 電源が落ちても、置き換えたあとのファイルが空にならないようにする
-    os.replace(tmp, p)
+    # 書きかけの名前は、書くたびに別にする。同じ名前だと、重なった書き込みが混ざったまま本物と置き換わる。
+    # mkstemp は、本人だけが読める（0600）ファイルを作る
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(p) + ".", suffix=".tmp", dir=os.path.dirname(p))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())  # 電源が落ちても、置き換えたあとのファイルが空にならないようにする
+        os.replace(tmp, p)
+    except BaseException:
+        os.remove(tmp)
+        raise
+
+
+# 書きかけの名前。前の版（いつも同じ名前）と、write_json（mkstemp が付ける8文字入り）のもの。ほかの .tmp には触らない
+_UNFINISHED = re.compile(r"(config|workflows)\.json(\.bak|\.[a-z0-9_]{8})?\.tmp")
+
+
+def tidy(folder):
+    """書いている途中で止まったときに残ったファイルを消す。置き換える前のものなので、本物は別にある。
+
+    名前が毎回変わるので、消さないとたまる。ほかに書いている人がいない、起動のときにだけ呼ぶ。片づけられなかった理由を返す。
+    """
+    problems = []
+    for name in os.listdir(folder):
+        if _UNFINISHED.fullmatch(name):
+            try:
+                os.remove(os.path.join(folder, name))
+            except OSError as e:
+                problems.append("書きかけのファイル %s を消せませんでした: %s" % (name, e.strerror or type(e).__name__))
+    return problems
 
 
 def save(c):

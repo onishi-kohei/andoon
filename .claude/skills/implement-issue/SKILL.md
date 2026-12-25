@@ -36,5 +36,5 @@ description: Andoon の Issue を1つ、BDD で実装して PR を出す。Issue
 
    「画面の変更」の目印の2行は、`.github/pull_request_template.md` からそのまま写す（API で PR を作ると、テンプレートは入らない）。間は CI が before / after の画像で埋めるので、手では書かない。画面を変えたときは、どの画面のどこを変えたかを目印より上に書く。
 
-   振る舞いを変えない変更なら `no-behavior-change`、安全の約束や CI を弱めるなら `hold` のラベルを付ける。
+   振る舞いを変えない変更なら `no-behavior-change`、安全の約束や CI を弱めるなら `hold` のラベルを付ける。`hold` を外すときと、画面を変えた PR が開いているときは、`.claude/rules/issues.md` の「マージの順番の決まり」に従う。
 10. **見届ける。** CI が終わるまで待つ。失敗したらログを読んで同じ PR で直す。`macos/` を変えたときは、PR の説明に before / after の画像が入ったことを確かめ（`gh api repos/onishi-kohei/andoon/pulls/番号 --jq .body`）、スクリーンショットを取り出して自分の目でも見る。マージされ、Issue が閉じたことを確かめる。
