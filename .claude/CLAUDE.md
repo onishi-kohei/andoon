@@ -26,7 +26,7 @@ Slack・GitHub・Jira・Confluence の出来事を受け取り、利用者が組
 | `scripts/check.sh` | チェック一式。CI も同じものを使う |
 | `scripts/sync-docs.py` | README の生成部分（目印で囲んだ表）を、コードから作り直す |
 | `scripts/pr_screens.py` | PR の説明の「画面の変更（before / after）」に、CI が撮った画像を入れる |
-| `scripts/automerge.py` | 自動マージの、マージと、PR の本文に挙げた Issue を閉じる手順（CI の `automerge` が使う） |
+| `scripts/automerge.py` | 自動マージの、レビューの確認と、マージと、PR の本文に挙げた Issue を閉じる手順（CI の `automerge` が使う） |
 | `scripts/docdata.py` | README と仕様書に載せる一覧を、コードから取り出す |
 | `scripts/lock-ci.py` | CI と手元のチェックの道具のロックファイル（`requirements-ci.txt`）を作る |
 | `requirements-ci.txt` | CI の道具（`ruff`）の版とハッシュ。アプリには入らない |
@@ -43,9 +43,9 @@ Slack・GitHub・Jira・Confluence の出来事を受け取り、利用者が組
 
 1. **BDD で進める。** 先に `features/` のシナリオを書くか直し、失敗するのを見てから実装する。詳しくは `.claude/rules/bdd.md`。
 2. **安全の約束を弱めない。** `.claude/rules/safety.md`。
-3. **Issue → PR → CI → 自動マージ。** main に直接 push しない。`.claude/rules/issues.md`。
+3. **Issue → PR → レビュー → CI → 自動マージ。** main に直接 push しない。`.claude/rules/issues.md`。レビューは、実装とは別のエージェントがする。`.claude/rules/review.md`。
 4. **ドキュメントの差分を、同じ PR で直す。** 種類や初期値の表は `python3 scripts/sync-docs.py` で作り直し、文章は自分で直す。どこを直すかは `.claude/rules/docs.md`。全体を見直すときはスキル `/sync-docs`。
-5. Issue を1つ実装するときの手順は、スキル `/implement-issue` にまとめてある。
+5. Issue を1つ実装するときの手順は、スキル `/implement-issue` にまとめてある。PR を1本レビューするときは `/review-pr`。
 
 ## 書き方
 

@@ -45,14 +45,18 @@ jobs:
 
   mac:
     name: Mac でのビルドと動作
-    # Mac のランナーは高く、同時に動かせる数も少ない。`hold` が付いている間（＝まだマージしない間）は動かさず、
-    # `hold` を外したとき（自動マージの直前）に必ず動かす。`hold` のまま Mac で確かめたいとき
-    # （@mac のシナリオの赤を見る、画面を撮る）は、PR に `mac` ラベルを付ける。
+    # Mac のランナーは高く、同時に動かせる数も少ない。まだマージしない間（`reviewed` がない、`hold` がある）は動かさず、
+    # `reviewed` があって `hold` がないとき（自動マージの直前）に必ず動かす。その前に Mac で確かめたいとき
+    # （@mac のシナリオの赤を見る、画面を撮ってレビューする）は、PR に `mac` ラベルを付ける。
     # 自動マージは needs でこのジョブの成功を待つので、飛ばした実行ではマージされない。
+    # 自動マージの対象にならない PR（フォーク、Dependabot など作者が持ち主でないもの）は、本人が手でマージするので、`hold` がなければ動かす
     if: >-
       github.event_name == 'push' ||
-      !contains(github.event.pull_request.labels.*.name, 'hold') ||
-      contains(github.event.pull_request.labels.*.name, 'mac')
+      contains(github.event.pull_request.labels.*.name, 'mac') ||
+      (!contains(github.event.pull_request.labels.*.name, 'hold') &&
+      (contains(github.event.pull_request.labels.*.name, 'reviewed') ||
+      github.event.pull_request.head.repo.full_name != github.repository ||
+      github.event.pull_request.user.login != github.repository_owner))
     runs-on: macos-15
     timeout-minutes: 20
     permissions:
@@ -139,17 +143,43 @@ jobs:
           NUMBER: ${{ github.event.pull_request.number }}
           AFTER: ${{ needs.mac.outputs.screens }}
 
+  unreview:
+    name: レビューしていないコミットから reviewed を外す
+    # push だけでなく、ラベルが付いている間のどの実行でも見直す。push の実行が、続けて付けたラベルの実行に取り消されても、次で外れる。
+    # このジョブが失敗しても、取り消されても、自動マージはレビューの記録とコミットを自分で確かめる（下の --check）ので、素通りしない。
+    # GITHUB_TOKEN で外すので、外したことで CI がもう1回動くことはない
+    if: >-
+      github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'reviewed') &&
+      github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write  # PR のラベルを外すため。ほかの書き込みは持たせない
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - name: 先頭のコミットを通したレビューがなければ外す
+        shell: bash
+        run: python3 scripts/automerge.py --repo "$GITHUB_REPOSITORY" --number "$NUMBER" --unreview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+
   automerge:
     name: 自動マージ
     # screens-note も待つ。画面の before / after が説明に入っていない PR を、マージしないため
     needs: [python, mac, screens-note]
     # 自動マージするのは、このリポジトリのブランチから出た、作者が持ち主の PR だけ。フォークの PR は対象にしない
     # （本人が中身を読んでからマージする。トークンも読み取りだけなので、動かしても失敗する）。
-    # Dependabot の PR（CI の道具やアクションを差し替える）も、作者が持ち主でないので対象にならない。本人が読んでマージする
+    # Dependabot の PR（CI の道具やアクションを差し替える）も、作者が持ち主でないので対象にならない。本人が読んでマージする。
+    # `reviewed` は、実装とは別のエージェントがレビューを通した印（.claude/rules/review.md）
     if: >-
       github.event_name == 'pull_request' && !github.event.pull_request.draft &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.user.login == github.repository_owner &&
+      contains(github.event.pull_request.labels.*.name, 'reviewed') &&
       !contains(github.event.pull_request.labels.*.name, 'hold')
     runs-on: ubuntu-latest
     permissions:
@@ -167,6 +197,15 @@ jobs:
         with:
           path: pr
           ref: ${{ github.event.pull_request.head.sha }}
+      # 上の if のラベルは、実行が始まったときのもので、どのコミットに付いたかも分からない。ここで、いまのラベルと、
+      # この先頭のコミットを通したレビューの記録を確かめる。ブランチに何かを push する前にする
+      - name: レビューを通ったコミットかを確かめる
+        shell: bash
+        run: python3 src/scripts/automerge.py --repo "$GITHUB_REPOSITORY" --number "$NUMBER" --check "$REVIEWED"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          REVIEWED: ${{ github.event.pull_request.head.sha }}
       # コードから作る部分（README の「生成」の目印の中）がずれていたら、マージの前に直して PR に積む。
       # GITHUB_TOKEN でのこの push は、`push` で動く実行は作らないが、`pull_request` の実行を1本作る
       # （actor は github-actions[bot]）。GitHub の文書では、書き込み権限のある人が承認するまで走らない実行で、
@@ -201,10 +240,11 @@ jobs:
         run: |
           # マージするのは、CI が確かめたコミット（と、上で積んだドキュメントの直し）に限る
           head=$(git -C pr rev-parse HEAD)
-          python3 src/scripts/automerge.py --repo "$GITHUB_REPOSITORY" --number "$NUMBER" --merge "$head" >> "$GITHUB_OUTPUT"
+          python3 src/scripts/automerge.py --repo "$GITHUB_REPOSITORY" --number "$NUMBER" --merge "$head" --reviewed "$REVIEWED" >> "$GITHUB_OUTPUT"
         env:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.pull_request.number }}
+          REVIEWED: ${{ github.event.pull_request.head.sha }}
       # GITHUB_TOKEN でのマージでは main の CI が動かないため、PR で撮った画面を screens/main に積む（中身はスクリプトの説明）。
       # 失敗しても、次の「Issue を閉じる」まで進める。そのとき screens/pr-番号 は消さずに残るので、貼った画像は切れない
       - name: マージした PR の画面を、main の画面として残す

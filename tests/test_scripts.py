@@ -1039,7 +1039,7 @@ class CleanScreensTest(unittest.TestCase):
 
 
 class AutomergeStepsTest(unittest.TestCase):
-    """自動マージの「マージする」と「Issue を閉じる」の手順を、ci.yml から取り出し、代役の gh で端から端まで動かす。"""
+    """自動マージの「レビューを確かめる」「マージする」「Issue を閉じる」の手順を、ci.yml から取り出し、代役の gh で端から端まで動かす。"""
 
     # 状態（PR と Issue）をファイルに持ち、呼ばれた順に覚える。fail に種類ごとの失敗を並べると、呼ばれるたびに先頭から1つずつ使う（空なら成功）
     GH = r'''#!/usr/bin/env python3
@@ -1054,6 +1054,10 @@ if args[:2] == ["pr", "merge"]:
     kind = "merge"
 elif path.endswith("/comments"):
     kind = "comment"
+elif path.endswith("/reviews?per_page=100"):
+    kind = "reviews"
+elif "/labels/" in path:
+    kind = "unlabel"
 elif "/issues/" in path:
     kind = "close" if "PATCH" in args else "issue"
 else:
@@ -1067,6 +1071,10 @@ elif kind == "merge" and error == "nothing":
     error = ""
 elif kind == "pr":
     out = json.dumps(state["pr"])
+elif kind == "reviews":
+    out = "\n".join(json.dumps(x) for x in state["reviews"])
+elif kind == "unlabel" and not error:
+    state["pr"]["labels"] = [x for x in state["pr"]["labels"] if x["name"] != path.split("/")[-1]]
 elif kind == "issue" and number not in state["issues"]:
     error = error or "gh: Not Found (HTTP 404)"
 elif kind == "issue":
@@ -1080,10 +1088,12 @@ if error:
 print(out)
 '''
     SERVER_ERROR = "gh: Server Error (HTTP 502)"
-    HEAD = "c" * 40
+    HEAD = "c" * 40  # マージするコミット（ドキュメントの直しを積んだあと）
+    REVIEWED = "d" * 40  # CI が確かめた、PR の先頭のコミット
+    OK = {"user": "someone", "commit_id": REVIEWED, "state": "COMMENTED", "body": "レビュー結果: 通す\n\n確かめたこと"}
 
     def steps(self):
-        """自動マージのジョブから、マージする手順と、Issue を閉じる手順の (env, シェル) を取り出す。"""
+        """自動マージのジョブから、レビューを確かめる手順、マージする手順、Issue を閉じる手順の (id, env, シェル) を取り出す。"""
         with open(os.path.join(HERE, "..", ".github", "workflows", "ci.yml"), encoding="utf-8") as f:
             job = f.read().split("\n  automerge:\n")[1].split("\n  screens-clean:\n")[0]
         found = []
@@ -1094,12 +1104,14 @@ print(out)
                 env = re.findall(r"^          (\w+): (.*)$", step.split("\n        env:\n")[1], re.M)
                 name = re.search(r"^        id: (\S+)$", step, re.M)
                 found.append((name.group(1) if name else "", dict(env), runs[0]))
-        self.assertEqual(len(found), 2)
+        self.assertEqual(len(found), 3)
         return found
 
     def run_steps(self, state, output=None):
-        """2つの手順を順に動かす。(それぞれの終了コード, 表示, 動かしたあとの状態) を返す。output は、前の手順の出力を差し替えるとき。"""
-        state = dict({"pr": {"number": 9, "merged": False, "body": "Closes #5"}, "issues": {"5": {"state": "open"}}, "fail": {}, "calls": []}, **state)
+        """3つの手順を順に動かす。(それぞれの終了コード, 表示, 動かしたあとの状態) を返す。output は、前の手順の出力を差し替えるとき。"""
+        state = dict({"issues": {"5": {"state": "open"}}, "fail": {}, "calls": [], "reviews": [self.OK]}, **state)
+        state["pr"] = dict({"number": 9, "merged": False, "body": "Closes #5", "draft": False, "labels": [{"name": "reviewed"}],
+                            "head": {"sha": self.REVIEWED}}, **state.get("pr", {}))
         with tempfile.TemporaryDirectory() as tmp:
             # sitecustomize は、Python が始まるときに読む。やり直しの待ちを、本物のスクリプトを変えずに飛ばす
             for name, body in [("gh", self.GH), ("git", "#!/bin/sh\necho %s\n" % self.HEAD), ("sleep", "#!/bin/sh\n"),
@@ -1111,7 +1123,8 @@ print(out)
             where = os.path.join(tmp, "state.json")
             with open(where, "w", encoding="utf-8") as f:
                 json.dump(state, f)
-            values = {"github.token": "t", "github.repository": "someone/app", "github.event.pull_request.number": "9"}
+            values = {"github.token": "t", "github.repository": "someone/app", "github.event.pull_request.number": "9",
+                      "github.event.pull_request.head.sha": self.REVIEWED}
 
             def fill(text):
                 return re.sub(r"\$\{\{ (.*?) \}\}", lambda m: values[m.group(1)], text)
@@ -1140,7 +1153,7 @@ print(out)
 
     def test_この実行でマージしたら_Issue_を閉じてから_コメントを書く(self):
         codes, shown, state = self.run_steps({})
-        self.assertEqual(codes, [0, 0], shown)
+        self.assertEqual(codes, [0, 0, 0], shown)
         self.assertEqual(state["issues"]["5"]["state"], "closed")
         self.assertEqual(self.kinds(state, "merge", "close", "comment"), ["merge", "close", "comment"])
         merge = [args for kind, _, args in state["calls"] if kind == "merge"][0]
@@ -1152,62 +1165,174 @@ print(out)
         close, comment = [args for kind, _, args in state["calls"] if kind in ("close", "comment")]
         self.assertIn("state_reason=completed", close)
         self.assertIn("body=#9 のマージで閉じました", comment)
+        # レビューは古い順に30件ずつ返る。続きを読まないと、あとから「戻す」と書いたことを見落とす
+        for args in [args for kind, _, args in state["calls"] if kind == "reviews"]:
+            self.assertIn("--paginate", args)
 
     def test_ブランチを_GitHub_が先に消していても_マージのあとの手順が失敗しない(self):
         # リポジトリの設定「Automatically delete head branches」がオンだと、--delete-branch より先に消えることがある。
         # gh はそれを成功として扱うが、もしブランチの片づけだけで失敗しても、マージ済みなら先へ進む
         codes, shown, state = self.run_steps({"fail": {"merge": ["merged"]}})
-        self.assertEqual(codes, [0, 0], shown)
+        self.assertEqual(codes, [0, 0, 0], shown)
         self.assertEqual(self.kinds(state, "merge"), ["merge"])  # マージ済みの PR を、もう一度マージしようとしない
         self.assertEqual(state["issues"]["5"]["state"], "closed")
 
     def test_マージの1回目が失敗しても_やり直して_Issue_を閉じる(self):
         codes, shown, state = self.run_steps({"fail": {"merge": ["Base branch was modified"]}})
-        self.assertEqual(codes, [0, 0], shown)
+        self.assertEqual(codes, [0, 0, 0], shown)
         self.assertEqual(self.kinds(state, "merge"), ["merge", "merge"])
         self.assertEqual(state["issues"]["5"]["state"], "closed")
 
+    def assert_stopped(self, state, **where):
+        """最初の確認で止まり、ドキュメントの直しを push する手順まで進まない。"""
+        codes, shown, state = self.run_steps(state)
+        self.assertEqual(codes, [1], shown)
+        self.assertIn("::error::", shown)
+        self.assertEqual(self.kinds(state, "merge", "close", "comment"), [])
+
+    def test_先頭のコミットを通したレビューの記録がなければ_ラベルが付いていてもマージしない(self):
+        # ラベルを外すジョブが失敗した・遅れたときも、レビューしていない変更が入らないようにする
+        no = dict(self.OK, body="レビュー結果: 戻す\n\n直してほしいこと")
+        for name, reviews in [
+            ("記録がない", []),
+            ("前のコミットのレビュー", [dict(self.OK, commit_id="e" * 40)]),
+            ("通したあとで戻した", [self.OK, no]),
+            ("前のコミットを、あとから通した", [self.OK, dict(self.OK, commit_id="e" * 40)]),
+            ("ほかの人の記録", [dict(self.OK, user="stranger")]),
+            ("消えたアカウント", [dict(self.OK, user=None)]),
+            ("結果の行がない", [dict(self.OK, body="よいと思います")]),
+            ("途中の行に引用しただけ", [dict(self.OK, body="前の記録:\nレビュー結果: 通す")]),
+            ("本文がない", [dict(self.OK, body=None)]),
+            ("取り消した", [dict(self.OK, state="DISMISSED")]),
+        ]:
+            with self.subTest(name):
+                self.assert_stopped({"reviews": reviews})
+
+    def test_戻したあとで通せば_マージする_ほかの書き込みには左右されない(self):
+        no = dict(self.OK, body="レビュー結果: 戻す")
+        for reviews in [[no, self.OK], [dict(no, commit_id="e" * 40), self.OK], [self.OK, dict(no, user="stranger")], [self.OK, dict(self.OK, body="補足です")],
+                        [dict(self.OK, body="\r\nレビュー結果：通す \r\n")]]:
+            with self.subTest(reviews=reviews):
+                codes, shown, _ = self.run_steps({"reviews": reviews})
+                self.assertEqual(codes, [0, 0, 0], shown)
+
+    def test_いまのラベルと下書きを_マージの前に見直す(self):
+        # 実行が始まってからマージまで、Mac のジョブを待つ間に変わることがある
+        for pr in [{"labels": []}, {"labels": [{"name": "reviewed"}, {"name": "hold"}]}, {"draft": True}]:
+            with self.subTest(pr=pr):
+                self.assert_stopped({"pr": pr})
+
+    def test_レビューの記録を読めなければ_マージしない_一時的な失敗ならやり直す(self):
+        self.assert_stopped({"fail": {"reviews": [self.SERVER_ERROR] * 99}})
+        codes, shown, _ = self.run_steps({"fail": {"reviews": [self.SERVER_ERROR]}})
+        self.assertEqual(codes, [0, 0, 0], shown)
+
+    def test_マージの直前にも_レビューの記録とラベルを見直す(self):
+        # 最初の確認のあと、直しを積んでいる間や、マージをやり直している間に変わったら止まる
+        for late in [{"labels": [{"name": "reviewed"}, {"name": "hold"}]}, {"labels": []}, {"draft": True}]:
+            for calls in [[], ["Base branch was modified"]]:
+                with self.subTest(late=late, calls=calls), contextlib.redirect_stderr(io.StringIO()):
+                    pr = {"number": 9, "merged": False, "body": "", "draft": False, "labels": [{"name": "reviewed"}], "head": {"sha": self.REVIEWED}}
+                    tried, failures = [], list(calls)
+
+                    def gh(args, pr=pr, late=late, tried=tried, failures=failures):
+                        if args[:2] == ["pr", "merge"]:
+                            tried.append(args)
+                            pr.update(late)
+                            return (1, "", failures.pop(0)) if failures else (0, "", "")
+                        return 0, json.dumps(self.OK if args[-2] == "--jq" else pr), ""
+                    if not calls:
+                        pr.update(late)
+                    self.assertEqual(automerge.merge("someone/app", 9, self.HEAD, self.REVIEWED, gh=gh, wait=lambda seconds: None), 1)
+                    self.assertEqual(len(tried), len(calls))
+        for reviews in [[], [dict(self.OK, commit_id=self.HEAD)]]:
+            with self.subTest(reviews=reviews), contextlib.redirect_stderr(io.StringIO()):
+                calls = []
+
+                def gh_reviews(args, reviews=reviews, calls=calls):
+                    calls.append(args)
+                    return 0, "\n".join(map(json.dumps, reviews)) if args[-2] == "--jq" else json.dumps(pr_ok), ""
+                pr_ok = {"number": 9, "merged": False, "body": "", "draft": False, "labels": [{"name": "reviewed"}], "head": {"sha": self.REVIEWED}}
+                self.assertEqual(automerge.merge("someone/app", 9, self.HEAD, self.REVIEWED, gh=gh_reviews, wait=lambda seconds: None), 1)
+                self.assertFalse([x for x in calls if x[0] == "pr"])
+
+    def unreview(self, state):
+        """ci.yml の「reviewed を外す」ジョブの手順を動かす。"""
+        with open(os.path.join(HERE, "..", ".github", "workflows", "ci.yml"), encoding="utf-8") as f:
+            job = f.read().split("\n  unreview:\n")[1].split("\n  automerge:\n")[0]
+        script = CiWorkflowTest.scripts(job)
+        self.assertEqual(len(script), 1)
+        self.assertIn("persist-credentials: false", job)
+        with mock.patch.object(self, "steps", lambda: [("", {"NUMBER": "9"}, script[0].replace("scripts/", "src/scripts/"))]):
+            return self.run_steps(state)
+
+    def test_新しいコミットが積まれたら_reviewed_を外す(self):
+        codes, shown, state = self.unreview({"pr": {"head": {"sha": "e" * 40}, "labels": [{"name": "reviewed"}, {"name": "mac"}]}})
+        self.assertEqual(codes, [0], shown)
+        self.assertEqual(state["pr"]["labels"], [{"name": "mac"}])
+
+    def test_先頭のコミットを通した記録があれば_reviewed_を残す(self):
+        codes, shown, state = self.unreview({"pr": {"labels": [{"name": "reviewed"}, {"name": "hold"}]}})
+        self.assertEqual(codes, [0], shown)
+        self.assertEqual(self.kinds(state, "unlabel"), [])
+
+    def test_記録を読めないか_外せなければ_失敗にして知らせる(self):
+        for kind in ["pr", "reviews", "unlabel"]:
+            with self.subTest(kind=kind):
+                codes, shown, state = self.unreview({"reviews": [], "fail": {kind: [self.SERVER_ERROR] * 99}})
+                self.assertEqual(codes, [1])
+                self.assertIn("::error::", shown)
+                self.assertEqual(state["pr"]["labels"], [{"name": "reviewed"}])
+
+    def test_もう外れているラベルは_失敗にしない(self):
+        self.assertEqual(self.unreview({"pr": {"labels": []}})[0], [0])
+        self.assertEqual(self.unreview({"reviews": [], "fail": {"unlabel": ["gh: Label does not exist (HTTP 404)"]}})[0], [0])
+        codes, _, state = self.unreview({"pr": {"merged": True, "head": {"sha": "e" * 40}}})
+        self.assertEqual((codes, self.kinds(state, "unlabel")), ([0], []))  # マージ済みの PR のラベルは、レビューした記録として残す
+
     def test_マージできていなければ_失敗にして_Issue_は閉じない(self):
         codes, shown, state = self.run_steps({"fail": {"merge": ["not mergeable"] * 9}})
-        self.assertEqual(codes, [1])
+        self.assertEqual(codes, [0, 1])
         self.assertIn("::error::", shown)
         self.assertEqual(self.kinds(state, "merge", "close", "comment"), ["merge"] * 6)
 
     def test_マージ済みの_PR_で動かし直しても_開き直した_Issue_に触らない(self):
         codes, shown, state = self.run_steps({"pr": {"number": 9, "merged": True, "body": "Closes #5"}})
-        self.assertEqual(codes, [0, 0], shown)
+        self.assertEqual(codes, [0, 0, 0], shown)
         self.assertEqual(self.kinds(state, "merge", "close", "comment"), [])
         self.assertEqual(state["issues"]["5"]["state"], "open")
         self.assertIn("::warning::", shown)  # 前の実行が途中で止まっていたときに、閉じ残しに気づけるようにする
 
     def test_マージする前の状態を読めなければ_マージも_Issue_を閉じることもしない(self):
         # 読めないままマージすると、この実行がマージしたのかを決められない
-        codes, shown, state = self.run_steps({"fail": {"pr": [self.SERVER_ERROR] * 99}})
-        self.assertEqual(codes, [1])
-        self.assertIn("::error::", shown)
-        self.assertEqual(self.kinds(state, "merge", "close", "comment"), [])
+        for before in [0, 1]:  # 最初の確認で読めないときと、マージの直前で読めないとき
+            with self.subTest(before=before):
+                codes, shown, state = self.run_steps({"fail": {"pr": [""] * before + [self.SERVER_ERROR] * 99}})
+                self.assertEqual(codes, [0] * before + [1])
+                self.assertIn("::error::", shown)
+                self.assertEqual(self.kinds(state, "merge", "close", "comment"), [])
 
     def test_閉じられなければ_コメントを残さず_失敗にする(self):
         codes, shown, state = self.run_steps({"fail": {"close": [self.SERVER_ERROR] * 99}})
-        self.assertEqual(codes, [0, 1])
+        self.assertEqual(codes, [0, 0, 1])
         self.assertIn("::error::#5 ", shown)
         self.assertEqual(self.kinds(state, "comment"), [])
 
     def test_閉じる操作の応答だけが失敗でも_閉じていればコメントを書いて成功にする(self):
         codes, shown, state = self.run_steps({"fail": {"close": ["closed"]}})
-        self.assertEqual(codes, [0, 0], shown)
+        self.assertEqual(codes, [0, 0, 0], shown)
         self.assertEqual(self.kinds(state, "close", "comment"), ["close", "comment"])
 
     def test_閉じる操作と_Issue_の読み取りが一時的に失敗しても_やり直して閉じる(self):
         codes, shown, state = self.run_steps({"fail": {"issue": [self.SERVER_ERROR], "close": [self.SERVER_ERROR]}})
-        self.assertEqual(codes, [0, 0], shown)
+        self.assertEqual(codes, [0, 0, 0], shown)
         self.assertEqual(self.kinds(state, "close", "comment"), ["close", "close", "comment"])
         self.assertEqual(state["issues"]["5"]["state"], "closed")
 
     def test_コメントだけが書けなければ_警告にして_やり直さない(self):
         # Issue は閉じているので失敗にはしない。届いていることもあるので、やり直すと同じコメントが並ぶ
         codes, shown, state = self.run_steps({"fail": {"comment": [self.SERVER_ERROR]}})
-        self.assertEqual(codes, [0, 0], shown)
+        self.assertEqual(codes, [0, 0, 0], shown)
         self.assertIn("::warning::#5 ", shown)
         self.assertEqual(self.kinds(state, "close", "comment"), ["close", "comment"])
 
@@ -1217,7 +1342,7 @@ print(out)
             with self.subTest(kind=kind):
                 codes, shown, state = self.run_steps({"pr": {"number": 9, "merged": False, "body": "Closes #5\nCloses #6"}, "issues": issues,
                                                       "fail": {kind: [self.SERVER_ERROR] * automerge.READS}})
-                self.assertEqual(codes, [0, 1])
+                self.assertEqual(codes, [0, 0, 1])
                 self.assertIn("::error::#5 ", shown)
                 self.assertEqual([x["state"] for x in state["issues"].values()], ["open", "closed"])
 
@@ -1227,25 +1352,27 @@ print(out)
             with self.subTest(gone=gone):
                 body = "Closes #5\nCloses #6\nCloses #7\nCloses #8"
                 codes, shown, state = self.run_steps({"pr": {"number": 9, "merged": False, "body": body}, "issues": issues, "fail": {"issue": [gone]}})
-                self.assertEqual(codes, [0, 0], shown)
+                self.assertEqual(codes, [0, 0, 0], shown)
                 self.assertEqual([(kind, n) for kind, n, _ in state["calls"] if kind in ("close", "comment")], [("close", "8"), ("comment", "8")])
                 self.assertEqual(self.kinds(state, "issue"), ["issue"] * 4)  # ないと分かった番号は、読み直さない
 
     def test_本文がなければ_何も閉じずに成功にする(self):
         codes, shown, state = self.run_steps({"pr": {"number": 9, "merged": False, "body": None}})
-        self.assertEqual(codes, [0, 0], shown)
+        self.assertEqual(codes, [0, 0, 0], shown)
         self.assertEqual(self.kinds(state, "issue", "close"), [])
 
     def test_コミットが_40桁でなければ_何も呼ばずに止まる(self):
         # 空のまま渡ると、どのコミットでもマージしてしまうおそれがある
         for head in ["", "main", "c" * 39]:
             with self.subTest(head=head), mock.patch.object(automerge, "merge") as merge, contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(automerge.main(["--repo", "someone/app", "--number", "9", "--merge", head]), 1)
+                self.assertEqual(automerge.main(["--repo", "someone/app", "--number", "9", "--merge", head, "--reviewed", self.REVIEWED]), 1)
+                self.assertEqual(automerge.main(["--repo", "someone/app", "--number", "9", "--merge", self.HEAD, "--reviewed", head]), 1)
                 merge.assert_not_called()
 
     def test_応答が_PR_の形でなければ_マージも閉じることもしない(self):
-        for out in ["", "[]", "{}", '{"number": 9}', '{"number": 9, "merged": "true", "body": ""}', '{"number": 8, "merged": true, "body": "Closes #5"}']:
-            for name, args in [("merge", (self.HEAD,)), ("close", ("true",))]:
+        for out in ["", "[]", "{}", '{"number": 9}', '{"number": 9, "merged": "true", "body": ""}',
+                    '{"number": 8, "merged": true, "body": "Closes #5"}']:
+            for name, args in [("merge", (self.HEAD, self.REVIEWED)), ("check", (self.REVIEWED,)), ("unreview", ()), ("close", ("true",))]:
                 with self.subTest(out=out, name=name), contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as shown:
                     calls = []
                     gh = lambda a, calls=calls, out=out: (calls.append(a), (0, out, ""))[1]
@@ -1254,20 +1381,20 @@ print(out)
                     self.assertEqual(shown.getvalue(), "")
 
     def test_マージ済みの確認が一時的に失敗しても_やり直して閉じる(self):
-        # 1回目はマージの前の確認、2回目からがマージのあとの確認
-        codes, shown, state = self.run_steps({"fail": {"pr": ["", self.SERVER_ERROR, self.SERVER_ERROR]}})
-        self.assertEqual(codes, [0, 0], shown)
+        # 2回目まではマージの前の確認、3回目からがマージのあとの確認
+        codes, shown, state = self.run_steps({"fail": {"pr": ["", "", self.SERVER_ERROR, self.SERVER_ERROR]}})
+        self.assertEqual(codes, [0, 0, 0], shown)
         self.assertEqual(state["issues"]["5"]["state"], "closed")
 
     def test_マージ済みを最後まで確かめられなければ_閉じずに_理由を出して失敗にする(self):
-        codes, shown, state = self.run_steps({"fail": {"pr": [""] + [self.SERVER_ERROR] * 99}})
-        self.assertEqual(codes, [0, 1])
+        codes, shown, state = self.run_steps({"fail": {"pr": ["", ""] + [self.SERVER_ERROR] * 99}})
+        self.assertEqual(codes, [0, 0, 1])
         self.assertRegex(shown, r"::error::.*HTTP 502")
         self.assertEqual(self.kinds(state, "close", "comment"), [])
 
     def test_マージが成功と返っても_マージ済みになっていなければ_閉じない(self):
         codes, shown, state = self.run_steps({"fail": {"merge": ["nothing"]}})
-        self.assertEqual(codes, [0, 1])
+        self.assertEqual(codes, [0, 0, 1])
         self.assertIn("::error::", shown)
         self.assertEqual(self.kinds(state, "close", "comment"), [])
 
@@ -1275,7 +1402,7 @@ print(out)
         for output in ["", "True", "yes"]:
             with self.subTest(output=output):
                 codes, shown, state = self.run_steps({}, output=output)
-                self.assertEqual(codes, [0, 1])
+                self.assertEqual(codes, [0, 0, 1])
                 self.assertIn("::error::", shown)
                 self.assertEqual(self.kinds(state, "close", "comment"), [])
 
@@ -1370,12 +1497,33 @@ class CiWorkflowTest(unittest.TestCase):
                 out.append(value)
         return out
 
-    def test_Macのジョブは_holdのないPRとmainでは必ず動く(self):
+    def test_Macのジョブは_マージの直前と_本人が手でマージするPRと_mainでは必ず動く(self):
         self.assertEqual(
             self.condition("mac"),
             "github.event_name == 'push' || "
-            "!contains(github.event.pull_request.labels.*.name, 'hold') || "
-            "contains(github.event.pull_request.labels.*.name, 'mac')")
+            "contains(github.event.pull_request.labels.*.name, 'mac') || "
+            "(!contains(github.event.pull_request.labels.*.name, 'hold') && "
+            "(contains(github.event.pull_request.labels.*.name, 'reviewed') || "
+            "github.event.pull_request.head.repo.full_name != github.repository || "
+            "github.event.pull_request.user.login != github.repository_owner))")
+
+    def test_reviewed_を外すジョブは_ラベルの付いた自分のPRでだけ動き_ほかのジョブを待たせない(self):
+        self.assertEqual(
+            self.condition("unreview"),
+            "github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'reviewed') && "
+            "github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'")
+        job = self.job("unreview")
+        self.assertRegex(job, r"permissions:\n      contents: read\n      pull-requests: write[^\n]*\n    steps:")
+        self.assertNotIn("    needs:", job)
+        self.assertNotIn("continue-on-error", job)
+        types = next(x for x in self.text.split("\n") if x.strip().startswith("types:"))
+        for word in ["synchronize", "reopened", "labeled"]:  # push、閉じている間に積んで開き直す、記録なしにラベルだけ付ける
+            self.assertRegex(types, r"\b%s\b" % word)
+
+    def test_レビューの確認は_ドキュメントの直しを積む前にする(self):
+        # あとにすると、レビューしていない PR のブランチにも push してしまう
+        auto = self.job("automerge")
+        self.assertLess(auto.index("--check"), auto.index("- name: ドキュメントの生成部分をコードに合わせる"))
 
     def test_自動マージは_PythonとMacのジョブの成功を待つ(self):
         auto = self.job("automerge")
@@ -1387,13 +1535,14 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertNotIn("continue-on-error", self.job("python"))
         self.assertNotIn("continue-on-error", self.job("screens-note"))
 
-    def test_自動マージは_holdと下書きとフォークと持ち主以外のPRでは動かない(self):
+    def test_自動マージは_reviewedのないPRと_holdと下書きとフォークと持ち主以外のPRでは動かない(self):
         # Dependabot の PR（CI の道具を差し替える）も、作者が持ち主でないので対象にならない
         self.assertEqual(
             self.condition("automerge"),
             "github.event_name == 'pull_request' && !github.event.pull_request.draft && "
             "github.event.pull_request.head.repo.full_name == github.repository && "
             "github.event.pull_request.user.login == github.repository_owner && "
+            "contains(github.event.pull_request.labels.*.name, 'reviewed') && "
             "!contains(github.event.pull_request.labels.*.name, 'hold')")
 
     def test_説明に画面を入れるジョブは_フォークとDependabotと_Macのジョブを飛ばしたときは動かない(self):
@@ -1407,7 +1556,7 @@ class CiWorkflowTest(unittest.TestCase):
     def simulate(self, event="pull_request", labels=(), draft=False, fork=False, author="me", actor="me", **outcomes):
         """ci.yml に書いてある if と needs を読み、どのジョブが動くかを求める。outcomes は、動いたジョブの結果（既定は success）。"""
         results = {}
-        for name in ["python", "mac", "screens-note", "automerge", "screens-clean"]:
+        for name in ["python", "mac", "screens-note", "unreview", "automerge", "screens-clean"]:
             text = self.job(name)
             found = re.search(r"^    needs: \[?([^\]\n]*)", text, re.M)
             needs = [x.strip() for x in found.group(1).split(",")] if found else []
@@ -1433,11 +1582,16 @@ class CiWorkflowTest(unittest.TestCase):
         table = [
             # きっかけと PR の状態                                              Mac   説明  自動マージ
             (dict(event="push"), ok, skip, skip),
-            (dict(), ok, ok, ok),
-            (dict(labels=["mac"]), ok, ok, ok),
+            (dict(), skip, skip, skip),
+            (dict(labels=["mac"]), ok, ok, skip),
+            (dict(labels=["reviewed"]), ok, ok, ok),
+            (dict(labels=["reviewed", "mac"]), ok, ok, ok),
+            (dict(labels=["reviewed", "hold"]), skip, skip, skip),
+            (dict(labels=["reviewed", "hold", "mac"]), ok, ok, skip),
             (dict(labels=["hold"]), skip, skip, skip),
             (dict(labels=["hold", "mac"]), ok, ok, skip),
-            (dict(draft=True), ok, ok, skip),
+            (dict(draft=True), skip, skip, skip),
+            (dict(draft=True, labels=["reviewed"]), ok, ok, skip),
             (dict(draft=True, labels=["hold"]), skip, skip, skip),
             (dict(fork=True), ok, skip, skip),
             (dict(fork=True, labels=["hold"]), skip, skip, skip),
@@ -1446,11 +1600,11 @@ class CiWorkflowTest(unittest.TestCase):
             (dict(author=bot, actor=bot, labels=["hold"]), skip, skip, skip),
             (dict(author=bot), ok, ok, skip),  # 本人が Dependabot の PR の hold を外した
             (dict(author="other"), ok, ok, skip),
-            (dict(mac="failure"), "failure", ok, skip),
-            (dict(mac="cancelled"), "cancelled", ok, skip),
-            (dict(screens_note="failure"), ok, "failure", skip),
+            (dict(labels=["reviewed"], mac="failure"), "failure", ok, skip),
+            (dict(labels=["reviewed"], mac="cancelled"), "cancelled", ok, skip),
+            (dict(labels=["reviewed"], screens_note="failure"), ok, "failure", skip),
             (dict(labels=["hold", "mac"], screens_note="failure"), ok, "failure", skip),
-            (dict(python="failure"), ok, ok, skip),
+            (dict(labels=["reviewed"], python="failure"), ok, ok, skip),
         ]
         for case, mac, note, auto in table:
             with self.subTest(**case):
@@ -1460,13 +1614,13 @@ class CiWorkflowTest(unittest.TestCase):
     def test_自動マージは_要る条件がそろったときに必ず動き_それ以外では動かない(self):
         yes, bot = [False, True], "dependabot[bot]"
         people = [("me", "me"), (bot, bot), (bot, "me"), ("other", "other")]  # (PR の作者, 実行を起こした人)
-        for event, hold, mac, draft, fork, (author, actor) in itertools.product(["push", "pull_request"], yes, yes, yes, yes, people):
-            labels = ["hold"] * hold + ["mac"] * mac
+        for event, reviewed, hold, mac, draft, fork, (author, actor) in itertools.product(["push", "pull_request"], yes, yes, yes, yes, yes, people):
+            labels = ["reviewed"] * reviewed + ["hold"] * hold + ["mac"] * mac
             for results in itertools.product(["success", "failure"], repeat=3):
                 outcomes = dict(zip(["python", "mac", "screens_note"], results))
                 with self.subTest(event=event, labels=labels, draft=draft, fork=fork, author=author, actor=actor, **outcomes):
                     got = self.simulate(event, labels, draft, fork, author, actor, **outcomes)
-                    want = event == "pull_request" and author == "me" and not (hold or draft or fork) and set(results) == {"success"}
+                    want = event == "pull_request" and author == "me" and reviewed and not (hold or draft or fork) and set(results) == {"success"}
                     self.assertEqual(got["automerge"] == "success", want)
 
     def test_画面のブランチの片づけは_main_への_push_のときだけ動く(self):
@@ -1615,8 +1769,9 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertEqual(set(found) - allowed, set(), "標準でないランナーがあります（.claude/rules/issues.md）")
 
     def test_holdを外したときに_CIが動く(self):
-        # hold を外す（unlabeled）と実行が始まり、そこで Mac のジョブが動いてからマージされる
+        # reviewed を付ける（labeled）か hold を外す（unlabeled）と実行が始まり、そこで Mac のジョブが動いてからマージされる
         types = next(x for x in self.text.split("\n") if x.strip().startswith("types:"))
+        self.assertRegex(types, r"\blabeled\b")
         self.assertIn("unlabeled", types)
 
 
