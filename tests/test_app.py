@@ -357,6 +357,15 @@ class DefinitionTest(unittest.TestCase):
             self.assertEqual(w["steps"][0]["text"], "1行目\n\n  3行目")
         self.assertEqual(wf.render("{{a}}\n\n{{b}}", {"a": "x", "b": "y\nz"}), "x\n\ny\nz")
 
+    def test_message_keeps_spaces_inside_lines(self):
+        # 行の頭の字下げ（空白でもタブでも）と行末の空白は、途中の行では書いたとおりに残す。差し込んだ値の中でも同じ
+        text = "手順: \n\n  1. 一つめ\n\t- 入れ子  \n{{body}}\n終わり"
+        for kind in ("reply", "slack_post"):
+            w = wf.normalize(flow([step(kind, text="\n" + text + " \n", channel="C1")]), self.C)
+            self.assertEqual(w["steps"][0]["text"], text)
+        self.assertEqual(wf.render(text, {"body": "一行目 \n\n  二行目"}),
+                         "手順: \n\n  1. 一つめ\n\t- 入れ子  \n一行目 \n\n  二行目\n終わり")
+
     def test_match_and_render(self):
         t = dict(wf.TRIGGER, places=["C1"], when=["mention"], contains=["障害"])
         self.assertTrue(wf.match(t, item(body="障害です")))
@@ -416,6 +425,45 @@ class SlackTest(Base):
             s.post("C9", "x")
         s.send({"channel": "C1", "thread_ts": "1"}, "<!channel> a&b")
         self.assertEqual(self.urls[-1][2], {"channel": "C1", "text": "&lt;!channel&gt; a&amp;b", "thread_ts": "1"})
+
+    # 空行、字下げ（空白とタブ）、行末の空白、差し込む本文。どれか1つでも崩れると、下の2つのテストが落ちる
+    TEXT = "手順: \n\n  1. 一つめ\n\t- 入れ子  \n{{body}}\n終わり"
+    BODY = "一行目 \n\n  二行目"
+    SENT = "手順: \n\n  1. 一つめ\n\t- 入れ子  \n一行目 \n\n  二行目\n終わり"
+
+    def posted(self):
+        return [data for _method, url, data in self.urls if url.endswith("chat.postMessage")]
+
+    def test_post_and_send_keep_the_text_as_written(self):
+        # 本物の Slack.post を通す（代役は通信だけ）。Slack に渡す本文が、改行も空白も書いたとおりであること
+        s = self.slack([])
+        s.post("C1", self.SENT)
+        s.send({"channel": "C1", "thread_ts": "7"}, self.SENT)
+        self.assertEqual(self.posted(), [{"channel": "C1", "text": self.SENT},
+                                         {"channel": "C1", "text": self.SENT, "thread_ts": "7"}])
+
+    def test_message_reaches_slack_as_written_on_every_path(self):
+        # 保存の検査 → 実行 → 本物の Slack.post までを続けて通す。すぐ送る道、古い出来事の確認待ち、試し実行の確認待ちのどれでも同じ本文になること
+        conf = config.parse(dict(ALL_DAY, slack={"channels": {"C1": "dev"}}))
+        for kind, thread in (("reply", {"thread_ts": "1"}), ("slack_post", {})):
+            w = wf.normalize(flow([step(kind, text=self.TEXT, channel="C1", confirm=False)], when=[], wid=kind), conf)
+            a = core.App(conf, self.store, FakeEngine(), [self.slack([])], [w], notify=lambda *x: None)
+            want = dict({"channel": "C1", "text": self.SENT}, **thread)
+            with self.subTest(kind=kind, path="すぐ送る"):
+                a.take([item(uid="slack:C1:%s:now" % kind, tags=(), body=self.BODY)], [])
+                self.drain(a)
+                self.assertEqual(self.posted(), [want])
+            for path, start in (("古い出来事", lambda: a.take([item(uid="slack:C1:%s:late" % kind, tags=(), body=self.BODY,
+                                                                   at=time.time() - 3600)], [])),
+                                ("試し実行", lambda: a.test(w))):  # 試し実行は、直前に届いた出来事で動く
+                with self.subTest(kind=kind, path=path):
+                    self.urls.clear()
+                    start()
+                    self.drain(a)
+                    r = self.store.q("SELECT * FROM runs WHERE wf_id=? AND state='waiting'", kind)
+                    self.assertEqual(([x["pending"] for x in r], self.posted()), ([self.SENT], []))
+                    a.approve(r[0]["id"], r[0]["pending"])
+                    self.assertEqual(self.posted(), [want])
 
 
 class GitHubAtlassianTest(Base):
