@@ -14,7 +14,7 @@
    - マージせずに閉じた PR の `screens/pr-番号` は残す（開き直せるし、説明が画像を指しているため）。
 6. PR の説明の「画面の変更（before / after）」には、CI が、main の画像（before）とその PR の画像（after）を並べて入れる。画面（`macos/`）を変えた PR では開いた状態で、変えていない PR では「画面の変更なし」と書いて折りたたんで入る。
    - 書き換えるのは、説明のうち目印の2行（`<!-- 画面: ここから… -->` と `<!-- 画面: ここまで -->`）の間だけ（`scripts/pr_screens.py`）。目印がなければ、末尾に項目ごと足す。
-   - 画像の URL は、ブランチではなくコミットを指す。マージのとき、自動マージは前の `screens/main` とその PR の画像の両方を親にしたコミットを `screens/main` に積むので、before も after もマージのあとまで届く。PR の画像にない画面は、前の `screens/main` から引き継ぐ（あとから入った画面を、古い PR が消さないため）。
+   - 画像の URL は、ブランチではなくコミットを指す。マージのとき、自動マージは前の `screens/main` とその PR の画像の両方を親にしたコミットを `screens/main` に積むので、before も after もマージのあとまで届く。`screens/main` の画像を進めるのは、PR の画像がマージ直前の main を含むコードで撮られているときだけで、そうでなければ画像は前のまま、履歴にだけ積む（先に入った画面を、古い PR が古い見た目に戻さないため）。その間、before は前の画面のままになる。進めるとき、PR の画像にない画面は、前の `screens/main` から引き継ぐ。
    - `hold` が付いていて `mac` ラベルがない PR、フォークの PR、Dependabot が起こした実行では動かない。`hold` を外した実行で、Mac のジョブと一緒に動く。
    - 画像を入れるジョブが失敗している間は、自動マージされない。失敗するのは、GitHub から読めなかったとき、目印が壊れているとき（どちらも説明は書き換えない）、`macos/` を変えたのに撮れていない画面があるとき。
    - 見本データの時刻が撮るたびに変わるので、いまは全部の画面が並ぶ（変わった画面だけに絞るのは Issue 65）。
@@ -36,13 +36,14 @@ Claude の「スケジュール」に、1時間ごとの実行として次の文
 > **1. まず、開いている PR を片づける**
 > - 片づけるのは、このリポジトリのブランチから出ていて、作者が onishi-kohei の PR だけ（Dependabot の PR も対象外。`gh api repos/onishi-kohei/andoon/pulls/番号 --jq '.user.login, .head.repo.full_name'` が `onishi-kohei` と `onishi-kohei/andoon`）。フォークの PR と、ほかの人の PR には触れない: 取り込まない、中のコードを動かさない、CI をやり直さない、実行を承認しない、ラベルを変えない、マージを頼むコメントを書かない。
 > - CI が失敗している: ジョブのログを読み、同じブランチで直して push する。
-> - Mac のジョブがランナーを割り当てられずに cancelled になっている（注記に "not acquired by Runner"）: コードの問題ではない。`gh api -X POST repos/onishi-kohei/andoon/actions/runs/<id>/rerun-failed-jobs` でやり直す。
+> - Mac のジョブがランナーを割り当てられずに cancelled になっている（注記に "not acquired by Runner"）: コードの問題ではない。`gh api -X POST repos/onishi-kohei/andoon/actions/runs/<id>/rerun-failed-jobs` でやり直す。やり直しは2回まで。それでも始まらなければ、待たずに状況を報告する。
 > - 同じ PR を3回直しても通らない: 状況を PR にコメントし、元の Issue に `needs-human` を付ける。
 > - `hold` ラベルの PR は本人の確認待ち。触れない。
 > - レビューで戻されている（最後のレビューの結果が「戻す」で、そのあとにコミットがない）: 指摘を読み、同じブランチで直して push する。自分が直した PR は、この会話ではレビューしない。
 > - `reviewed` がなく、CI が通っている: `.claude/skills/review-pr/SKILL.md` に従ってレビューする。この会話で実装も手直しもしていない PR だけ。通せば `reviewed` を付ける。
 > - `reviewed` があり `hold` がなく、CI も成功しているのに自動マージされていない: 「自動マージ」のジョブの `::error::` を読む。レビューの記録のコミットが古ければレビューし直す。理由が分からなければ、本人にマージを頼むコメントを1回だけ書く。
 > - `hold` の付いた PR では Mac のジョブは動かない。Mac で確かめる必要があるときだけ `mac` ラベルを付ける（`.claude/rules/issues.md`）。
+> - マージの順番は `.claude/rules/issues.md` の「マージの順番の決まり」に従う（main が進んでいたら、取り込んで push してから `hold` を外す。画面を変えた PR が、取り込んで push してからマージされるまでの間は、ほかの PR をマージしない）。
 >
 > **2. 次に、Issue を進める**
 > - `needs-info` の Issue に本人（onishi-kohei。`author_association` が `OWNER`）の返事が付いていたら、`needs-info` を外して対象に戻す。
