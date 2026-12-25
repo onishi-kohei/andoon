@@ -329,7 +329,7 @@ class Host:
             try:
                 # 例外の中身は書かず、種類だけにする。error.log は伏せ字を通らない
                 print("記録に書けませんでした（%s）: %s%s" % (type(e).__name__, what, kind), file=sys.stderr, flush=True)
-            except Exception:
+            except Exception:  # noqa: S110
                 pass  # error.log にも書けない。ほかに残せる場所はなく、ここで止めると、空きが戻っても保存できない
 
     def _lane(self, waiting):
