@@ -1124,7 +1124,7 @@ struct FlowEditor: View {
     /// 「この言葉を含むときだけ」の欄。別の画面へ移ると編集画面は作り直され、words は捨てられるので、入れるたびに下書きへ写す。
     /// 欄に見せるのは、入れたままの文字（words）。区切り直した下書きから作り直すと、入力の途中の区切りや空白が消えるため
     private var typedWords: Binding<String> {
-        Binding(get: { Narrow.text(of: w.trigger.contains) }, set: {
+        Binding(get: { words }, set: {
             words = $0
             w.trigger.contains = Narrow.words(in: $0)
         })
