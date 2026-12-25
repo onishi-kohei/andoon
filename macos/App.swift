@@ -1831,7 +1831,10 @@ struct SettingsPage: View {
 
     private func save(told: Int? = nil) {
         guard var c = loaded.config else { return }
-        // 赤を見るため、まだ確かめずに送る。次のコミットで直す
+        if loaded.mustAsk(told: told) {
+            asking = true
+            return
+        }
         c.atlassian.jiraProjects = split(projects)
         c.atlassian.confluenceSpaces = split(spaces)
         c.github.repos = split(repos)
