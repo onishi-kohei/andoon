@@ -293,6 +293,7 @@ class WorkflowRunTest(Base):
         self.drain(a)
         r = self.runs()[0]
         self.assertEqual((r["state"], r["test"]), ("waiting", 1))
+        self.assertIn("試し実行のため", r["note"])  # 見本には送り先がないので、理由まで見ないと送信の失敗と区別できない
         with self.assertRaises(ValueError):
             a.approve(r["id"], "定型")
         self.assertEqual(self.slack.sent, [])
