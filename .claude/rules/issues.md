@@ -6,6 +6,7 @@
 | `needs-info` | 質問中。本人の返事を待つ |
 | `needs-human` | 本人の Mac や社内での確認が要る。Claude は手を付けない |
 | `hold`（PR） | 自動マージしない |
+| `mac`（PR） | `hold` が付いている間も、Mac のジョブを動かす |
 | `no-behavior-change`（PR） | 振る舞いを変えない変更。シナリオの追加を求めない |
 
 1. `claude` が付き、`needs-info` と `needs-human` がなく、対応する PR がまだない Issue を、古い順に1つ選ぶ。
@@ -21,3 +22,19 @@
 
 - GitHub の操作は REST API を使う（`gh api repos/onishi-kohei/andoon/...`）。`gh issue`、`gh pr`、`gh label` は動かないことがある。
 - Mac の CI は、GitHub 側の混雑で始まるまで10〜20分かかることがある。ランナーを割り当てられずに取り消されたとき（注記に "not acquired by Runner"）は、コードの問題ではないので `rerun-failed-jobs` でやり直す。
+
+## CI では、標準のランナーだけを使う
+
+- `.github/workflows/` の `runs-on` に書いてよいのは、GitHub が用意する標準のランナーだけ。いまは `ubuntu-latest` と `macos-15`。
+- 大きいランナー（larger runners。`macos-15-xlarge`、`ubuntu-latest-16-cores`、GPU つきなど）と、セルフホストのランナー（`self-hosted`）は足さない。標準のランナーは public リポジトリでは無料だが、大きいランナーは public でも課金される。セルフホストは、外の人の PR のコードが本人の機械で動くことになる。
+- ランナーの種類を足す・変える必要があるときは、実装せず、Issue で本人に確かめる（`claude` ラベルを付けない）。標準のランナーの版を上げる（`macos-15` を次の版にする、など）のは、Issue に明記されていれば行ってよい。
+- この決まりは `tests/test_scripts.py` の `CiWorkflowTest` が確かめている。ランナーを変えるときは、テストの一覧も同じ PR で変える。
+
+## Mac のジョブは、要るときだけ動かす
+
+Mac のランナーは実行時間が高く数えられ、同時に動かせる数も少ない（アカウント全体で 5 つ）。
+
+- `hold` が付いている PR では、Mac のジョブ（「Mac でのビルドと動作」）は動かない。`hold` を外すと CI が動き直し、そこで Mac のジョブが通ってから自動マージされる。マージされるコミットが Mac で確かめてあることは変わらない。
+- `hold` のまま Mac で確かめたいとき（`@mac` のシナリオの失敗を見る、画面を撮って見る）だけ、PR に `mac` ラベルを付ける。確かめ終わったら外す。画面（`macos/`）を変えた PR は、レビューの前に一度は `mac` を付けて画像を見る。
+- ラベルは1回の呼び出しでまとめて付ける。push は細かく分けず、手元で確かめられること（`bash scripts/check.sh`、型検査）を済ませてからにする。
+- Mac のジョブが "not acquired by Runner" で取り消されたときのやり直しは1回まで。それでも始まらなければ、待たずに状況を報告する。

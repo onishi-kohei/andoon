@@ -10,7 +10,9 @@ print("launch-edit ok")
 // 自己テストの起動引数も、見本データのときだけ効く。本物のデータで動くと、保存してあるワークフローを消す・足す。
 // 断るときは、理由を1行書くだけにする。--edit と並べたときは、同じ編集画面を取り合うので、どちらも動かさない
 func refusal(_ args: [String]) -> [String]? { if case .refused(let lines)? = LaunchCheck.read(args) { return lines }; return nil }
-let tests = ["editor-cancel", "editor-save", "editor-delete", "editor-multiline"]
+// 最後の1つは、まだない名前。断るかどうかは名前によらないので、あとから足した自己テストも同じ入口で止まる
+let tests = ["editor-cancel", "editor-save", "editor-delete", "editor-multiline",
+             "secret-toggle", "secret-timeout", "secret-leave", "not-yet-added"]
 guard tests.allSatisfy({ LaunchCheck.read(["Andoon", "--demo", "--selftest", $0]) == .selfTest($0) }),
       tests.allSatisfy({ refusal(["Andoon", "--selftest", $0]) == ["selftest: ng \($0) 見本データ（--demo）のときだけ使えます"] }),
       refusal(["Andoon", "--selftest", "editor-delete", "--edit", "t-slack-mention"]) == ["selftest: ng editor-delete 見本データ（--demo）のときだけ使えます"],
@@ -24,9 +26,14 @@ guard tests.allSatisfy({ LaunchCheck.read(["Andoon", "--demo", "--selftest", $0]
       LaunchCheck.read(["Andoon", "--demo", "--edit", "t-slack-mention", "--edit-place", "C1"]) == .edit(e1)
 else { print("NG: 起動引数 --selftest の読み方が違います"); exit(3) }
 print("launch-selftest ok")
-let b = Backend(); var n = 0; var approved = false; var saved = false; var canned = false
+let b = Backend(); var n = 0; var approved = false; var saved = false; var canned = false; var secrets = 0
 b.onState = { s in n += 1
   if !saved, s.workflows.count == 6 { saved = true
+    // 設定画面の目のボタン（secret_show）。見本では作りものの値が返る。未登録の項目と、設定画面にない名前は、値なしで断られる
+    b.send("config_get", NoArgs()) { r in print("saved-keys", (r.saved ?? [:]).filter { $0.value }.keys.sorted(), (r.saved ?? [:]).filter { !$0.value }.keys.sorted()) }
+    b.send("secret_show", SecretArgs(name: "slack")) { r in if r.ok, r.value?.hasPrefix("見本の値-") == true { secrets += 1 } }
+    for name in ["atlassian", "mimawari", ""] {
+      b.send("secret_show", SecretArgs(name: name)) { r in if !r.ok, r.value == nil, r.error?.isEmpty == false { secrets += 1 } } }
     b.send("wf_meta", NoArgs()) { r in
       let c = r.catalog!; print("catalog", c.events.map { $0.key }.count, c.steps.count, r.templates!.count, c.events[0].places)
       var w = c.blank; w.name = "自作"; w.steps[0].connectors = "slack"
@@ -42,6 +49,8 @@ b.onState = { s in n += 1
   if !canned, let r = s.runs.first(where: { $0.wfName.contains("定型文") && $0.state == "done" }) { canned = true
     print("auto:", r.trail.map { $0.label + "=" + $0.note }.joined(separator: " / "))
     print("flows", s.workflows.count, "notices", s.notices.count, "disabled", s.workflows.filter { !$0.enabled }.map { $0.name })
+    guard secrets == 4 else { print("NG: secret_show の返事が違います（合っていたのは \(secrets)/4）"); exit(4) }
+    print("secret-show ok")
     b.stop(); DispatchQueue.main.asyncAfter(deadline: .now() + 1) { print("states", n); exit(0) } } }
 b.onNotify = { print("NOTIFY", $0, "|", $1.prefix(30), "|", $2) }
 b.onEnd = { print("END", $0 ?? ""); exit(1) }
