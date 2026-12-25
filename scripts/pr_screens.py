@@ -375,7 +375,7 @@ def _why_not_latest(gh, repo, number, shot):
     found = re.fullmatch(r"画面: ([0-9a-f]{40})\s*", _commit(gh, repo, shot)[2])
     if not found:
         return "どのコードで撮ったかが、画像のコミットに書かれていません"
-    if not _reached(gh, repo, parents[0], found.group(1)):
+    if not _reached(gh, repo, parents[0], found.group(1), "マージ直前の main（%s）が、撮ったコードに入っているか"):
         return "撮ったコード（%s）が、マージ直前の main（%s）を含みません" % (found.group(1)[:7], parents[0][:7])
     return ""
 
@@ -436,14 +436,15 @@ def keep(repo, number, gh=_gh, wait=time.sleep):
     return 2
 
 
-def _reached(gh, repo, sha, main):
-    """main（screens/main のコミット）の履歴に、sha が入っているか。"""
-    found = _read(gh, "%s が screens/main に積んであるか" % sha[:7], ["api", "repos/%s/compare/%s...%s" % (repo, sha, main)], missing_ok=True)
+def _reached(gh, repo, sha, tip, what="%s が screens/main に積んであるか"):
+    """コミット tip の履歴に、sha が入っているか。what は、読めなかったときの文に使う、確かめていることの言い方。"""
+    what = what % sha[:7]
+    found = _read(gh, what, ["api", "repos/%s/compare/%s...%s" % (repo, sha, tip)], missing_ok=True)
     if found is None:  # 履歴がつながっていないと 404 になる
         return False
     status = found.get("status") if isinstance(found, dict) else None
     if status not in ("ahead", "identical", "behind", "diverged"):
-        raise FillError("%s が screens/main に積んであるかを、応答から読み取れませんでした" % sha[:7])
+        raise FillError("%sを、応答から読み取れませんでした" % what)
     return status in ("ahead", "identical")
 
 

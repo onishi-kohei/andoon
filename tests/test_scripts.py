@@ -983,6 +983,27 @@ class KeepScreensTest(unittest.TestCase):
                 self.assertEqual(self.keep(repo), 0)
                 self.assert_history_only(repo, before)
 
+    def test_CI_が画像のコミットに書く説明を_そのまま読み取れる(self):
+        # 書く側（ci.yml）と読む側の形がずれると、どの PR の画像も「どのコードで撮ったか分からない」になり、黙って進まなくなる
+        with open(os.path.join(HERE, "..", ".github", "workflows", "ci.yml"), encoding="utf-8") as f:
+            written = re.findall(r'commit-tree .* -m "([^"]*)"\)$', f.read(), re.M)
+        self.assertEqual(len(written), 1)
+        self.assertEqual(re.findall(r"\$\{\{ (.*?) \}\}", written[0]), ["github.sha"])
+        repo = FakeKeepRepo(main={"notices.png": "old"}, pr={"notices.png": "new"})
+        code = repo.messages[repo.shots[9]][-40:]
+        repo.messages[repo.shots[9]] = written[0].replace("${{ github.sha }}", code) + "\n"  # git は、説明の終わりに改行を足す
+        self.assertEqual(self.keep(repo), 0)
+        self.assertEqual(repo.files("screens/main"), {"notices.png": "new"}, self.err)
+
+    def test_祖先かどうかを読めなかったとき_何を比べていたかが分かる(self):
+        for answer in [FakeGh.SERVER_ERROR, (0, "{}", "")]:
+            with self.subTest(answer=answer):
+                repo = FakeKeepRepo(main={"notices.png": "old"}, pr={"notices.png": "new"})
+                repo.fail[("GET", "/compare/")] = [answer] * 3
+                self.assertEqual(self.keep(repo), 2)
+                self.assertIn("マージ直前の main（%s）が、撮ったコードに入っているか" % repo.codes[repo.prs[9]][0][:7], self.err)
+                self.assertNotIn("積んであるか", self.err)
+
     def test_マージの直後で_main_がまだ前のままに見えたら_読み直してから決める(self):
         repo = FakeKeepRepo(main={"notices.png": "old"}, pr={"notices.png": "new"})
         merged = repo.prs[9]
