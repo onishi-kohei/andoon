@@ -8,6 +8,12 @@ from . import config
 from . import workflows as wf
 
 
+# 設定画面の目のボタンで見せる、作りものの値。見本では本物のキーチェーンを読まない。
+# ひと目で作りものと分かるよう、本物のトークンの書き出し（xoxp- など）は付けない。
+# ここにない項目（Atlassian）は「未登録」として見せ、押せないボタンも見本で確かめられるようにする
+SECRETS = {"slack": "見本の値-slack-0000", "slack_app": "見本の値-slack-app-0000", "github": "見本の値-github-0000"}
+
+
 class DemoSource:
     def __init__(self, name, items, poll=False):
         self.name, self.items, self.poll = name, items, poll

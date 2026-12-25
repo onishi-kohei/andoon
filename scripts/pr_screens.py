@@ -13,6 +13,11 @@ GitHub とのやりとりもここに書くのは、シェルに書くとテス�
 - 終了コード: 0 = 書き換えた。3 = 書き換えたが、画面を変えた PR なのに撮れていない画面がある。
   2 = 書き換えていない（GitHub から読めない、読んだものが PR の形でない、目印が壊れている、など）。
   1 は使わない（Python が例外で落ちたときの番号。このときも説明は書き換えていない）。
+
+    python3 scripts/pr_screens.py --repo OWNER/REPO --number PRの番号 --keep
+
+マージのあとに、PR の画面（screens/pr-番号）を main の画面（screens/main）に積み、screens/pr-番号 を消す。
+自動マージが使う。どう積むかは keep の説明。終了コード: 0 = 積んだ（か、積む画面がない）。2 = 積めなかった。
 """
 import argparse
 import html
@@ -20,6 +25,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 
 from closing_issues import closing_issues
 
@@ -37,6 +43,7 @@ UI_PATHS = ("macos/",)  # ここを変えた PR を「画面を変えた PR」�
 LABELS = {
     "notices": "知らせ", "review": "確認待ち", "flows": "ワークフロー", "runs": "実行の記録", "settings": "設定",
     "editor-slack-places": "編集画面（Slack のきっかけ、場所を選ぶ）", "editor-slack-reply": "編集画面（返信の文面）",
+    "settings-secret-shown": "設定（トークンを1つ表示。見本用の値）",
 }
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.png")
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -258,12 +265,7 @@ def run(repo, number, after, gh=_gh):
         pr = _read(gh, "PR ", ["api", "repos/%s/pulls/%d" % (repo, number)])
         if not isinstance(pr, dict) or pr.get("number") != number or "body" not in pr or not (pr["body"] is None or isinstance(pr["body"], str)):
             raise FillError("取得したものが PR %d の形ではありません（number と body がそろっていない）" % number)
-        ref = _read(gh, "main の画像（screens/main）", ["api", "repos/%s/git/ref/heads/screens/main" % repo], missing_ok=True)
-        before = ""
-        if ref is not None:
-            before = ref.get("object", {}).get("sha", "") if isinstance(ref, dict) and isinstance(ref.get("object"), dict) else ""
-            if not isinstance(before, str) or not _SHA.fullmatch(before):
-                raise FillError("main の画像（screens/main）のコミットを読み取れませんでした")
+        before = _branch(gh, repo, "screens/main")
         before_tree = _tree_of(gh, "main の画像の一覧", repo, before) if before else {}
         after_tree = _tree_of(gh, "この PR の画像の一覧", repo, after) if after else {}
         code, out, err = gh(["api", "--paginate", "repos/%s/pulls/%d/files" % (repo, number), "--jq", ".[] | .filename, (.previous_filename // empty)"])
@@ -290,15 +292,83 @@ def run(repo, number, after, gh=_gh):
     return 0
 
 
+def _branch(gh, repo, name):
+    """ブランチの先頭のコミット。ブランチがなければ空。"""
+    ref = _read(gh, name, ["api", "repos/%s/git/ref/heads/%s" % (repo, name)], missing_ok=True)
+    if ref is None:
+        return ""
+    sha = ref.get("object", {}).get("sha", "") if isinstance(ref, dict) and isinstance(ref.get("object"), dict) else ""
+    if not isinstance(sha, str) or not _SHA.fullmatch(sha):
+        raise FillError("%s のコミットを読み取れませんでした" % name)
+    return sha
+
+
+def _write(gh, what, method, path, data):
+    code, out, err = gh(["api", "-X", method, path, "--input", "-"], json.dumps(data, ensure_ascii=False))
+    if code != 0:
+        raise FillError("%sに失敗しました: %s" % (what, err.strip() or out.strip()[:200]))
+    try:
+        return json.loads(out)
+    except ValueError:
+        raise FillError("%sの応答が JSON ではありません: %s" % (what, out.strip()[:200]))
+
+
+def _stack(repo, name, gh):
+    git = "repos/%s/git" % repo
+    new = _branch(gh, repo, name)
+    if not new:
+        print("%s はないので、何もしません" % name, file=sys.stderr)
+        return
+    old = _branch(gh, repo, "screens/main")
+    if not old:
+        _write(gh, "screens/main を作るの", "POST", git + "/refs", {"ref": "refs/heads/screens/main", "sha": new})
+    else:
+        files = {}
+        for sha in (old, new):  # 同じ名前は、あとから入れる PR の画像が勝つ
+            for entry in _tree_of(gh, "画像の一覧", repo, sha)["tree"]:
+                files[entry["path"]] = {k: entry[k] for k in ("path", "mode", "type", "sha")}
+        tree = _write(gh, "画像の一覧を作るの", "POST", git + "/trees", {"tree": [files[k] for k in sorted(files)]})
+        commit = _write(gh, "コミットを作るの", "POST", git + "/commits",
+                        {"message": "画面: %s のマージ" % name, "tree": tree["sha"], "parents": [old, new]})
+        _write(gh, "screens/main を進めるの", "PATCH", git + "/refs/heads/screens/main", {"sha": commit["sha"], "force": False})
+    code, _, err = gh(["api", "-X", "DELETE", "%s/refs/heads/%s" % (git, name), "--silent"])
+    if code != 0:  # 残っていても害はない（画像は screens/main からも届く）
+        print("%s を消せませんでした: %s" % (name, err.strip()), file=sys.stderr)
+
+
+def keep(repo, number, gh=_gh, wait=time.sleep):
+    """PR の画面を screens/main に積む。終了コードを返す。
+
+    - 前の main の画面と PR の画面の、両方を親にしたコミットにする。説明に貼った画像はコミットを指しているので、
+      付け替えると前の画面（before）がどのブランチからも届かなくなり、いずれ消えうる。
+    - PR の画像にない画面は、前の main から引き継ぐ。PR の CI のあとで main に入った画面を、古い PR が消さないため。
+      本当になくした画面も、ここでは見分けられず残る。main への push の CI は、撮った画面だけを置く（引き継がない）ので、そこで消える。
+    """
+    for left in (2, 1, 0):  # ほかの PR のマージと重なると、進めるのを断られる。取り直してやり直す
+        try:
+            if not _REPO.fullmatch(repo):
+                raise FillError("--repo は OWNER/REPO の形で渡してください")
+            _stack(repo, "screens/pr-%d" % number, gh)
+            return 0
+        except FillError as error:
+            print("積めませんでした: %s" % error, file=sys.stderr)
+            if left:
+                wait(3)
+    return 2
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description="PR の説明に、画面の before / after の画像を入れる")
     parser.add_argument("--repo", required=True, help="OWNER/REPO")
     parser.add_argument("--number", required=True, help="PR の番号")
     parser.add_argument("--after", default="", help="この PR の CI が撮った画像のコミット。撮れていなければ空")
+    parser.add_argument("--keep", action="store_true", help="説明は書き換えず、マージした PR の画面を screens/main に積む")
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[1-9][0-9]*", args.number):
         print("書き換えませんでした: --number は PR の番号（数字）で渡してください", file=sys.stderr)
         return 2
+    if args.keep:
+        return keep(args.repo, int(args.number))
     return run(args.repo, int(args.number), args.after)
 
 

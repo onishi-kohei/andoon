@@ -42,7 +42,7 @@
 
 - ステップの定義は、ビルド済みのアプリを `--demo --selftest 名前` で起動し、標準エラーの `selftest: ok 名前` と、プロセスが生きていることを確かめる。操作そのものは `macos/App.swift` の `selfTest` に、ボタンと同じ処理で書く。
 - 環境変数 `ANDOON_APP`（`build/Andoon.app/Contents/MacOS/Andoon` の場所）があるときだけ動き、ないときは skip と表示される。Mac では `bash scripts/check.sh mac` がビルドのあとに実行する。
-- Mac のない環境では失敗を手元で見られない。先にシナリオと自己テストだけを push し、PR の CI（「Mac でのビルドと動作」）で失敗を見てから直す。その間は誤ってマージされないよう PR に `hold` を付け、直したら外す。
+- Mac のない環境では失敗を手元で見られない。先にシナリオと自己テストだけを push し、PR の CI（「Mac でのビルドと動作」）で失敗を見てから直す。その間は誤ってマージされないよう PR に `hold` を付け、直したら外す。`hold` が付いている間は Mac のジョブが動かないので、あわせて `mac` ラベルを付ける（`.claude/rules/issues.md`）。
 
 ## シナリオにしないもの
 

@@ -22,20 +22,35 @@ jobs:
       matrix:
         python: ["3.10", "3.13"]  # 3.9 は Mac のジョブで、利用者と同じ /usr/bin/python3 を使って確かめる
     steps:
+      # ここから先は PR のコード（テスト、チェック）を動かすので、取り出しのあとに .git/config へトークンを残さない
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install --quiet ruff
+      # 版は固定する（新しい版の規則で、関係のない PR が急に落ちないように）。上げ方は .claude/rules/python.md
+      - run: python -m pip install --quiet ruff==0.17.8
       - run: bash scripts/check.sh
       - name: 振る舞いを変える PR に、シナリオの変更があるか
         if: github.event_name == 'pull_request'
-        run: bash scripts/check-bdd.sh "origin/${{ github.base_ref }}" "${{ join(github.event.pull_request.labels.*.name, ',') }}"
+        # ブランチ名とラベル名は外の人が決められる文字列なので、run: に直接書かず、env: からシェルの変数として渡す
+        run: bash scripts/check-bdd.sh "origin/$BASE_REF" "$LABELS"
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
 
   mac:
     name: Mac でのビルドと動作
+    # Mac のランナーは高く、同時に動かせる数も少ない。`hold` が付いている間（＝まだマージしない間）は動かさず、
+    # `hold` を外したとき（自動マージの直前）に必ず動かす。`hold` のまま Mac で確かめたいとき
+    # （@mac のシナリオの赤を見る、画面を撮る）は、PR に `mac` ラベルを付ける。
+    # 自動マージは needs でこのジョブの成功を待つので、飛ばした実行ではマージされない。
+    if: >-
+      github.event_name == 'push' ||
+      !contains(github.event.pull_request.labels.*.name, 'hold') ||
+      contains(github.event.pull_request.labels.*.name, 'mac')
     runs-on: macos-15
     timeout-minutes: 20
     permissions:
@@ -43,12 +58,16 @@ jobs:
     outputs:
       screens: ${{ steps.screens.outputs.sha }}  # 撮った画像のコミット。PR の説明に貼るときに使う
     steps:
+      # PR のコード（テスト、ビルド）を動かすので、取り出しのあとに .git/config へトークンを残さない。
+      # 画面の push は、下のステップが URL にトークンを付けて行う
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: 利用者の Mac と同じ Python でテスト
         run: /usr/bin/python3 --version && /usr/bin/python3 -m unittest discover -s tests
       - name: ビルドと、画面と裏側の会話
         run: |
-          python3 -m pip install --quiet --break-system-packages ruff || python3 -m pip install --quiet ruff
+          python3 -m pip install --quiet --break-system-packages ruff==0.17.8 || python3 -m pip install --quiet ruff==0.17.8
           bash scripts/check.sh mac
       - name: 起動して落ちないことを確かめ、画面を撮る
         run: bash scripts/screens.sh
@@ -58,11 +77,13 @@ jobs:
           name: screens
           path: build/screens
           if-no-files-found: warn
+      # フォークの PR のトークンは読み取りだけで、push すると必ず失敗する。同じリポジトリの PR と main のときだけ置く
+      # （フォークの PR の画面は、上の成果物 screens から見られる）
       - name: 画面を screens/ ブランチにも置く（git だけで見られるようにする）
         id: screens
-        if: always()
+        if: always() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
         run: |
-          name="screens/${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || 'main' }}"
+          name="screens/${PR:+pr-}${PR:-main}"
           url="https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}"
           cd build/screens && rm -rf .git && git init -q -b "$name"
           git add -A .
@@ -80,21 +101,29 @@ jobs:
           fi
           # 画像が1枚もなければ、説明に貼るコミットは渡さない（「撮れませんでした」と書かせる）
           if ls ./*.png >/dev/null 2>&1; then echo "sha=$sha" >> "$GITHUB_OUTPUT"; fi
+        env:
+          PR: ${{ github.event.pull_request.number }}
 
   screens-note:
     name: PR の説明に画面の before / after を入れる
     needs: mac
-    # よそのリポジトリからの PR では動かさない（書き込めるトークンを渡さない）。
-    # Mac のジョブが途中で落ちても、撮れた分は貼る。撮れていなければ、そう書く
+    # フォークの PR では動かさない（トークンが読み取りだけなので、書き換えは必ず失敗する）。
+    # Mac のジョブが飛ばされたとき（`hold` が付いていて `mac` がない）は、撮った画面がないので一緒に飛ばす。
+    # 自動マージも needs で飛ばされるが、`hold` の間はもともとマージしない。`hold` を外した実行で、全部動く。
+    # Mac のジョブが途中で落ちたときは動かし、撮れた分だけを貼る（撮れていなければ、そう書く）
     if: >-
       !cancelled() && github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      needs.mac.result != 'skipped'
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: write
+      pull-requests: write  # PR の説明を書き換えるため。ほかの書き込みは持たせない
     steps:
+      # スクリプトにはトークンを GH_TOKEN で渡すので、.git/config には残さない
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       # 説明の書き換えで起きる pull_request の edited は、上の on: の types に入れていないので、CI はやり直しにならない
       - name: 目印の間だけを書き換える
         shell: bash
@@ -110,8 +139,11 @@ jobs:
     name: 自動マージ
     # screens-note も待つ。画面の before / after が説明に入っていない PR を、マージしないため
     needs: [python, mac, screens-note]
+    # 自動マージするのは、このリポジトリのブランチから出た PR だけ。フォークの PR は対象にしない
+    # （本人が中身を読んでからマージする。トークンも読み取りだけなので、動かしても失敗する）
     if: >-
       github.event_name == 'pull_request' && !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
       !contains(github.event.pull_request.labels.*.name, 'hold')
     runs-on: ubuntu-latest
     permissions:
@@ -119,7 +151,8 @@ jobs:
       pull-requests: write
       issues: write  # 「Closes #番号」の Issue を、マージのあとで閉じるため
     steps:
-      # gh pr merge が手元のブランチを触らないよう、作業フォルダの直下ではなく src/ に取り出す
+      # gh pr merge が手元のブランチを触らないよう、作業フォルダの直下ではなく src/ に取り出す。
+      # このジョブの取り出しはトークンを残す（persist-credentials は既定のまま）。ドキュメントの直しを PR のブランチに push するため
       - uses: actions/checkout@v4
         with:
           path: src
@@ -166,34 +199,19 @@ jobs:
             if [ "$try" = 6 ]; then echo "::error::マージできませんでした"; exit 1; fi
             sleep 10
           done
-          # マージした PR の画面を、main の画面として残す（GITHUB_TOKEN でのマージでは main の CI が動かないため）。
-          # PR の説明に貼った画像はコミットを指しているので、前の main の画面（before）と、この PR の画面（after）の
-          # 両方を親にしたコミットを積む。ブランチを付け替えるだけだと、前の画面がどこからも届かなくなり、いずれ消えうる
-          repo="repos/${{ github.repository }}"; pr="screens/pr-${{ github.event.pull_request.number }}"
-          sha=$(gh api "$repo/git/ref/heads/$pr" --jq .object.sha) || exit 0
-          # ここで失敗しても、このステップは失敗にしない（次の「Issue を閉じる」まで進める）
-          kept=false
-          for try in 1 2 3; do  # ほかの PR のマージと重なると、付け替えが断られる。取り直してやり直す
-            tree=$(gh api "$repo/git/commits/$sha" --jq .tree.sha) || { sleep 3; continue; }
-            if old=$(gh api "$repo/git/ref/heads/screens/main" --jq .object.sha 2>/dev/null); then
-              new=$(jq -n --arg tree "$tree" --arg old "$old" --arg sha "$sha" \
-                '{message: "画面: PR ${{ github.event.pull_request.number }} のマージ", tree: $tree, parents: [$old, $sha]}' |
-                gh api -X POST "$repo/git/commits" --input - --jq .sha) &&
-                gh api -X PATCH "$repo/git/refs/heads/screens/main" -f sha="$new" --silent && kept=true && break
-            else
-              gh api -X POST "$repo/git/refs" -f ref=refs/heads/screens/main -f sha="$sha" --silent && kept=true && break
-            fi
-            sleep 3
-          done
-          if [ "$kept" = true ]; then
-            gh api -X DELETE "$repo/git/refs/heads/$pr" --silent || true
-          else
-            # 画像が届かなくならないよう、PR の画面のブランチは消さずに残す
-            echo "::warning::画面を screens/main に移せませんでした。$pr は残してあります"
-          fi
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.html_url }}
+      # GITHUB_TOKEN でのマージでは main の CI が動かないため、PR で撮った画面を screens/main に積む（中身はスクリプトの説明）。
+      # 失敗しても、次の「Issue を閉じる」まで進める。そのとき screens/pr-番号 は消さずに残るので、貼った画像は切れない
+      - name: マージした PR の画面を、main の画面として残す
+        shell: bash
+        run: |
+          python3 src/scripts/pr_screens.py --repo "$GITHUB_REPOSITORY" --number "$NUMBER" --keep ||
+            echo "::warning::画面を screens/main に移せませんでした。screens/pr-$NUMBER は残してあります"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
       # GITHUB_TOKEN でのマージでは、GitHub は本文の「Closes #番号」の Issue を閉じないので、ここで閉じる
       - name: PR が閉じると書いた Issue を閉じる
         shell: bash

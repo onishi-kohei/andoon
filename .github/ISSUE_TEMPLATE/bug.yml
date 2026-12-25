@@ -1,6 +1,5 @@
 name: 不具合
 description: 動かない、表示がおかしい、エラーが出た
-labels: ["claude"]
 body:
   - type: textarea
     id: what

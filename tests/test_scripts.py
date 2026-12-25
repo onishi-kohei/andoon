@@ -2,6 +2,7 @@
 import contextlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import re
@@ -543,7 +544,7 @@ class PrScreensTest(unittest.TestCase):
         self.assertNotIn("||", run)
         self.assertNotIn("status", run)
         self.assertEqual(len([line for line in run.splitlines() if line.strip() and not line.strip().startswith("#")]), 1)
-        self.assertRegex(jobs["screens-note"], r"permissions:\n      contents: read\n      pull-requests: write\n    steps:")
+        self.assertRegex(jobs["screens-note"], r"permissions:\n      contents: read\n      pull-requests: write[^\n]*\n    steps:")
         self.assertIn("head.repo.full_name == github.repository", jobs["screens-note"])  # よそのリポジトリからの PR では動かさない
         self.assertNotIn("pull-requests", jobs["mac"])
         self.assertNotIn("pull-requests", jobs["python"])
@@ -559,9 +560,10 @@ class PrScreensTest(unittest.TestCase):
         self.assertEqual(pushes, ['git push "$url" "$sha:refs/heads/$name"', 'git push -f "$url" "$sha:refs/heads/$name"'])
         self.assertRegex(jobs["mac"], r'if \[ "\$name" = screens/main \]; then\n +git push "\$url"')
         self.assertIn("parent=(-p FETCH_HEAD)", jobs["mac"])
-        self.assertNotIn("force", jobs["automerge"])
-        self.assertIn("parents: [$old, $sha]", jobs["automerge"])
-        self.assertRegex(jobs["automerge"], r'PATCH "\$repo/git/refs/heads/screens/main" -f sha="\$new" --silent')
+        # 自動マージのほうは、スクリプト（keep）に任せる。そのふるまいは KeepScreensTest が見る
+        self.assertNotIn("git/refs", jobs["automerge"])
+        self.assertIn('src/scripts/pr_screens.py --repo "$GITHUB_REPOSITORY" --number "$NUMBER" --keep ||', jobs["automerge"])
+        self.assertLess(jobs["automerge"].index("gh pr merge"), jobs["automerge"].index("--keep"))
 
 
 _FAKE_GH_COMMAND = r'''#!/usr/bin/env python3
@@ -590,6 +592,130 @@ else:
 '''
 
 
+
+class FakeScreensRepo:
+    """screens/ のブランチとコミットだけを持つ GitHub の代役。"""
+
+    def __init__(self, main=None, pr=None):
+        self.commits, self.trees, self.refs, self.fail, self.count = {}, {}, {}, {}, 0
+        for ref, files in [("screens/main", main), ("screens/pr-9", pr)]:
+            if files is not None:
+                self.refs[ref] = self.commit(self.tree(files), [])
+
+    def sha(self):
+        self.count += 1
+        return "%040x" % self.count
+
+    def tree(self, files):
+        sha = self.sha()
+        self.trees[sha] = dict(files)
+        return sha
+
+    def commit(self, tree, parents):
+        sha = self.sha()
+        self.commits[sha] = (tree, parents)
+        return sha
+
+    def files(self, ref):
+        return self.trees[self.commits[self.refs[ref]][0]]
+
+    def reachable(self, ref):
+        seen, todo = set(), [self.refs[ref]]
+        while todo:
+            sha = todo.pop()
+            if sha not in seen:
+                seen.add(sha)
+                todo += self.commits[sha][1]
+        return seen
+
+    def __call__(self, args, stdin=None):
+        method = args[args.index("-X") + 1] if "-X" in args else "GET"
+        path = [a for a in args if a.startswith("repos/")][0][len("repos/someone/app/git/"):]
+        data = json.loads(stdin) if stdin else {}
+        for (m, prefix), answers in self.fail.items():
+            if m == method and path.startswith(prefix) and answers:
+                answer = answers.pop(0)
+                if callable(answer):
+                    answer(self)
+                else:
+                    return answer
+        if method == "GET" and path.startswith("ref/heads/"):
+            sha = self.refs.get(path[len("ref/heads/"):])
+            return (0, json.dumps({"object": {"sha": sha}}), "") if sha else FakeGh.NOT_FOUND
+        if method == "GET" and path.startswith("trees/"):
+            files = self.trees[self.commits[path[len("trees/"):]][0]]
+            return 0, json.dumps({"tree": [{"path": k, "mode": "100644", "type": "blob", "sha": v} for k, v in files.items()]}), ""
+        if (method, path) == ("POST", "trees"):
+            return 0, json.dumps({"sha": self.tree({x["path"]: x["sha"] for x in data["tree"]})}), ""
+        if (method, path) == ("POST", "commits"):
+            return 0, json.dumps({"sha": self.commit(data["tree"], data["parents"])}), ""
+        if (method, path) == ("POST", "refs"):
+            self.refs[data["ref"][len("refs/heads/"):]] = data["sha"]
+            return 0, "{}", ""
+        ref = path[len("refs/heads/"):]
+        if method == "PATCH":
+            if not data.get("force") and self.refs[ref] not in self.commits[data["sha"]][1]:
+                return 1, '{"message":"Update is not a fast forward"}', "gh: Update is not a fast forward (HTTP 422)\n"
+            self.refs[ref] = data["sha"]
+            return 0, "{}", ""
+        if method == "DELETE":
+            del self.refs[ref]
+            return 0, "", ""
+        raise AssertionError(args)
+
+
+class KeepScreensTest(unittest.TestCase):
+    """自動マージのあと、PR の画面を screens/main に積む（scripts/pr_screens.py --keep）。"""
+
+    def keep(self, repo):
+        with contextlib.redirect_stderr(io.StringIO()):
+            return pr_screens.keep("someone/app", 9, repo, wait=lambda seconds: None)
+
+    def test_前の画面と_PR_の画面の_どちらのコミットにも届く(self):
+        repo = FakeScreensRepo(main={"notices.png": "old"}, pr={"notices.png": "new"})
+        before, after = repo.refs["screens/main"], repo.refs["screens/pr-9"]
+        self.assertEqual(self.keep(repo), 0)
+        self.assertEqual(repo.files("screens/main"), {"notices.png": "new"})
+        self.assertLessEqual({before, after}, repo.reachable("screens/main"))
+        self.assertNotIn("screens/pr-9", repo.refs)
+
+    def test_PR_の画像にない画面は_前の_main_から引き継ぐ(self):
+        # PR の CI のあとで main に入った画面は、その PR の画像にはない。消さずに残す
+        repo = FakeScreensRepo(main={"notices.png": "old", "editor.png": "e", "editor.log": "l"}, pr={"notices.png": "new", "added.png": "a"})
+        self.assertEqual(self.keep(repo), 0)
+        self.assertEqual(repo.files("screens/main"), {"notices.png": "new", "added.png": "a", "editor.png": "e", "editor.log": "l"})
+
+    def test_main_の画面がまだなければ_PR_の画面をそのまま置く(self):
+        repo = FakeScreensRepo(pr={"notices.png": "new"})
+        self.assertEqual(self.keep(repo), 0)
+        self.assertEqual(repo.files("screens/main"), {"notices.png": "new"})
+        self.assertNotIn("screens/pr-9", repo.refs)
+
+    def test_PR_の画面がなければ_何もしない(self):
+        repo = FakeScreensRepo(main={"notices.png": "old"})
+        before = dict(repo.refs)
+        self.assertEqual(self.keep(repo), 0)
+        self.assertEqual(repo.refs, before)
+
+    def test_ほかのマージと重なったら_取り直してやり直す(self):
+        repo = FakeScreensRepo(main={"notices.png": "old"}, pr={"notices.png": "new"})
+
+        def other_merge(r):
+            r.refs["screens/main"] = r.commit(r.tree({"notices.png": "old", "other.png": "o"}), [r.refs["screens/main"]])
+        repo.fail[("PATCH", "refs/")] = [other_merge]
+        self.assertEqual(self.keep(repo), 0)
+        self.assertEqual(repo.files("screens/main"), {"notices.png": "new", "other.png": "o"})
+
+    def test_積めなければ_失敗と知らせ_main_も_PR_の画面も消さない(self):
+        for step in [("GET", "ref/heads/screens/main"), ("GET", "ref/heads/screens/pr-9"), ("GET", "trees/"), ("POST", "trees"), ("POST", "commits"), ("PATCH", "refs/")]:
+            with self.subTest(step=step):
+                repo = FakeScreensRepo(main={"notices.png": "old"}, pr={"notices.png": "new"})
+                before = dict(repo.refs)
+                repo.fail[step] = [FakeGh.SERVER_ERROR] * 9
+                self.assertEqual(self.keep(repo), 2)
+                self.assertEqual(repo.refs, before)
+
+
 def _load_sync_docs():
     # ファイル名にハイフンがあり import 文では読めないので、場所を指定して読む
     spec = importlib.util.spec_from_file_location("sync_docs", os.path.join(SCRIPTS, "sync-docs.py"))
@@ -599,6 +725,286 @@ def _load_sync_docs():
 
 
 sync_docs = _load_sync_docs()
+
+
+class CiWorkflowTest(unittest.TestCase):
+    """Mac のジョブを節約しても、「マージされるコミットは Mac で確かめてある」を崩さない。"""
+
+    def setUp(self):
+        with open(os.path.join(HERE, "..", ".github", "workflows", "ci.yml"), encoding="utf-8") as f:
+            self.text = f.read()
+
+    def job(self, name):
+        """jobs の下の1つのジョブの文を、次のジョブの手前まで取り出す。"""
+        lines = self.text.split("\n")
+        start = lines.index("  %s:" % name)
+        end = next((i for i in range(start + 1, len(lines))
+                    if lines[i].startswith("  ") and not lines[i].startswith("   ") and lines[i].strip()),
+                   len(lines))
+        return "\n".join(lines[start:end])
+
+    def condition(self, name):
+        """ジョブの if を、コメントと改行を除いた1行にする。"""
+        body = [x for x in self.job(name).split("\n") if not x.strip().startswith("#")]
+        start = next(i for i, x in enumerate(body) if x.startswith("    if:"))
+        out = [body[start].split("if:", 1)[1].replace(">-", "").strip()]
+        for x in body[start + 1:]:
+            if not x.startswith("      "):
+                break
+            out.append(x.strip())
+        return " ".join(x for x in out if x)
+
+    def step(self, job, name):
+        """ジョブの中の、名前のついた1つのステップの文を取り出す。"""
+        lines = self.job(job).split("\n")
+        start = lines.index("      - name: %s" % name)
+        end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("      - ")), len(lines))
+        return "\n".join(lines[start:end])
+
+    def checkouts(self, job):
+        """ジョブの中の actions/checkout のステップを、それぞれ次のステップの手前まで取り出す。"""
+        lines = self.job(job).split("\n")
+        out = []
+        for i, x in enumerate(lines):
+            if x.strip().startswith("- uses: actions/checkout@"):
+                end = next((j for j in range(i + 1, len(lines)) if lines[j].startswith("      - ")), len(lines))
+                out.append("\n".join(y for y in lines[i:end] if not y.strip().startswith("#")))
+        return out
+
+    @staticmethod
+    def scripts(text):
+        """ワークフローの文から、シェルやスクリプトとして実行される部分（run: と script:）を取り出す。"""
+        lines = text.split("\n")
+        out, i = [], 0
+        while i < len(lines):
+            m = re.match(r"^(\s*)(?:- )?(?:run|script):\s*(.*)$", lines[i])
+            if not m:
+                i += 1
+                continue
+            indent = len(lines[i]) - len(lines[i].lstrip(" "))
+            if lines[i].lstrip().startswith("- "):
+                indent += 2
+            value = m.group(2)
+            i += 1
+            if re.match(r"^[|>][+-]?\d*\s*(#.*)?$", value):
+                block = []
+                while i < len(lines) and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip(" ")) > indent):
+                    block.append(lines[i])
+                    i += 1
+                out.append("\n".join(block))
+            else:
+                out.append(value)
+        return out
+
+    def test_Macのジョブは_holdのないPRとmainでは必ず動く(self):
+        self.assertEqual(
+            self.condition("mac"),
+            "github.event_name == 'push' || "
+            "!contains(github.event.pull_request.labels.*.name, 'hold') || "
+            "contains(github.event.pull_request.labels.*.name, 'mac')")
+
+    def test_自動マージは_PythonとMacのジョブの成功を待つ(self):
+        auto = self.job("automerge")
+        self.assertIn("    needs: [python, mac, screens-note]", auto.split("\n"))
+        # always() や !cancelled() を足すと、飛ばした・落ちたジョブのあとでも動いてしまう
+        self.assertNotIn("always()", auto)
+        self.assertNotIn("cancelled()", auto)
+        self.assertNotIn("continue-on-error", self.job("mac"))
+        self.assertNotIn("continue-on-error", self.job("python"))
+        self.assertNotIn("continue-on-error", self.job("screens-note"))
+
+    def test_自動マージは_holdと下書きとフォークのPRでは動かない(self):
+        self.assertEqual(
+            self.condition("automerge"),
+            "github.event_name == 'pull_request' && !github.event.pull_request.draft && "
+            "github.event.pull_request.head.repo.full_name == github.repository && "
+            "!contains(github.event.pull_request.labels.*.name, 'hold')")
+
+    def test_説明に画面を入れるジョブは_フォークのPRと_Macのジョブを飛ばしたときは動かない(self):
+        self.assertEqual(
+            self.condition("screens-note"),
+            "!cancelled() && github.event_name == 'pull_request' && "
+            "github.event.pull_request.head.repo.full_name == github.repository && "
+            "needs.mac.result != 'skipped'")
+        self.assertIn("    needs: mac", self.job("screens-note").split("\n"))
+
+    def simulate(self, event="pull_request", labels=(), draft=False, fork=False, **outcomes):
+        """ci.yml に書いてある if と needs を読み、どのジョブが動くかを求める。outcomes は、動いたジョブの結果（既定は success）。"""
+        results = {}
+        for name in ["python", "mac", "screens-note", "automerge"]:
+            text = self.job(name)
+            found = re.search(r"^    needs: \[?([^\]\n]*)", text, re.M)
+            needs = [x.strip() for x in found.group(1).split(",")] if found else []
+            success = all(results[x] == "success" for x in needs)
+            cond = self.condition(name) if re.search(r"^    if:", text, re.M) else "true"
+            # GitHub は、条件に状態の関数がなければ「needs がすべて成功」を足す（飛ばされた needs も、成功ではない）
+            run = success or bool(re.search(r"\b(always|cancelled|failure|success)\(\)", cond))
+            code = re.sub(r"contains\(github\.event\.pull_request\.labels\.\*\.name, ('[^']*')\)", r"(\1 in labels)", cond)
+            for old, new in [("github.event_name", "event"), ("github.event.pull_request.head.repo.full_name", "head"), ("github.repository", "'me/app'"),
+                             ("github.event.pull_request.draft", "draft"), ("cancelled()", "False"), ("true", "True"), ("&&", " and "), ("||", " or ")]:
+                code = code.replace(old, new)
+            code = re.sub(r"needs\.([a-z-]+)\.result", r"results['\1']", code)
+            code = re.sub(r"!(?!=)", " not ", code)
+            values = {"event": event, "labels": labels, "draft": draft, "head": "other/app" if fork else "me/app", "results": results}
+            run = run and bool(eval(code.strip(), {"__builtins__": {}}, values))
+            results[name] = outcomes.get(name.replace("-", "_"), "success") if run else "skipped"
+        return results
+
+    def test_どのジョブが動くか_イベントとラベルの組み合わせの表(self):
+        ok, skip = "success", "skipped"
+        table = [
+            # きっかけと PR の状態                                              Mac   説明  自動マージ
+            (dict(event="push"), ok, skip, skip),
+            (dict(), ok, ok, ok),
+            (dict(labels=["mac"]), ok, ok, ok),
+            (dict(labels=["hold"]), skip, skip, skip),
+            (dict(labels=["hold", "mac"]), ok, ok, skip),
+            (dict(draft=True), ok, ok, skip),
+            (dict(draft=True, labels=["hold"]), skip, skip, skip),
+            (dict(fork=True), ok, skip, skip),
+            (dict(fork=True, labels=["hold"]), skip, skip, skip),
+            (dict(fork=True, labels=["hold", "mac"]), ok, skip, skip),
+            (dict(mac="failure"), "failure", ok, skip),
+            (dict(mac="cancelled"), "cancelled", ok, skip),
+            (dict(screens_note="failure"), ok, "failure", skip),
+            (dict(labels=["hold", "mac"], screens_note="failure"), ok, "failure", skip),
+            (dict(python="failure"), ok, ok, skip),
+        ]
+        for case, mac, note, auto in table:
+            with self.subTest(**case):
+                got = self.simulate(**case)
+                self.assertEqual((got["mac"], got["screens-note"], got["automerge"]), (mac, note, auto))
+
+    def test_自動マージは_要る条件がそろったときに必ず動き_それ以外では動かない(self):
+        yes = [False, True]
+        for event, hold, mac, draft, fork in itertools.product(["push", "pull_request"], yes, yes, yes, yes):
+            labels = ["hold"] * hold + ["mac"] * mac
+            for results in itertools.product(["success", "failure"], repeat=3):
+                outcomes = dict(zip(["python", "mac", "screens_note"], results))
+                with self.subTest(event=event, labels=labels, draft=draft, fork=fork, **outcomes):
+                    got = self.simulate(event, labels, draft, fork, **outcomes)
+                    want = event == "pull_request" and not (hold or draft or fork) and set(results) == {"success"}
+                    self.assertEqual(got["automerge"] == "success", want)
+
+    def test_画面を置くステップは_フォークのPRでは動かない(self):
+        # フォークの PR のトークンは読み取りだけなので、push すると CI がいつも赤になる。main への push では動かす
+        step = [x.strip() for x in self.step("mac", "画面を screens/ ブランチにも置く（git だけで見られるようにする）").split("\n")]
+        self.assertIn(
+            "if: always() && (github.event_name == 'push' || "
+            "github.event.pull_request.head.repo.full_name == github.repository)", step)
+
+    def test_チェックのジョブは_取り出しのあとにトークンを残さない(self):
+        # PR のコード（テスト、ビルド、スクリプト）を動かすジョブでは、.git/config にトークンを置かない
+        for job in ["python", "mac", "screens-note"]:
+            found = self.checkouts(job)
+            self.assertTrue(found, job)
+            for text in found:
+                self.assertIn("persist-credentials: false", [x.strip() for x in text.split("\n")], job)
+
+    # run: の中に ${{ }} で直接書いてよいのは、外の人が中身を決められない値だけ。
+    # ブランチ名・題名・本文・ラベル名・作者名などは env: に入れ、シェルの変数として読む（文字列がそのまま命令になるのを防ぐ）
+    SAFE_IN_RUN = {
+        "github.sha",
+        "github.token",
+        "github.repository",
+        "github.run_id",
+        "github.event.pull_request.number",
+        "matrix.python",
+    }
+
+    def unsafe_in_run(self, text):
+        found = []
+        for script in self.scripts(text):
+            for inner in re.findall(r"\$\{\{(.*?)\}\}", script, re.S):
+                if inner.strip() not in self.SAFE_IN_RUN:
+                    found.append(inner.strip())
+        return found
+
+    def workflows(self):
+        folder = os.path.join(HERE, "..", ".github", "workflows")
+        for name in sorted(os.listdir(folder)):
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                yield name, f.read()
+
+    def test_run_の中に直接書く値は_決まった安全なものだけ(self):
+        seen = 0
+        for name, text in self.workflows():
+            seen += len(self.scripts(text))
+            self.assertEqual(self.unsafe_in_run(text), [], "%s: env: 経由にしてください" % name)
+        self.assertTrue(seen)
+
+    def test_run_の中の値の検査は_外の人が決められる値を見つける(self):
+        # 検査そのものが働いていることを、書いてはいけない例で確かめる
+        for bad in ["github.head_ref", "github.base_ref", "github.event.pull_request.title",
+                    "github.event.pull_request.body", "github.event.pull_request.head.ref",
+                    "github.event.pull_request.user.login",
+                    "join(github.event.pull_request.labels.*.name, ',')",
+                    "github.event.pull_request.number && github.head_ref"]:
+            for form in ["      - run: echo \"${{ %s }}\"\n",
+                         "      - name: x\n        run: |\n          echo ok\n\n          echo \"${{%s}}\"\n        env:\n          A: b\n",
+                         "        run: >-\n          echo ${{ %s }}\n",
+                         "      - uses: actions/github-script@v7\n        with:\n          script: |\n            core.info('${{ %s }}')\n"]:
+                with self.subTest(bad=bad, form=form):
+                    self.assertEqual(self.unsafe_in_run(form % bad), [bad])
+        ok = ("      - run: echo ${{ github.sha }} ${{matrix.python}}\n"
+              "        env:\n          REF: ${{ github.head_ref }}\n"
+              "      - name: y\n        if: github.head_ref == 'x'\n        run: |\n          echo \"$REF\"\n"
+              "        env:\n          TITLE: ${{ github.event.pull_request.title }}\n")
+        self.assertEqual(self.unsafe_in_run(ok), [])
+
+    def test_権限の強いきっかけは使わない(self):
+        # pull_request_target と workflow_run は、フォークの PR でも書き込みのトークンとシークレットを持って動く
+        for name, text in self.workflows():
+            code = "\n".join(x.split("#", 1)[0] for x in text.split("\n"))
+            for word in ["pull_request_target", "workflow_run"]:
+                self.assertNotIn(word, code, name)
+
+    def test_ruff_は版を固定して入れる(self):
+        # 版を固定しないと、新しい版の規則で、関係のない PR の lint が急に落ちる
+        installs = [x.strip() for x in self.text.split("\n") if "pip install" in x]
+        self.assertTrue(installs)
+        versions = set()
+        for line in installs:
+            found = re.findall(r"pip install [^|&]*?\bruff(\S*)", line)
+            self.assertTrue(found, line)
+            for v in found:
+                self.assertRegex(v, r"^==\d+\.\d+\.\d+$", line)
+                versions.add(v)
+        self.assertEqual(len(versions), 1, "Python のジョブと Mac のジョブで、同じ版にします")
+
+    def test_ランナーは_標準のものだけを使う(self):
+        # 大きいランナーは public でも課金され、セルフホストは外の人の PR のコードを本人の機械で動かす
+        allowed = {"ubuntu-latest", "macos-15"}
+        folder = os.path.join(HERE, "..", ".github", "workflows")
+        found = []
+        for name in sorted(os.listdir(folder)):
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                for line in f:
+                    if line.split("#", 1)[0].strip().startswith("runs-on:"):
+                        found.append(line.split("#", 1)[0].split("runs-on:", 1)[1].strip())
+        self.assertTrue(found)
+        self.assertEqual(set(found) - allowed, set(), "標準でないランナーがあります（.claude/rules/issues.md）")
+
+    def test_holdを外したときに_CIが動く(self):
+        # hold を外す（unlabeled）と実行が始まり、そこで Mac のジョブが動いてからマージされる
+        types = next(x for x in self.text.split("\n") if x.strip().startswith("types:"))
+        self.assertIn("unlabeled", types)
+
+
+class IssueTemplateTest(unittest.TestCase):
+    """外の人が立てた Issue に、Claude が進めてよい印（claude ラベル）が自動で付かない。"""
+
+    def test_テンプレートは_ラベルを自動で付けない(self):
+        folder = os.path.join(HERE, "..", ".github", "ISSUE_TEMPLATE")
+        names = sorted(os.listdir(folder))
+        self.assertTrue(names)
+        for name in names:
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                for line in f:
+                    with self.subTest(name=name):
+                        self.assertFalse(re.match(r"^labels\s*:", line), line)
+                        if name.endswith(".md"):
+                            self.assertFalse(re.match(r"^\s*labels\s*:", line), line)
 
 
 class SyncDocsTest(unittest.TestCase):
