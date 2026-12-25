@@ -24,8 +24,17 @@ echo "== 仕様書が作れること"
 "$PY" docs/spec/build.py "${TMPDIR:-/tmp}/andoon-spec.html"
 
 echo "== README の生成部分が、コードと合っているか"
-# ずれ（終了コード 1）では止めない。自動マージが直すので、人も CI も待たせない。作れない（2）ときは止める
-"$PY" scripts/sync-docs.py --check || { [ $? = 1 ] && echo "ずれていますが、マージのときに自動で直ります。手元で直すなら python3 scripts/sync-docs.py"; }
+# ずれ（終了コード 1）では止めない。自動マージが直すので、人も CI も待たせない。作れない（2）など、ほかの失敗では止める。
+# 「|| { [ $? = 1 ] && … }」の形では止まらない（set -e は、|| の右側の中の失敗を見逃す）ので、終了コードを受けてから分ける
+rc=0
+"$PY" scripts/sync-docs.py --check || rc=$?
+if [ "$rc" = 1 ]; then
+  echo "ずれていますが、マージのときに自動で直ります。手元で直すなら python3 scripts/sync-docs.py"
+elif [ "$rc" != 0 ]; then
+  # ${rc} と波かっこで区切る。Mac の bash 3.2 は、$rc のすぐあとに全角の文字が続くと、その文字を壊して出す
+  echo "README の生成部分を作れませんでした（終了コード ${rc}）。上の表示を見て直してください"
+  exit "$rc"
+fi
 
 if [ "${1:-}" = mac ]; then
   echo "== Mac アプリのビルド"

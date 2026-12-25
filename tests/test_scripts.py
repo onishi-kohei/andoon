@@ -656,6 +656,54 @@ class SyncDocsTest(unittest.TestCase):
         self.assertIn(done.returncode, (0, 1), done.stderr.decode())
 
 
+class CheckShTest(unittest.TestCase):
+    """scripts/check.sh の、README の生成部分を確かめる行。
+
+    本物の check.sh を、何もしない代役の Python（PYTHON）で動かす。lint もテストも仕様書の生成も素通りするので、
+    結果を決めるのは sync-docs.py --check の終了コードを受ける行だけになる（先に走るテストが落ちるから止まる、に頼らない）。
+    """
+
+    DONE = "すべて通りました"
+    GUIDE = "ずれていますが"
+
+    def run_check(self, code):
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(d))
+        fake = os.path.join(d, "python")
+        with open(fake, "w", encoding="utf-8") as f:
+            f.write('#!/bin/bash\ncase "$*" in *"sync-docs.py --check"*) exit %d;; esac\nexit 0\n' % code)
+        os.chmod(fake, 0o755)
+        done = subprocess.run(["bash", os.path.join(SCRIPTS, "check.sh")], env=dict(os.environ, PYTHON=fake),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return done.returncode, done.stdout.decode()
+
+    def test_ずれがなければ_案内を出さずに通す(self):
+        code, out = self.run_check(0)
+        self.assertEqual(code, 0, out)
+        self.assertIn(self.DONE, out)
+        self.assertNotIn(self.GUIDE, out)
+
+    def test_ずれ_終了コード1_は_案内を出して通す(self):
+        code, out = self.run_check(1)
+        self.assertEqual(code, 0, out)
+        self.assertIn(self.GUIDE, out)
+        self.assertIn(self.DONE, out)
+
+    def test_作れない_終了コード2_ときは_同じ終了コードで止まる(self):
+        code, out = self.run_check(2)
+        self.assertEqual(code, 2, out)
+        self.assertNotIn(self.DONE, out)
+        self.assertNotIn(self.GUIDE, out)
+
+    def test_それ以外の_0でない終了コードでも止まる(self):
+        for rc in (3, 127, 139):
+            with self.subTest(rc=rc):
+                code, out = self.run_check(rc)
+                self.assertEqual(code, rc, out)
+                self.assertNotIn(self.DONE, out)
+                self.assertNotIn(self.GUIDE, out)
+
+
 class SpecBuildTest(unittest.TestCase):
     """機能仕様書。表はコードから作り、説明のない種類があれば止まる。"""
 

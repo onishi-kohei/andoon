@@ -1,11 +1,12 @@
 """設定と秘密情報。トークンは設定ファイルに書かず macOS キーチェーンに置く。"""
 import copy
 import json
+import math
 import os
 import re
-import shutil
 import subprocess
 import sys
+import time
 
 SERVICE = "andoon"
 # アプリの名前が「見回り番（Mimawari）」だったころの置き場所。初回の起動で引き継ぐために読む（legacy.py）
@@ -78,8 +79,8 @@ def _merge(base, over, path="", skipped=None):
             if skipped is None:
                 raise
             skipped.append("%s%s（%s）" % (path, k, e))
-            if k == "enabled":
-                base[k] = False  # オンかオフか読めないサービスは、読みに行かない側に倒す
+            if k == "enabled" and isinstance(base.get(k), bool):
+                base[k] = False  # オンかオフか読めないサービスは、読みに行かない側に倒す。もとからない場所には足さない
     return base
 
 
@@ -111,8 +112,9 @@ def _gather(v):
 
 
 def _usd(v):
-    if not 0 < v:
-        raise ConfigError("費用の上限は0より大きくしてください")
+    # 無限大は「0より大きい」を通ってしまい、上限がないのと同じになる
+    if not (0 < v and math.isfinite(v)):
+        raise ConfigError("費用の上限は0より大きい、限りのある数にしてください")
 
 
 def _days(v):
@@ -201,16 +203,61 @@ def read():
     if not skipped:
         return c, []
     return c, ["config.json に読めないところがありました: %s。そこだけ初期値で動かしています。"
-               "元のファイルは %s に残しました" % ("、".join(skipped), backup(path()))]
+               "%s" % ("、".join(skipped), kept(path()))]
 
 
 def backup(p):
-    """読めなかったファイルを、上書きされる前に別名で残す。残した名前を返す。"""
-    tmp = p + ".bak.tmp"
-    with open(p, "rb") as src, os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as dst:
-        shutil.copyfileobj(src, dst)
-    os.replace(tmp, p + ".bak")
-    return os.path.basename(p) + ".bak"
+    """読めなかったファイルを、上書きされる前に別名（.bak）で残す。残した名前を返す。
+
+    前の退避と中身が違うときは、前の退避を日時つきの名前に移してから置く。同じ名前に重ねると、
+    読めない状態が2回続いたとき（別の版を行き来する、手で直そうとして書き間違える）に、最初の退避がなくなる。
+    """
+    bak, tmp = p + ".bak", p + ".bak.tmp"
+    with open(p, "rb") as f:
+        body = f.read()
+    try:
+        with open(bak, "rb") as f:
+            if f.read() == body:
+                return os.path.basename(bak)  # 同じ中身なら増やさない。起動のたびに退避がたまらないように
+        previous = True
+    except FileNotFoundError:
+        previous = False
+    try:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+            f.write(body)
+        if previous:
+            _set_aside(bak)
+        os.replace(tmp, bak)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return os.path.basename(bak)
+
+
+def _set_aside(bak):
+    """前の退避に、退避した日時の名前を付ける。すでにある名前は使わない。"""
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(os.stat(bak).st_mtime))
+    os.chmod(bak, 0o600)  # 手で置かれた退避でも、本人だけが読めるようにしてから残す
+    for n in range(1, 1000):
+        try:
+            # rename は、同じ名前があると黙って置き換える。link は、あれば失敗するので、置き換えが起きない
+            os.link(bak, "%s.%s%s" % (bak, stamp, "-%d" % n if n > 1 else ""))
+            return
+        except FileExistsError:
+            continue
+    raise OSError("前の退避に付ける名前が空いていません")
+
+
+def kept(p):
+    """問題の知らせの末尾に付ける、元のファイルをどこに残したかの文。
+
+    退避に失敗しても、起動は止めない。止めると、空きがないだけで画面が何も出せなくなる。
+    """
+    try:
+        return "元のファイルは %s に残しました" % backup(p)
+    except OSError as e:
+        return ("元のファイルを別名で残せませんでした（%s）。このまま保存すると、読めなかったところは元に戻せません。"
+                "先に %s を別の場所へ写してください" % (e, os.path.basename(p)))
 
 
 def write_json(p, obj):
