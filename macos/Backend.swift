@@ -263,6 +263,8 @@ struct Reply: Decodable {
     var error: String?
     var config: Config?
     var saved: [String: Bool]?
+    /// 設定（config）が見本のものか
+    var demo: Bool?
     /// 設定画面の目のボタン（secret_show）の返事にだけ入る、トークンの値。受け取った画面が隠すときに捨てる。ほかへ写さない、記録しない
     var value: String?
     var checks: [Check]?
@@ -283,8 +285,42 @@ struct NoticeArgs: Encodable { var id: Int }
 struct RunArgs: Encodable { var id: Int; var act: String; var text: String? }
 struct FlowArgs: Encodable { var workflow: Workflow }
 struct FlowIdArgs: Encodable { var id: String; var on: Bool? }
-struct SaveArgs: Encodable { var config: Config; var secrets: [String: String] }
+/// demo は、この設定を読んだときの返事にあった印。見本の設定が本当の設定に書かれるのを、裏側でも断るために渡す
+struct SaveArgs: Encodable { var config: Config; var secrets: [String: String]; var demo: Bool }
 struct SecretArgs: Encodable { var name: String }
+
+/// 設定画面が読み込んだ設定。読めていない間は中身を持たない。前に読んだ設定（見本のものを含む）が残っていると、
+/// それを「保存」で本当の設定に書けてしまうため。画面に依存しないのは、tests/bridge から確かめるため。
+struct LoadedSettings {
+    var config: Config?
+    private(set) var demo = false
+    /// 読み込めなかった理由
+    private(set) var error: String?
+    private var turn = 0
+
+    /// 読み込みを始める。前の中身は、返事を待たずに捨てる。返す番号を finish に渡す
+    mutating func begin() -> Int {
+        turn += 1
+        config = nil
+        error = nil
+        return turn
+    }
+
+    /// 返事を受け取る。使える設定が入ったときだけ true。あとから始めた読み込みがあれば、遅れて届いた返事は使わない
+    mutating func finish(_ mine: Int, _ r: Reply) -> Bool {
+        guard mine == turn else { return false }
+        guard r.ok, let c = r.config, let from = r.demo else {
+            error = r.error ?? "裏側の返事に設定が入っていませんでした"
+            return false
+        }
+        config = c
+        demo = from
+        return true
+    }
+
+    /// 裏側が入れ替わったときに、読み直しが要るか。見本と通常が同じままなら、入力の途中の内容を残す
+    func needsReload(demo now: Bool) -> Bool { config == nil || demo != now }
+}
 
 /// Python を子プロセスとして動かし、1行1件の JSON で会話する。呼び出しも通知もメインスレッドで行う。
 final class Backend {
@@ -309,6 +345,8 @@ final class Backend {
     private var nextID = 1
     private var fatal: String?
     private var stopped = false
+    /// 裏側が動いていない理由。入っている間は、返事が来ることがないので、送らずにすぐ失敗を返す
+    private var gone: String?
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
@@ -341,15 +379,22 @@ final class Backend {
         process.terminationHandler = { [weak self] _ in
             DispatchQueue.main.async { self?.ended() }
         }
-        try process.run()
+        do {
+            try process.run()
+        } catch {
+            gone = "裏側を起動できませんでした"
+            throw error
+        }
     }
 
-    func stop() {
-        stopped = true
+    /// quietly でなければ、裏側がひとりでに止まったときと同じように知らせる（自己テスト用）
+    func stop(quietly: Bool = true) {
+        stopped = quietly
         try? input.fileHandleForWriting.close()
     }
 
     func send<A: Encodable>(_ op: String, _ args: A, done: @escaping (Reply) -> Void = { _ in }) {
+        if let gone { return done(Reply(ok: false, error: gone)) }
         let id = nextID
         nextID += 1
         waiting[id] = done
@@ -401,6 +446,7 @@ final class Backend {
     }
 
     private func ended() {
+        gone = "裏側が止まりました"
         for done in waiting.values { done(Reply(ok: false, error: "裏側が止まりました")) }
         waiting = [:]
         if !stopped { onEnd?(fatal ?? "裏側が止まりました") }
