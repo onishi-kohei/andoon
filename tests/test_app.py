@@ -926,6 +926,30 @@ class KeepSettingsTest(unittest.TestCase):
                 config.load()
         self.assertEqual(config.parse({"budget": {"daily_usd": 1e300}})["budget"]["daily_usd"], 1e300)
 
+    def test_every_number_must_be_finite(self):
+        self.home()
+        numbers = [(k,) for k, v in config.DEFAULTS.items() if type(v) in (int, float)] + [
+            (k, n) for k, d in config.DEFAULTS.items() if isinstance(d, dict) for n, v in d.items() if type(v) in (int, float)]
+        for keys in (("watch_seconds",), ("retention_days",), ("gather_seconds",), ("atlassian", "due_within_days"), ("budget", "call_usd")):
+            self.assertIn(keys, numbers)
+        for keys in numbers:  # あとから足した数字の項目も、ここで確かめる
+            for text in ("Infinity", "-Infinity", "NaN", "1e999", "1" + "0" * 400, "-1" + "0" * 400):
+                with self.subTest(keys=keys, text=text[:9]):
+                    body = text
+                    for k in reversed(keys):
+                        body = '{"%s": %s}' % (k, body)
+                    with open(config.path(), "w", encoding="utf-8") as f:
+                        f.write('{"about_me": "残る", ' + body[1:])
+                    c, problems = config.read()
+                    self.assertEqual({k: v for k, v in c.items() if not k.startswith("_")}, dict(config.DEFAULTS, about_me="残る"))
+                    self.assertEqual(len(problems), 1)
+                    self.assertIn(".".join(keys), problems[0])
+                    self.assertLess(len(problems[0]), 300)  # 桁の多い値を、そのまま画面に出さない
+                    with self.assertRaises(config.ConfigError):
+                        config.load()
+        c = config.parse({"watch_seconds": 90.5, "retention_days": 30, "atlassian": {"due_within_days": 0}})
+        self.assertEqual((c["watch_seconds"], c["retention_days"], c["atlassian"]["due_within_days"]), (90.5, 30, 0))
+
     def test_read_survives_any_shape(self):
         self.home()
         for raw in ([], "x", {"budget": 3}, {"slack": []}, {"work_hours": [1, 2]}, {"github": {"repos": "a/b"}}):
