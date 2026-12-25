@@ -58,5 +58,28 @@ for shot in "editor-slack-places:t-slack-mention:C1:" "editor-slack-reply:t-slac
   fi
   kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
 done
+
+# 設定画面で、目のボタンを押してトークンを1つ表示した状態（自己テスト secret-timeout が、ボタンと同じ処理で押す）。
+# 見本データなので、写るのは作りものの値（andoon/demo.py の SECRETS）。本物のキーチェーンは読まない。
+# 表示は30秒で隠れるので、アプリが「secret-shown: 名前」を書いたらすぐ撮る。
+name=settings-secret-shown; log="build/screens/$name.log"
+"$APP" --demo --page settings --selftest secret-timeout >"$log" 2>&1 &
+pid=$!
+for _ in $(seq 60); do
+  kill -0 "$pid" 2>/dev/null || break
+  grep -q "^secret-shown: \|^selftest: " "$log" && grep -q "^windows: " "$log" && break
+  sleep 1
+done
+if ! kill -0 "$pid" 2>/dev/null; then
+  echo "NG: $name の画面で終了しました"; tail -20 "$log"; status=1
+else
+  if ! grep -q "^secret-shown: slack" "$log" || grep -q "^selftest: " "$log"; then
+    echo "NG: $name でトークンが表示されていません"; cat "$log"; status=1
+  fi
+  osascript -e 'tell application "System Events" to set frontmost of (first process whose unix id is '"$pid"') to true' 2>/dev/null || true
+  sleep 1
+  screencapture -x "build/screens/$name.png" 2>/dev/null || echo "（$name は撮れませんでした）"
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+fi
 ls -la build/screens
 exit $status

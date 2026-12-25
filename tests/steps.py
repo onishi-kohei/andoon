@@ -1,4 +1,5 @@
 """シナリオのステップの定義。アプリは、外のサービスと Claude を代役に差し替えて動かす。"""
+import contextlib
 import copy
 import io
 import json
@@ -208,6 +209,13 @@ def _(w):
     w.mac_selftest("editor-multiline")
 
 
+@step(r"設定画面で、登録済みのトークンの目のボタンを押して表示し、(もう一度押す|そのまま待つ|別の画面へ移る)")
+def _(w, then):
+    # 見本データなので、表示されるのは作りものの値。アプリは項目の名前だけを標準エラーに書く
+    name = {"もう一度押す": "secret-toggle", "そのまま待つ": "secret-timeout", "別の画面へ移る": "secret-leave"}[then]
+    w.mac_selftest(name, timeout=120 if name == "secret-timeout" else 60)
+
+
 @step(r"ワークフロー「([^」]+)」の編集画面を、場所「([^」]+)」を選んだ状態で開いて起動する")
 def _(w, name, place):
     # 起動の引数には ID を渡す。シナリオには、利用者が画面で見る名前を書く
@@ -342,6 +350,12 @@ def _(w):
     assert (got.get("places"), got.get("hint")) == ("0", "true"), "アプリの報告: %s" % w.mac_result
 
 
+@step(r"表示は (\d+) 秒ほどで隠れている")
+def _(w, n):
+    got = [x.split()[-1] for x in w.mac_output().splitlines() if x.startswith("secret-hidden-after:")]
+    assert len(got) == 1 and int(n) - 2 <= int(got[0]) <= int(n) + 5, "隠れるまでの秒数の記録は %r でした" % got
+
+
 @step(r"編集画面が開いていて、場所の選択肢が (\d+) つあり、(\d+) つが選ばれている")
 def _(w, places, chosen):
     got = w.mac_editor()
@@ -456,9 +470,11 @@ def home(w, which="new"):
     """保存先（new）と、以前の名前の保存先（old）。最初に呼んだときに、環境とキーチェーンを差し替える。"""
     if not w.undo:
         def secret(name, service=config.SERVICE):
+            w.__dict__.setdefault("key_reads", []).append((service, name))
             return w.keychain.get((service, name), "")
 
         def set_secret(name, value):
+            w.__dict__.setdefault("key_writes", []).append(name)
             w.keychain[(config.SERVICE, name)] = value
         for p in (mock.patch.dict(os.environ, {"ANDOON_HOME": os.path.join(w.dir.name, "new"),
                                                "ANDOON_LEGACY_HOME": os.path.join(w.dir.name, "old")}),
@@ -487,9 +503,11 @@ def launch(w, demo_mode=False):
 
 
 def stand_in(w):
-    """Slack への送り先を代役にする。本物には接続しない。設定を保存すると送り先が作り直されるので、そのあとにも呼ぶ。"""
+    """Slack への送り先と Claude を代役にする。本物には接続しない。設定を保存すると送り先が作り直されるので、そのあとにも呼ぶ。"""
     if not w.host.demo:
         w.host.app.sources = [w.slack]
+        # 呼び出しだけを差し替える（準備の確認や設定の受け渡しは、本物の部品のまま動かす）
+        w.host.app.engine.ask = w.engine.ask
 
 
 def running(w):
@@ -702,6 +720,211 @@ def _(w):
                 assert OLD_TOKEN.encode() not in f.read(), "%s にトークンが書かれていました" % name
 
 
+# ---- 登録したトークンの一時表示（features/secrets.feature）----
+# 画面と同じ道（1行の命令 → 1行の返事）を通す。裏側が画面へ書いた行を、あとで全部調べるため。
+
+# 目印の入った、作りもののトークン。アプリが出すものの中にこの値の一部でもあれば、値が漏れている。
+# ほかの文章と偶然に重ならないよう、ありふれた並び（連番など）は入れない
+MARK = {name: "%sQ7mjrsh%sZk4wVx9Tb2" % (prefix, name.replace("_", "").upper()[::-1]) for name, prefix in config.SECRETS.items()}
+PIECE = 8
+
+
+def leaked(text, value=None):
+    """text に、目印の値の一部（どこの 8 字でも。逆さに書いたものも）があれば、その値の名前を返す。"""
+    for name, v in MARK.items() if value is None else [("", value)]:
+        for i in range(len(v) - PIECE + 1):
+            if v[i:i + PIECE] in text or v[i:i + PIECE][::-1] in text:
+                return name or "値"
+    return None
+
+
+def own_tmp(w):
+    """一時ファイルの置き場を、シナリオの保存先の隣にする。裏側が一時フォルダに何か書いても、あとで探せるように。"""
+    home(w)
+    if not w.__dict__.get("tmp"):
+        w.tmp = os.path.join(w.dir.name, "tmp")
+        os.makedirs(w.tmp)
+        p = mock.patch.object(tempfile, "tempdir", w.tmp)
+        p.start()
+        w.undo.append(p.stop)
+
+
+def wrote(w):
+    """裏側が画面へ書いた行（返事と通知）。"""
+    return w.host.out.getvalue().splitlines()
+
+
+def ask(w, op, args):
+    asked = w.__dict__.setdefault("asked", [])
+    asked.append(op)
+    err = io.StringIO()
+    # 実際のアプリでは、標準エラーは error.log に入る。裏側が print したもの（標準出力）も、
+    # 起動のときに標準エラーへ付け替えてあるので、同じ error.log に入る。両方を集める
+    with contextlib.redirect_stderr(err), contextlib.redirect_stdout(err):
+        w.host.reply({"id": len(asked), "op": op, "args": args})
+    w.stderr = w.__dict__.get("stderr", "") + err.getvalue()
+    return [r for r in map(json.loads, wrote(w)) if r.get("id") == len(asked)][-1]
+
+
+@step(r"キーチェーンに「(.+)」のトークンがある")
+def _(w, name):
+    own_tmp(w)
+    w.keychain[(config.SERVICE, name)] = MARK[name]
+
+
+@step(r"キーチェーンに 4 種類のトークンがすべてある")
+def _(w):
+    own_tmp(w)
+    assert len(MARK) == 4
+    for name, value in MARK.items():
+        w.keychain[(config.SERVICE, name)] = value
+
+
+@step(r"設定ファイルに、4 種類のトークンを使う受け取り先が書かれている")
+def _(w):
+    put(w, "config.json", {"slack": {"channels": {CHANNEL: "決済"}}, "github": {"repos": ["acme/api"]},
+                           "atlassian": {"site": "https://acme.atlassian.net", "email": "me@example.com",
+                                         "jira_projects": ["PAY"], "confluence_spaces": ["DEV"]}})
+
+
+@step(r"見本でアプリを起動する")
+def _(w):
+    home(w)
+    w.key_reads = []
+    launch(w, demo_mode=True)
+    w.undo.append(w.host.tmp.cleanup)  # 見本の一時フォルダ。データベースを閉じたあとで片づく
+
+
+@step(r"設定画面で「(.+)」のトークンの表示を求める")
+def _(w, name):
+    w.before_show = len(w.__dict__.get("key_reads", []))
+    w.shown = ask(w, "secret_show", {"name": name})
+
+
+@step(r"設定画面にない名前((?:「[^」]*」)+)で、トークンの表示を求める")
+def _(w, quoted):
+    names = re.findall(r"「([^」]*)」", quoted)
+    assert len(names) > 1 and all(n not in config.SECRETS for n in names), names
+    w.before_show = len(w.__dict__.get("key_reads", []))
+    w.shown_all = [(n, ask(w, "secret_show", {"name": n})) for n in names]
+
+
+@step(r"どの表示も断られ、返事に値はない")
+def _(w):
+    for name, r in w.shown_all:
+        text = json.dumps(r, ensure_ascii=False)
+        assert r["ok"] is False and "value" not in r, "「%s」への返事の項目は %r でした" % (name, sorted(r))
+        assert not leaked(text) and not leaked(text, OLD_TOKEN), "「%s」への返事に値がありました" % name
+
+
+@step(r"設定画面で 4 種類のトークンの表示を順に求める")
+def _(w):
+    for name, value in MARK.items():
+        r = ask(w, "secret_show", {"name": name})
+        assert r.get("value") == value, "%s の表示の返事は %r でした" % (name, sorted(r))
+
+
+@step(r"設定を取り直し、接続を確認し、通らない操作をして、通知も出す")
+def _(w):
+    def refuse(method, url, headers, data=None):
+        raise sources.SourceError("HTTP 401")
+    # 接続の確認は、トークンを持った本物の受信側で行う（通信だけを、断る代役にする）
+    w.host.app.sources = host.build_sources(w.host.c, w.store)
+    assert sorted(s.name for s in w.host.app.sources) == ["atlassian", "github", "slack"]
+    with mock.patch.object(sources, "http_json", refuse), mock.patch.object(w.host, "ready"):
+        checks = ask(w, "check", {})["checks"]
+    assert len(checks) > 4 and not all(c["ok"] for c in checks), "接続の確認は %r でした" % checks
+    stand_in(w)
+    saved = ask(w, "config_get", {})["saved"]
+    assert all(saved.values()), "登録済みは %r でした" % saved
+    for op, args in (("secret_show", {"name": "ほかの名前"}), ("secret_show", {}), ("secret_show", {"name": [MARK["slack"]]}),
+                     ("知らない命令", {}), ("wf_test", {"id": "ない"}), ("config_save", {"config": {}, "secrets": {}}),
+                     ("notice", {"id": None})):  # 最後のものは、記録に例外の中身が残る道（「操作でエラー」）を通す
+        r = ask(w, op, args)
+        assert not r["ok"] and r["error"], "%s は通らないはずが、%r でした" % (op, r)
+    w.host.app.notify("知らせ", "トークンを表示しました", "notices")
+    w.host.say({"event": "state", "state": w.host.app.state()})  # 定期的に画面へ届く状態と同じもの
+
+
+@step(r"表示用の返事に、「(.+)」のトークンの値がある")
+def _(w, name):
+    assert w.shown.get("ok") and w.shown.get("value") == MARK[name], "返事の項目は %r でした" % sorted(w.shown)
+
+
+@step(r"トークンの値を含む返事は、その (\d+) 回だけ")
+def _(w, n):
+    ask(w, "config_get", {})
+    w.host.say({"event": "state", "state": w.host.app.state()})
+    got = [x for x in wrote(w) if leaked(x)]
+    assert len(got) == int(n), "トークンの値を含む行は %d 行でした" % len(got)
+
+
+@step(r"表示用の返事のほかに、アプリが出したもののどこにもトークンの値はない")
+def _(w):
+    lines = wrote(w)
+    shows = [x for x in lines if json.loads(x).get("ok") and "value" in json.loads(x)]
+    assert len(shows) == len(MARK), "表示用の返事は %d 行でした" % len(shows)
+    assert any('"event": "notify"' in x for x in lines) and any('"event": "state"' in x for x in lines)
+    rest = "\n".join(x for x in lines if x not in shows)
+    logged = "\n".join(r["text"] for r in w.store.q("SELECT text FROM log"))
+    assert "操作でエラー" in logged, "通らない操作が記録に残っていません: %r" % logged
+    places = {"画面への行": rest, "標準エラー（error.log）": w.stderr, "記録": logged,
+              "状態": json.dumps(w.host.app.state(), ensure_ascii=False)}
+    w.store.db.commit()
+    # 保存先だけでなく、シナリオの一時フォルダ（own_tmp）も含めて、書かれたファイルを全部見る
+    for folder, _dirs, names in os.walk(w.dir.name):
+        for name in names:
+            with open(os.path.join(folder, name), "rb") as f:
+                places["ファイル " + os.path.relpath(os.path.join(folder, name), w.dir.name)] = f.read().decode("utf-8", "replace")
+    assert any(k.endswith(".db") for k in places), "保存先のデータベースを調べていません: %r" % sorted(places)
+    assert tempfile.gettempdir() == w.tmp, "一時フォルダが差し替わっていません"
+    for where, text in places.items():
+        # 値の全体だけでなく、一部（前・中・後ろのどこの 8 字でも）と、その逆さを探す
+        assert not leaked(text), "%s に %s のトークンの値（一部を含む）がありました" % (where, leaked(text))
+
+
+@step(r"キーチェーンへの書き込みは (\d+) 回")
+def _(w, n):
+    assert w.shown.get("value"), "表示できていません: %r" % sorted(w.shown)
+    got = w.__dict__.get("key_writes", [])
+    assert len(got) == int(n), "キーチェーンへの書き込みは %r でした" % got
+
+
+@step(r"表示は断られ、返事に値はない")
+def _(w):
+    assert w.shown["ok"] is False and "value" not in w.shown, "返事の項目は %r でした" % sorted(w.shown)
+    text = json.dumps(w.shown, ensure_ascii=False)
+    assert not leaked(text) and not leaked(text, OLD_TOKEN)
+
+
+@step(r"断りの文に「(.+)」とある")
+def _(w, text):
+    assert text in w.shown["error"], "断りの文は「%s」でした" % w.shown["error"]
+
+
+@step(r"キーチェーンの読み出しは、表示のためには起きていない")
+def _(w):
+    got = w.key_reads[w.before_show:]
+    assert got == [], "読み出しは %r でした" % got
+
+
+@step(r"表示用の返事の値は「(.+)」で始まり、「(.+)」のトークンの値ではない")
+def _(w, head, name):
+    value = w.shown.get("value", "")
+    assert w.shown.get("ok") and value.startswith(head), "返事は ok=%r、値の頭は %r でした" % (w.shown.get("ok"), value[:4])
+    assert not leaked(value) and not value.startswith(config.SECRETS[name] or "\0")
+
+
+@step(r"見本で 4 種類のトークンの表示をすべて求めても、キーチェーンの読み出しは 1 回も起きていない")
+def _(w):
+    # 返事が通るか断られるかではなく、読み出しの回数で確かめる。見本に作りものの値がない項目（未登録の見本）も含める
+    assert len(config.SECRETS) == 4
+    for name in config.SECRETS:
+        ask(w, "secret_show", {"name": name})
+    ask(w, "config_get", {})
+    assert w.key_reads == [], "読み出しは %r でした" % w.key_reads
+
+
 # ---- 送る文面の改行（features/message.feature）----
 # 画面と同じく、選択肢（wf_meta）のひな形から定義を作り、保存の口（wf_save）を通す。定義を直接は書き込まない。
 
@@ -742,10 +965,14 @@ def _(w):
     w.host.do("config_save", {"config": f, "secrets": {}})
 
 
-@step(r"「([^」]+)」の文面を" + LINES + r"にして、ワークフロー「([^」]+)」を保存する")
-def _(w, label, quoted, n, name):
+# 画面の言葉（文面、依頼文）と、定義の欄の名前
+FIELD = {"文面": "text", "依頼文": "prompt"}
+
+
+@step(r"「([^」]+)」の(文面|依頼文)を" + LINES + r"にして、ワークフロー「([^」]+)」を保存する")
+def _(w, label, field, quoted, n, name):
     catalog = running(w).do("wf_meta", {})["catalog"]
-    st = dict([s for s in catalog["steps"] if s["key"] == step_key(w, label)][0]["blank"], text=lines(quoted, n))
+    st = dict([s for s in catalog["steps"] if s["key"] == step_key(w, label)][0]["blank"], **{FIELD[field]: lines(quoted, n)})
     if st["type"] == "slack_post":
         st["channel"] = catalog["channels"][0]["key"]
     save_flow(w, dict(catalog["blank"], name=name, trigger=dict(catalog["blank"]["trigger"], when=[]), steps=[st]))
@@ -765,12 +992,22 @@ def _(w):
     w.drain()
 
 
-@step(r"ワークフロー「([^」]+)」の「([^」]+)」の文面は" + LINES)
-def _(w, name, label, quoted, n):
+@step(r"ワークフロー「([^」]+)」の「([^」]+)」の(文面|依頼文)は" + LINES)
+def _(w, name, label, field, quoted, n):
     flows = [x for x in wire(w.host.app.state()["workflows"]) if x["name"] == name]
     assert flows, "ワークフロー「%s」がありません" % name
-    got = [s["text"] for s in flows[0]["steps"] if s["type"] == step_key(w, label)]
-    assert got == [lines(quoted, n)], "文面は %s でした" % "、".join(shown(t) for t in got)
+    got = [s[FIELD[field]] for s in flows[0]["steps"] if s["type"] == step_key(w, label)]
+    assert got == [lines(quoted, n)], "%sは %s でした" % (field, "、".join(shown(t) for t in got))
+
+
+@step(r"Claude への依頼は" + LINES + r"で、資料の前に入っている")
+def _(w, quoted, n):
+    assert len(w.engine.calls) == 1, "Claude を呼んだ回数は %d 回でした" % len(w.engine.calls)
+    # 依頼文は「依頼: 」から資料（<data>）の手前まで。改行も空行も、1字も変えずに入っていること
+    ask = w.engine.calls[0]["prompt"].split("<data>")[0]
+    assert "\n依頼: " in ask, "依頼の行がありません: %r" % ask
+    got = ask.split("\n依頼: ", 1)[1]
+    assert got == lines(quoted, n) + "\n", "依頼は %s でした" % shown(got)
 
 
 @step(r"確認待ちの内容は" + LINES)

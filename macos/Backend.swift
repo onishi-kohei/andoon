@@ -241,6 +241,8 @@ struct Reply: Decodable {
     var error: String?
     var config: Config?
     var saved: [String: Bool]?
+    /// 設定画面の目のボタン（secret_show）の返事にだけ入る、トークンの値。受け取った画面が隠すときに捨てる。ほかへ写さない、記録しない
+    var value: String?
     var checks: [Check]?
     var catalog: Catalog?
     var templates: [Workflow]?
@@ -260,6 +262,7 @@ struct RunArgs: Encodable { var id: Int; var act: String; var text: String? }
 struct FlowArgs: Encodable { var workflow: Workflow }
 struct FlowIdArgs: Encodable { var id: String; var on: Bool? }
 struct SaveArgs: Encodable { var config: Config; var secrets: [String: String] }
+struct SecretArgs: Encodable { var name: String }
 
 /// Python を子プロセスとして動かし、1行1件の JSON で会話する。呼び出しも通知もメインスレッドで行う。
 final class Backend {
