@@ -103,32 +103,76 @@ func checkSettings(_ r: Reply) {
   guard r.config != nil, r.demo == true, all.allSatisfy({ $0 }) else { print("NG: 設定の読み込みの扱いが違います \(all)"); exit(6) }
   print("settings-load ok")
 }
+func check(_ ok: Bool, _ what: String) { guard ok else { print("NG: \(what)"); exit(7) } }
 let b = Backend(); var n = 0; var approved = false; var saved = false; var canned = false; var secrets = 0; var loads = 0; var picked: [String] = []
-b.onState = { s in n += 1
+// まだ来ていない返事と通知。1つでも残っているうちは成功にせず、時間切れで何が来なかったかを出す
+var left: Set = ["wf_save", "wf_save（不正な定義）", "wf_toggle", "wf_test", "approve 1", "approve 2", "確認待ちの通知", "知らせの通知"]
+var latest = AppState(); var mine: Workflow?; var asked = 0; var sent: [String] = []; var finished = false
+func arrived(_ what: String) { left.remove(what); finish() }
+// 承認の返事。2つは裏側で同時に処理され、どちらが先に通るかは決まっていない。通るのは1つだけで、もう1つは断られる
+func approval(_ what: String, _ text: String, _ r: Reply) {
+  print(what, r.ok, r.error ?? "")
+  if r.ok { sent.append(text) } else { check(r.error == "すでに処理済みです", "\(what) が、二重実行とは別の理由で断られました: \(r.error ?? "理由なし")") }
+  left.remove(what)
+  if !left.contains("approve 1"), !left.contains("approve 2") { check(sent.count == 1, "同じ確認待ちへの2回の承認のうち、\(sent.count) 回が通りました（1回だけのはず）") }
+  finish() }
+// 返事と通知がそろい、承認した実行も終わったら、裏側に残った結果を確かめて終える
+func finish() {
+  let s = latest
+  guard canned, !finished, left.isEmpty, let run = s.runs.first(where: { $0.id == asked }),
+        !["waiting", "sending", "queued", "running"].contains(run.state) else { return }
+  finished = true
+  let replies = run.trail.filter { $0.note.contains("のスレッドに返信: ") }
+  check(run.state == "done" && replies.count == 1 && replies[0].note.hasSuffix("のスレッドに返信: " + sent[0]), "承認した文面「\(sent[0])」で1回だけ送った記録になっていません: \(run.state) \(run.trail)")
+  let sends = s.log.filter { $0.kind == "send" && $0.text.contains(run.wfName) }.count
+  check(sends == 1, "承認した返信の送信の記録が \(sends) 件です（1件のはず）")
+  print("approve ok", sent[0])
+  // 止めたあとの一覧でも、オン・オフのほかは保存した内容のまま。断られた定義は増えていない
+  var off = mine!; off.enabled = false
+  check(s.workflows.filter { $0.name == off.name } == [off], "保存して止めたワークフローが、一覧では違います: \(s.workflows.filter { $0.name == off.name })")
+  check(s.workflows.count == 7 && s.workflows.filter { !$0.enabled }.map { $0.id } == ["t-jira-update", off.id], "一覧の数か、止めたワークフローが違います")
+  check(s.runs.contains { $0.test && $0.wfName == s.workflows.first { $0.id == "t-morning" }?.name }, "試し実行が、実行の一覧にありません")
+  print("workflows ok")
+  b.stop(); DispatchQueue.main.asyncAfter(deadline: .now() + 1) { print("states", n)
+    guard failsNow(b) else { print("NG: 止まった裏側への命令に、失敗が返りません"); exit(6) }
+    print("stopped ok"); exit(0) } }
+b.onState = { s in n += 1; latest = s
   if !saved, s.workflows.count == 6 { saved = true
     // 設定画面の目のボタン（secret_show）。見本では作りものの値が返る。未登録の項目と、設定画面にない名前は、値なしで断られる
-    b.send("config_get", NoArgs()) { r in print("saved-keys", (r.saved ?? [:]).filter { $0.value }.keys.sorted(), (r.saved ?? [:]).filter { !$0.value }.keys.sorted()); checkSettings(r); loads += 1 }
+    b.send("config_get", NoArgs()) { r in print("saved-keys", (r.saved ?? [:]).filter { $0.value }.keys.sorted(), (r.saved ?? [:]).filter { !$0.value }.keys.sorted())
+      check(r.saved?["slack"] == true && r.saved?["github"] == true && r.saved?["atlassian"] == false, "登録済みのトークンの印が違います: \(r.saved ?? [:])"); checkSettings(r); loads += 1 }
     b.send("secret_show", SecretArgs(name: "slack")) { r in if r.ok, r.value?.hasPrefix("見本の値-") == true { secrets += 1 } }
     for name in ["atlassian", "mimawari", ""] {
       b.send("secret_show", SecretArgs(name: name)) { r in if !r.ok, r.value == nil, r.error?.isEmpty == false { secrets += 1 } } }
     b.send("wf_meta", NoArgs()) { r in
       let c = r.catalog!; print("catalog", c.events.map { $0.key }.count, c.steps.count, r.templates!.count, c.events[0].places)
-      var w = c.blank; w.name = "自作"; w.steps[0].connectors = "slack"
+      check(r.templates!.map { $0.id } == s.workflows.map { $0.id }, "ひな形が、見本のワークフローと合いません")
+      // 初期値と違う値を入れる。途中で欄が落ちると初期値に戻るので、保存の返事と比べて分かる。含む言葉は、見本の投稿で動き出さないもの
+      var w = c.blank; w.name = "自作"; w.always.toggle(); w.maxPerHour = 7; w.trigger.contains = ["見本にない言葉"]
+      var ask = c.steps.first { $0.key == "claude" }!.blank; ask.prompt = "{{body}} を要約"; ask.connectors = "slack"; ask.stopIfUnneeded.toggle(); ask.model = "sonnet"
+      w.steps[0].alert.toggle(); w.steps.insert(ask, at: 0)
       // 編集画面で場所を選んだときと同じく、選択肢の key を定義に入れる。保存の返事も、あとから届く一覧も、同じ場所のままであること
       picked = c.events.first { $0.key == w.trigger.event }!.places.prefix(1).map { $0.key }; w.trigger.places = picked
       b.send("wf_save", FlowArgs(workflow: w)) { r in print("save", r.ok, r.workflow?.id.isEmpty == false, r.workflow?.steps[0].stopIfUnneeded as Any)
         guard !picked.isEmpty, r.workflow?.trigger.places == picked
         else { print("NG: 選んだ場所 \(picked) が、保存の返事では \(r.workflow?.trigger.places ?? []) です"); exit(5) }
+        var want = w; want.id = r.workflow!.id
+        check(r.ok && !want.id.isEmpty && r.workflow == want, "保存の返事が、送った定義と違います\n  送った: \(want)\n  返事: \(r.workflow!)")
+        mine = want; arrived("wf_save")
         var bad = w; bad.steps = []
-        b.send("wf_save", FlowArgs(workflow: bad)) { r in print("bad", r.ok, r.error ?? "") }
-        b.send("wf_toggle", FlowIdArgs(id: r.workflow!.id, on: false))
-        b.send("wf_test", FlowIdArgs(id: "t-morning", on: nil)) { r in print("test", r.ok) } } } }
-  if let w = s.runs.first(where: { $0.state == "waiting" && !$0.test && $0.pendingLabel?.contains("返信") == true }), !approved { approved = true
+        b.send("wf_save", FlowArgs(workflow: bad)) { r in print("bad", r.ok, r.error ?? "")
+          check(!r.ok && r.workflow == nil && r.error?.contains("やること") == true, "やることのない定義が、理由を付けて断られません"); arrived("wf_save（不正な定義）") }
+        b.send("wf_toggle", FlowIdArgs(id: want.id, on: false)) { r in check(r.ok, "wf_toggle が失敗しました: \(r.error ?? "")"); arrived("wf_toggle") }
+        b.send("wf_test", FlowIdArgs(id: "t-morning", on: nil)) { r in print("test", r.ok); check(r.ok, "wf_test が失敗しました: \(r.error ?? "")"); arrived("wf_test") } } } }
+  if let w = s.runs.first(where: { $0.state == "waiting" && !$0.test && $0.pendingLabel?.contains("返信") == true }), !approved { approved = true; asked = w.id
     print("waiting:", w.wfName, "|", w.pendingLabel!, "|", w.note ?? "")
-    b.send("run", RunArgs(id: w.id, act: "approve", text: "編集後")) { r in print("approve", r.ok, r.error ?? "") }
-    b.send("run", RunArgs(id: w.id, act: "approve", text: "二重")) { r in print("approve2", r.ok, r.error ?? "") } }
+    check(w.pending?.isEmpty == false && w.note?.isEmpty == false, "確認待ちに、送る文面か、止めた理由がありません")
+    b.send("run", RunArgs(id: w.id, act: "approve", text: "編集後")) { approval("approve 1", "編集後", $0) }
+    b.send("run", RunArgs(id: w.id, act: "approve", text: "二重")) { approval("approve 2", "二重", $0) } }
   if !canned, let r = s.runs.first(where: { $0.wfName.contains("定型文") && $0.state == "done" }) { canned = true
     print("auto:", r.trail.map { $0.label + "=" + $0.note }.joined(separator: " / "))
+    let text = s.workflows.first { $0.name == r.wfName }!.steps.first { $0.type == "reply" }!.text
+    check(r.trail.count == 2 && r.trail[0].note.hasSuffix(": " + text), "定型文の返信が、定義の文面「\(text)」で送られていません")
     print("flows", s.workflows.count, "notices", s.notices.count, "disabled", s.workflows.filter { !$0.enabled }.map { $0.name })
     guard secrets == 4 else { print("NG: secret_show の返事が違います（合っていたのは \(secrets)/4）"); exit(4) }
     print("secret-show ok")
@@ -136,11 +180,13 @@ b.onState = { s in n += 1
     let kept = s.workflows.first { $0.name == "自作" }?.trigger.places
     guard !picked.isEmpty, kept == picked else { print("NG: 選んだ場所 \(picked) が、保存後の一覧では \(kept ?? []) です"); exit(5) }
     print("places ok", picked)
-    b.stop(); DispatchQueue.main.asyncAfter(deadline: .now() + 1) { print("states", n)
-      guard failsNow(b) else { print("NG: 止まった裏側への命令に、失敗が返りません"); exit(6) }
-      print("stopped ok"); exit(0) } } }
-b.onNotify = { print("NOTIFY", $0, "|", $1.prefix(30), "|", $2) }
+  }
+  finish() }
+b.onNotify = { print("NOTIFY", $0, "|", $1.prefix(30), "|", $2)
+  if $0.hasPrefix("確認待ち: "), $2 == "review" { arrived("確認待ちの通知") }
+  if $0.hasPrefix("定型文で返信しました"), $2 == "notices" { arrived("知らせの通知") } }
 b.onEnd = { print("END", $0 ?? ""); exit(1) }
 try! b.start(python: CommandLine.arguments[1], code: CommandLine.arguments[2], demo: true, log: NSTemporaryDirectory() + "andoon-bridge.log")
-DispatchQueue.main.asyncAfter(deadline: .now() + 60) { print("timeout"); exit(2) }
+DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
+  print("NG: 時間切れです。来なかったもの: \(left.sorted())、確認待ち: \(approved)、承認した実行: \(latest.runs.first { $0.id == asked }?.state ?? "なし")、定型文の返信: \(canned)"); exit(2) }
 dispatchMain()
