@@ -22,17 +22,24 @@ jobs:
       matrix:
         python: ["3.10", "3.13"]  # 3.9 は Mac のジョブで、利用者と同じ /usr/bin/python3 を使って確かめる
     steps:
+      # ここから先は PR のコード（テスト、チェック）を動かすので、取り出しのあとに .git/config へトークンを残さない
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install --quiet ruff
+      # 版は固定する（新しい版の規則で、関係のない PR が急に落ちないように）。上げ方は .claude/rules/python.md
+      - run: python -m pip install --quiet ruff==0.17.8
       - run: bash scripts/check.sh
       - name: 振る舞いを変える PR に、シナリオの変更があるか
         if: github.event_name == 'pull_request'
-        run: bash scripts/check-bdd.sh "origin/${{ github.base_ref }}" "${{ join(github.event.pull_request.labels.*.name, ',') }}"
+        # ブランチ名とラベル名は外の人が決められる文字列なので、run: に直接書かず、env: からシェルの変数として渡す
+        run: bash scripts/check-bdd.sh "origin/$BASE_REF" "$LABELS"
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
 
   mac:
     name: Mac でのビルドと動作
@@ -49,12 +56,16 @@ jobs:
     permissions:
       contents: write
     steps:
+      # PR のコード（テスト、ビルド）を動かすので、取り出しのあとに .git/config へトークンを残さない。
+      # 画面の push は、下のステップが URL にトークンを付けて行う
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: 利用者の Mac と同じ Python でテスト
         run: /usr/bin/python3 --version && /usr/bin/python3 -m unittest discover -s tests
       - name: ビルドと、画面と裏側の会話
         run: |
-          python3 -m pip install --quiet --break-system-packages ruff || python3 -m pip install --quiet ruff
+          python3 -m pip install --quiet --break-system-packages ruff==0.17.8 || python3 -m pip install --quiet ruff==0.17.8
           bash scripts/check.sh mac
       - name: 起動して落ちないことを確かめ、画面を撮る
         run: bash scripts/screens.sh
@@ -64,19 +75,26 @@ jobs:
           name: screens
           path: build/screens
           if-no-files-found: warn
+      # フォークの PR のトークンは読み取りだけで、push すると必ず失敗する。同じリポジトリの PR と main のときだけ置く
+      # （フォークの PR の画面は、上の成果物 screens から見られる）
       - name: 画面を screens/ ブランチにも置く（git だけで見られるようにする）
-        if: always()
+        if: always() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
         run: |
-          name="screens/${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || 'main' }}"
+          name="screens/${PR:+pr-}${PR:-main}"
           cd build/screens && rm -rf .git && git init -q -b "$name"
           git add -A . && git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -q -m "画面: ${{ github.sha }}"
           git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" "$name"
+        env:
+          PR: ${{ github.event.pull_request.number }}
 
   automerge:
     name: 自動マージ
     needs: [python, mac]
+    # 自動マージするのは、このリポジトリのブランチから出た PR だけ。フォークの PR は対象にしない
+    # （本人が中身を読んでからマージする。トークンも読み取りだけなので、動かしても失敗する）
     if: >-
       github.event_name == 'pull_request' && !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
       !contains(github.event.pull_request.labels.*.name, 'hold')
     runs-on: ubuntu-latest
     permissions:
@@ -84,7 +102,8 @@ jobs:
       pull-requests: write
       issues: write  # 「Closes #番号」の Issue を、マージのあとで閉じるため
     steps:
-      # gh pr merge が手元のブランチを触らないよう、作業フォルダの直下ではなく src/ に取り出す
+      # gh pr merge が手元のブランチを触らないよう、作業フォルダの直下ではなく src/ に取り出す。
+      # このジョブの取り出しはトークンを残す（persist-credentials は既定のまま）。ドキュメントの直しを PR のブランチに push するため
       - uses: actions/checkout@v4
         with:
           path: src
