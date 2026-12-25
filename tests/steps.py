@@ -353,6 +353,16 @@ def _(w, then):
     w.mac_selftest(name, timeout=120 if name == "secret-timeout" else 60)
 
 
+@step(r"設定画面を開いたあとで裏側が止まり、設定を読み直す")
+def _(w):
+    w.mac_selftest("settings-load-failure")
+
+
+@step(r"設定画面を開いたあとで裏側が止まり、読み込めなかった画面で「もう一度読み込む」を押す")
+def _(w):
+    w.mac_selftest("settings-load-retry")
+
+
 @step(r"ワークフロー「([^」]+)」の編集画面を、場所「([^」]+)」を選んだ状態で開いて起動する")
 def _(w, name, place):
     # 起動の引数には ID を渡す。シナリオには、利用者が画面で見る名前を書く
@@ -513,6 +523,60 @@ def _(w, a, b):
              ("/comments/9", {"body": at_cut(b, sources.GITHUB_MAX), "user": {"login": "sato"}})])
 
 
+@step(r"「([^」]+)」をきっかけに、Claude に聞いてから「([^」]+)」と知らせるワークフローが有効")
+def _(w, label, title):
+    event = next(k for k, v in wf.EVENTS.items() if v[0] == label)
+    w.flows.append(dict(wf.WORKFLOW, id="w-from", name="相手を知らせる", trigger=dict(wf.TRIGGER, event=event), steps=[
+        dict(wf.STEP, type="claude", prompt="要点をまとめてください"), dict(wf.STEP, type="notify", title=title, text="{{title}} {{body}}")]))
+
+
+@step(r"自分の GitHub のアカウント名は「(.+)」")
+def _(w, name):
+    w.my_login = name
+
+
+@step(r"表示名が「(.+)」の人から、(Slack の自分宛ての投稿|Jira のコメント|Confluence のメンション|GitHub のレビュー依頼)が届く")
+def _(w, name, what):
+    """相手の名前は、送り主のほかに、前の会話の発言者、文中のメンション、担当者、個人スペースの名前としても現れる。全部に入れる。"""
+    now = datetime.now().astimezone().isoformat()
+    person = {"accountId": "A", "displayName": name}
+    conf = dict(config.DEFAULTS["atlassian"], site="https://a.atlassian.net", email="e")
+    if what.startswith("Slack"):
+        t = time.time()
+        first = {"ts": "%f" % (t - 30), "user": "U1", "text": "確認中です"}
+        ev = {"type": "message", "channel": "C1", "user": "U1", "text": "<@ME> <@U1> です", "ts": "%f" % t, "thread_ts": first["ts"]}
+
+        def fake(method, url, headers, data=None):
+            if "auth.test" in url:
+                return {"ok": True, "user_id": "ME", "url": "https://t.slack.com/"}
+            if "users.info" in url:
+                return {"ok": True, "user": {"profile": {"display_name": "自分" if "user=ME" in url else name}}}
+            return {"ok": True, "messages": [first, ev]}
+        with mock.patch.object(sources, "http_json", fake):
+            items, closed = sources.Slack(w.app.c["slack"], "x", w.app.store).on_message(ev)
+        w.app.take(items, closed)
+        w.drain()
+    elif what.startswith("Jira"):
+        body = {"type": "paragraph", "content": [{"type": "mention", "attrs": {"text": "@" + name}}, {"type": "text", "text": " へ"}]}
+        issue = {"key": "PAY-1", "fields": {"summary": "直す", "updated": now, "status": {"name": "進行中"}, "assignee": person,
+                                            "comment": {"comments": [{"author": person, "updated": "x", "body": body}]}}}
+        fetched(w, sources.Atlassian(dict(conf, jira_projects=["PAY"]), "t", w.app.store),
+                [("myself", {"accountId": "ME"}), ("duedate+%3C%3D", {"issues": []}), ("search/jql", {"issues": [issue]})])
+    elif what.startswith("Confluence"):
+        page = {"id": 1, "title": "%s の手順" % name, "version": {"number": 2, "when": now, "by": person}, "space": {"key": "DEV", "name": name},
+                "body": {"view": {"value": "<p>%s さんへ</p>" % name}}, "_links": {"webui": "/spaces/DEV/pages/1"}}
+        fetched(w, sources.Atlassian(dict(conf, confluence_spaces=["DEV"]), "t", w.app.store),
+                [("myself", {"accountId": "ME"}), ("content/search", {"results": [page]})])
+    else:
+        api = "https://api.github.com/repos/o/r/"
+        note = {"id": "1", "reason": "review_requested", "updated_at": now,
+                "subject": {"title": "直す", "type": "PullRequest", "url": api + "pulls/7", "latest_comment_url": api + "issues/comments/9"}}
+        fetched(w, sources.GitHub({"repos": ["o/r"]}, "t", w.app.store),
+                [("/user", {"login": getattr(w, "my_login", "me")}), ("/notifications", [note]),
+                 ("/pulls/7", {"number": 7, "body": "説明", "user": {"login": name}}),
+                 ("/comments/9", {"body": "見てください", "user": {"login": name}})])
+
+
 @step(r"Jira の課題「(\S+) (.+)」の期限が近づく")
 def _(w, key, summary):
     project = key.rsplit("-", 1)[0]
@@ -591,6 +655,14 @@ def _(w):
     after = mac_saved(w)
     assert after == w.mac_before, "保存先の %s が書き換わりました。\n前: %s\n後: %s" % (
         wf.FILE, w.mac_before.decode("utf-8", "replace"), after.decode("utf-8", "replace"))
+
+
+@step(r"設定画面は、(読み込めなかったことを出していて、「保存」は押せない|設定の中身を出していて、「保存」が押せる)")
+def _(w, want):
+    # アプリが、描かれた画面の種類と、「保存」が押せるかを、変わるたびに1行書く（App.swift の settingsTest）。最後の行がいまの画面
+    got = [x for x in w.mac_output().splitlines() if x.startswith("settings: ")]
+    line = "settings: failed savable=false" if want.startswith("読み込めなかった") else "settings: ready savable=true"
+    assert got and got[-1] == line, "「%s」のはずが、設定画面の記録は %r でした" % (line, got)
 
 
 @step(r"保存された返信と投稿の文面は、どちらも (\d+) 行のまま")
@@ -1069,6 +1141,17 @@ def _(w):
         pass  # 見本では保存を断る
     demo_host.do("wf_toggle", {"id": demo_host.app.flows[0]["id"], "on": False})
     launch(w)
+
+
+@step(r"見本で設定画面を開いてチャンネルをすべて外し、ふつうに起動し直してから、その画面の中身を保存する")
+def _(w):
+    # 見本のチャンネルの ID（C1 など）は形の検査で断られる。それに頼らずに断ることを見るため、外しておく
+    got = launch(w, demo_mode=True).do("config_get", {})
+    got["config"]["slack"]["channels"] = []
+    launch(w)
+    # 画面（SaveArgs）と同じく、読んだときの返事にあった印を、そのまま付けて返す
+    w.answer = ask(w, "config_save", {"config": got["config"], "secrets": {}, "demo": got.get("demo")})
+    stand_in(w)
 
 
 def channels(w):
