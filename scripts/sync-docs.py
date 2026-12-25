@@ -62,7 +62,7 @@ def block_vars():
 
 def block_access():
     return md_table(["権限", "時間切れ"], [
-        [a["label"] + ("（「Claude を呼ぶ」を足したときの初期値）" if a["default"] else ""), "%d分" % a["minutes"]]
+        [a["label"] + ("（「Claude を呼ぶ」を足したときの初期値）" if a["default"] else ""), a["timeout"]]
         for a in docdata.access()])
 
 
