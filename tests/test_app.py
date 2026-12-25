@@ -143,6 +143,94 @@ class WorkflowRunTest(Base):
         self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("waiting", []))
         self.assertIn("時間がたった", self.runs()[0]["note"])
 
+    def later(self, minutes):
+        """時計だけを進める（本当には待たない）。"""
+        real = time.time
+        clock = mock.patch("time.time", lambda: real() + minutes * 60)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def morning(self, a):
+        a.c.update(workdays=list(range(7)), _start=0, _end=24 * 60)
+
+    NIGHT = {"work_hours": ["00:00", "00:01"], "workdays": []}
+
+    def test_event_that_waited_too_long_never_writes_automatically(self):
+        # 受け付けたときは新しくても、実行するときに30分を超えていれば確認待ち（安全の約束 5）
+        a = self.app([flow([step("reply", text="x", confirm=False)])], **self.NIGHT)
+        a.take([item()], [])
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.runs()[0]["late"]), ("queued", 0))
+        self.later(31)
+        self.morning(a)
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("waiting", []))
+        self.assertIn("時間がたった", self.runs()[0]["note"])
+        # 本人が確かめたあとは、その内容で実行できる
+        a.approve(self.runs()[0]["id"], "x")
+        self.assertEqual(self.slack.sent, [("reply", "x")])
+
+    def test_event_that_waited_a_little_still_writes_automatically(self):
+        a = self.app([flow([step("reply", text="x", confirm=False)])], **self.NIGHT)
+        a.take([item()], [])
+        self.later(29)
+        self.morning(a)
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("done", [("reply", "x")]))
+
+    def test_event_without_time_counts_from_when_it_was_found(self):
+        # 期限の出来事には起きた時刻がない。見つけた時刻から数える
+        a = self.app([flow([step("slack_post", channel="C1", text="期限です", confirm=False)], event="jira.due")], **self.NIGHT)
+        due = item(uid="jira-due:PAY-1", source="jira", kind="jira.due", tags=("soon",), place_id="PAY", place="PAY")
+        due["at"] = None
+        a.take([due], [])
+        self.later(31)
+        self.morning(a)
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("waiting", []))
+
+    def test_event_without_time_found_in_work_hours_writes_automatically(self):
+        a = self.app([flow([step("slack_post", channel="C1", text="期限です", confirm=False)], event="jira.due")])
+        due = item(uid="jira-due:PAY-1", source="jira", kind="jira.due", tags=("soon",), place_id="PAY", place="PAY")
+        due["at"] = None
+        a.take([due], [])
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("done", [("C1", "期限です")]))
+
+    def post_at_nine(self, **conf):
+        a = self.app([flow([step("slack_post", channel="C1", text="朝です", confirm=False)], event="schedule", time="09:00")], **conf)
+        a.at = {"watch": 9e9, "sweep": 9e9}
+        return a
+
+    def test_schedule_started_late_still_writes_automatically(self):
+        # 定時を過ぎてから起動した日（スリープ明けなど）は、起動後にそのまま実行する。遅れて始まるのはふつうの使い方
+        a = self.post_at_nine()
+        a.tick(datetime(2026, 12, 24, 13, 0))
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("done", [("C1", "朝です")]))
+
+    def test_schedule_that_waited_too_long_in_the_queue_never_writes_automatically(self):
+        # 定時のきっかけには出来事がない。実行待ちに入った時刻から数える
+        a = self.post_at_nine()
+        a.tick(datetime(2026, 12, 24, 9, 0))
+        self.store.set("paused", True)
+        self.drain(a)
+        self.later(31)
+        self.store.set("paused", False)
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("waiting", []))
+
+    def test_retry_long_after_the_event_never_writes_automatically(self):
+        a = self.app([flow([step("claude", prompt="p"), step("reply", text="{{claude}}", confirm=False)])])
+        with mock.patch.object(self.eng, "ask", side_effect=BudgetError("今日の上限")):
+            a.take([item()], [])
+            self.drain(a)
+        self.assertEqual(self.runs()[0]["state"], "failed")
+        self.later(31)
+        a.decide(self.runs()[0]["id"], "retry")
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("waiting", []))
+
     def test_stop_if_unneeded(self):
         a = self.app([flow([step("claude", prompt="p", stop_if_unneeded=True), step("notify", title="x")])], FakeEngine(needed=False))
         a.take([item()], [])
