@@ -188,6 +188,7 @@ Slack アプリは**1人に1つ**作ってください。共用すると、出�
 | `andoon/engine.py` | Claude Code の呼び出し、権限、費用上限 |
 | `scripts/sync-docs.py` | この README の表のうち、コードから作る部分の生成 |
 | `scripts/pr_screens.py` | PR の説明に、画面の変更前・変更後の画像を入れる |
+| `scripts/automerge.py` | 自動マージの、マージと、PR の本文に挙げた Issue を閉じる手順 |
 | `requirements-ci.txt`、`scripts/lock-ci.py` | CI と手元のチェックの道具（`ruff`）の版とハッシュと、それを作るスクリプト。アプリには入らない |
 
 ## 開発の進め方
