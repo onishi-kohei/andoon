@@ -22,5 +22,6 @@ Closes #
 - [ ] 振る舞い・画面・設定・手順を変えた場合、README・仕様書・`.claude/` の文章を直した（.claude/rules/docs.md の対応表）
 - [ ] 画面を変えた場合、CI が説明に入れた before / after の画像を開いて、自分の目で見た
 - [ ] 「安全の約束」（.claude/rules/safety.md）に触れる場合、`hold` を付けた
+- [ ] `reviewed` は付けていない（付けるのは、実装とは別のエージェント。.claude/rules/review.md）
 
 ## 確かめられなかったこと
