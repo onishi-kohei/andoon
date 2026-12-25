@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 from datetime import datetime
 from unittest import mock
@@ -1167,6 +1168,66 @@ def _(w):
     raise AssertionError("保存が失敗しませんでした")
 
 
+def overlap(w, commands):
+    """画面からの命令を、本物の入口（Host.loop）に続けて流す。最初の書き込みは、次の書き込みが追いつくまで（最長 0.5 秒）待たせる。"""
+    second, count, guard, real = threading.Event(), [], threading.Lock(), os.fsync
+
+    def slow(fd):
+        real(fd)
+        with guard:
+            count.append(fd)
+            first = len(count) == 1
+        if first:
+            second.wait(0.5)
+        else:
+            second.set()
+    start = len(w.host.out.getvalue())
+    lines = [json.dumps({"id": 1000 + n, "op": op, "args": args}) + "\n" for n, (op, args) in enumerate(commands)]
+    with mock.patch.object(config.os, "fsync", slow):
+        w.host.loop(lines)
+        end = time.time() + 20
+        while time.time() < end:
+            got = [json.loads(x) for x in w.host.out.getvalue()[start:].splitlines()]
+            w.replies = [x for x in got if (x.get("id") or 0) >= 1000]
+            if len(w.replies) == len(commands):
+                return
+            time.sleep(0.01)
+    raise AssertionError("返事は %d 件中 %d 件でした" % (len(commands), len(w.replies)))
+
+
+@step(r"チャンネルを「(.+)」「(.+)」「(.+)」に変える設定の保存が、続けて届いて重なる")
+def _(w, *labels):
+    forms = []
+    for label in labels:
+        f = form(w)
+        # 長さも変える。短いほうが長いほうの上に重なると、後ろに余りが残って読めなくなる
+        f["slack"]["channels"] = [{"key": CHANNEL, "value": label}]
+        f["about_me"] = label * (4000 // (len(forms) * 10 + 1))
+        forms.append(f)
+    w.forms = dict(zip(labels, forms))
+    overlap(w, [("config_save", {"config": f, "secrets": {}}) for f in forms])
+
+
+def flow_id(w, name):
+    return next(x["id"] for x in w.host.app.flows if x["name"] == name)
+
+
+@step(r"ワークフロー「([^」]+)」と「([^」]+)」を停止にする操作が、続けて届いて重なる")
+def _(w, *names):
+    overlap(w, [("wf_toggle", {"id": flow_id(w, n), "on": False}) for n in names])
+
+
+@step(r"ワークフロー「([^」]+)」を、停止、再開、停止と続けて押し、保存が重なる")
+def _(w, name):
+    overlap(w, [("wf_toggle", {"id": flow_id(w, name), "on": on}) for on in (False, True, False)])
+
+
+@step(r"保存先に、書きかけのまま残った「([^」]+)」と「([^」]+)」がある")
+def _(w, *names):
+    for name in names:
+        put(w, name, '{"slack": {"chan')
+
+
 @step(r"見本で試してから、ふつうに起動し直す")
 def _(w):
     demo_host = launch(w, demo_mode=True)
@@ -1202,6 +1263,32 @@ def _(w, label):
 @step(r"受け取るチャンネルに「(.+)」はない")
 def _(w, label):
     assert label not in channels(w), "受け取るチャンネルは %r でした" % channels(w)
+
+
+@step(r"重なった保存は、どれも失敗していない")
+def _(w):
+    bad = [x for x in w.replies if not x["ok"]]
+    assert not bad, "失敗した返事は %r でした" % bad
+
+
+@step(r"設定のファイルの中身は、チャンネル「(.+)」にした保存と完全に同じ")
+def _(w, label):
+    with open(config.path(), encoding="utf-8") as f:
+        got = f.read()
+    want = {k: v for k, v in host.from_form(w.forms[label]).items() if not k.startswith("_")}
+    assert got == json.dumps(want, ensure_ascii=False, indent=2), "ファイルの中身が違います（%d 字、始まりは %r）" % (len(got), got[:80])
+
+
+@step(r"ワークフロー「([^」]+)」は停止になっている")
+def _(w, name):
+    got = [x["enabled"] for x in w.host.app.flows if x["name"] == name]
+    assert got == [False], "「%s」の有効の印は %r でした" % (name, got)
+
+
+@step(r"保存先に、書きかけのファイルはない")
+def _(w):
+    left = [x for x in os.listdir(config.data_dir()) if x.endswith(".tmp")]
+    assert not left, "残っているのは %r でした" % left
 
 
 @step(r"1日の費用の上限は (\d+) ドル")
