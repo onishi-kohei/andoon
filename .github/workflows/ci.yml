@@ -36,6 +36,14 @@ jobs:
 
   mac:
     name: Mac でのビルドと動作
+    # Mac のランナーは高く、同時に動かせる数も少ない。`hold` が付いている間（＝まだマージしない間）は動かさず、
+    # `hold` を外したとき（自動マージの直前）に必ず動かす。`hold` のまま Mac で確かめたいとき
+    # （@mac のシナリオの赤を見る、画面を撮る）は、PR に `mac` ラベルを付ける。
+    # 自動マージは needs でこのジョブの成功を待つので、飛ばした実行ではマージされない。
+    if: >-
+      github.event_name == 'push' ||
+      !contains(github.event.pull_request.labels.*.name, 'hold') ||
+      contains(github.event.pull_request.labels.*.name, 'mac')
     runs-on: macos-15
     timeout-minutes: 20
     permissions:
