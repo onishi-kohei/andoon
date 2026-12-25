@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -105,6 +106,48 @@ class CiWorkflowTest(unittest.TestCase):
             out.append(x.strip())
         return " ".join(x for x in out if x)
 
+    def step(self, job, name):
+        """ジョブの中の、名前のついた1つのステップの文を取り出す。"""
+        lines = self.job(job).split("\n")
+        start = lines.index("      - name: %s" % name)
+        end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("      - ")), len(lines))
+        return "\n".join(lines[start:end])
+
+    def checkouts(self, job):
+        """ジョブの中の actions/checkout のステップを、それぞれ次のステップの手前まで取り出す。"""
+        lines = self.job(job).split("\n")
+        out = []
+        for i, x in enumerate(lines):
+            if x.strip().startswith("- uses: actions/checkout@"):
+                end = next((j for j in range(i + 1, len(lines)) if lines[j].startswith("      - ")), len(lines))
+                out.append("\n".join(y for y in lines[i:end] if not y.strip().startswith("#")))
+        return out
+
+    @staticmethod
+    def scripts(text):
+        """ワークフローの文から、シェルやスクリプトとして実行される部分（run: と script:）を取り出す。"""
+        lines = text.split("\n")
+        out, i = [], 0
+        while i < len(lines):
+            m = re.match(r"^(\s*)(?:- )?(?:run|script):\s*(.*)$", lines[i])
+            if not m:
+                i += 1
+                continue
+            indent = len(lines[i]) - len(lines[i].lstrip(" "))
+            if lines[i].lstrip().startswith("- "):
+                indent += 2
+            value = m.group(2)
+            i += 1
+            if re.match(r"^[|>][+-]?\d*\s*(#.*)?$", value):
+                block = []
+                while i < len(lines) and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip(" ")) > indent):
+                    block.append(lines[i])
+                    i += 1
+                out.append("\n".join(block))
+            else:
+                out.append(value)
+        return out
+
     def test_Macのジョブは_holdのないPRとmainでは必ず動く(self):
         self.assertEqual(
             self.condition("mac"),
@@ -121,11 +164,98 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertNotIn("continue-on-error", self.job("mac"))
         self.assertNotIn("continue-on-error", self.job("python"))
 
-    def test_自動マージは_holdと下書きでは動かない(self):
+    def test_自動マージは_holdと下書きとフォークのPRでは動かない(self):
         self.assertEqual(
             self.condition("automerge"),
             "github.event_name == 'pull_request' && !github.event.pull_request.draft && "
+            "github.event.pull_request.head.repo.full_name == github.repository && "
             "!contains(github.event.pull_request.labels.*.name, 'hold')")
+
+    def test_画面を置くステップは_フォークのPRでは動かない(self):
+        # フォークの PR のトークンは読み取りだけなので、push すると CI がいつも赤になる。main への push では動かす
+        step = [x.strip() for x in self.step("mac", "画面を screens/ ブランチにも置く（git だけで見られるようにする）").split("\n")]
+        self.assertIn(
+            "if: always() && (github.event_name == 'push' || "
+            "github.event.pull_request.head.repo.full_name == github.repository)", step)
+
+    def test_チェックのジョブは_取り出しのあとにトークンを残さない(self):
+        # PR のコード（テスト、ビルド）を動かすジョブでは、.git/config にトークンを置かない
+        for job in ["python", "mac"]:
+            found = self.checkouts(job)
+            self.assertTrue(found, job)
+            for text in found:
+                self.assertIn("persist-credentials: false", [x.strip() for x in text.split("\n")], job)
+
+    # run: の中に ${{ }} で直接書いてよいのは、外の人が中身を決められない値だけ。
+    # ブランチ名・題名・本文・ラベル名・作者名などは env: に入れ、シェルの変数として読む（文字列がそのまま命令になるのを防ぐ）
+    SAFE_IN_RUN = {
+        "github.sha",
+        "github.token",
+        "github.repository",
+        "github.run_id",
+        "github.event.pull_request.number",
+        "matrix.python",
+    }
+
+    def unsafe_in_run(self, text):
+        found = []
+        for script in self.scripts(text):
+            for inner in re.findall(r"\$\{\{(.*?)\}\}", script, re.S):
+                if inner.strip() not in self.SAFE_IN_RUN:
+                    found.append(inner.strip())
+        return found
+
+    def workflows(self):
+        folder = os.path.join(HERE, "..", ".github", "workflows")
+        for name in sorted(os.listdir(folder)):
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                yield name, f.read()
+
+    def test_run_の中に直接書く値は_決まった安全なものだけ(self):
+        seen = 0
+        for name, text in self.workflows():
+            seen += len(self.scripts(text))
+            self.assertEqual(self.unsafe_in_run(text), [], "%s: env: 経由にしてください" % name)
+        self.assertTrue(seen)
+
+    def test_run_の中の値の検査は_外の人が決められる値を見つける(self):
+        # 検査そのものが働いていることを、書いてはいけない例で確かめる
+        for bad in ["github.head_ref", "github.base_ref", "github.event.pull_request.title",
+                    "github.event.pull_request.body", "github.event.pull_request.head.ref",
+                    "github.event.pull_request.user.login",
+                    "join(github.event.pull_request.labels.*.name, ',')",
+                    "github.event.pull_request.number && github.head_ref"]:
+            for form in ["      - run: echo \"${{ %s }}\"\n",
+                         "      - name: x\n        run: |\n          echo ok\n\n          echo \"${{%s}}\"\n        env:\n          A: b\n",
+                         "        run: >-\n          echo ${{ %s }}\n",
+                         "      - uses: actions/github-script@v7\n        with:\n          script: |\n            core.info('${{ %s }}')\n"]:
+                with self.subTest(bad=bad, form=form):
+                    self.assertEqual(self.unsafe_in_run(form % bad), [bad])
+        ok = ("      - run: echo ${{ github.sha }} ${{matrix.python}}\n"
+              "        env:\n          REF: ${{ github.head_ref }}\n"
+              "      - name: y\n        if: github.head_ref == 'x'\n        run: |\n          echo \"$REF\"\n"
+              "        env:\n          TITLE: ${{ github.event.pull_request.title }}\n")
+        self.assertEqual(self.unsafe_in_run(ok), [])
+
+    def test_権限の強いきっかけは使わない(self):
+        # pull_request_target と workflow_run は、フォークの PR でも書き込みのトークンとシークレットを持って動く
+        for name, text in self.workflows():
+            code = "\n".join(x.split("#", 1)[0] for x in text.split("\n"))
+            for word in ["pull_request_target", "workflow_run"]:
+                self.assertNotIn(word, code, name)
+
+    def test_ruff_は版を固定して入れる(self):
+        # 版を固定しないと、新しい版の規則で、関係のない PR の lint が急に落ちる
+        installs = [x.strip() for x in self.text.split("\n") if "pip install" in x]
+        self.assertTrue(installs)
+        versions = set()
+        for line in installs:
+            found = re.findall(r"pip install [^|&]*?\bruff(\S*)", line)
+            self.assertTrue(found, line)
+            for v in found:
+                self.assertRegex(v, r"^==\d+\.\d+\.\d+$", line)
+                versions.add(v)
+        self.assertEqual(len(versions), 1, "Python のジョブと Mac のジョブで、同じ版にします")
 
     def test_ランナーは_標準のものだけを使う(self):
         # 大きいランナーは public でも課金され、セルフホストは外の人の PR のコードを本人の機械で動かす
@@ -144,6 +274,22 @@ class CiWorkflowTest(unittest.TestCase):
         # hold を外す（unlabeled）と実行が始まり、そこで Mac のジョブが動いてからマージされる
         types = next(x for x in self.text.split("\n") if x.strip().startswith("types:"))
         self.assertIn("unlabeled", types)
+
+
+class IssueTemplateTest(unittest.TestCase):
+    """外の人が立てた Issue に、Claude が進めてよい印（claude ラベル）が自動で付かない。"""
+
+    def test_テンプレートは_ラベルを自動で付けない(self):
+        folder = os.path.join(HERE, "..", ".github", "ISSUE_TEMPLATE")
+        names = sorted(os.listdir(folder))
+        self.assertTrue(names)
+        for name in names:
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                for line in f:
+                    with self.subTest(name=name):
+                        self.assertFalse(re.match(r"^labels\s*:", line), line)
+                        if name.endswith(".md"):
+                            self.assertFalse(re.match(r"^\s*labels\s*:", line), line)
 
 
 class SyncDocsTest(unittest.TestCase):
