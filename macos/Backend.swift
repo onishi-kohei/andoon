@@ -116,6 +116,28 @@ enum Narrow {
     }
 }
 
+/// 自動チェック用の起動引数（--selftest 名前、--edit ID）を読んだ結果。
+/// どちらも見本データ（--demo）のときだけ動かす。本物のデータで動くと、自己テストは保存してあるワークフローを
+/// 本当に消したり足したりする。2つを並べたときは、同じ編集画面を取り合うので、どちらも動かさない。
+enum LaunchCheck: Equatable {
+    case selfTest(String)
+    case edit(LaunchEdit)
+    /// 動かさない。標準エラーに書く行（理由）を持つ
+    case refused([String])
+
+    static func read(_ args: [String]) -> LaunchCheck? {
+        let edit = LaunchEdit(args)
+        guard let i = args.firstIndex(of: "--selftest"), i + 1 < args.count else { return edit.map { .edit($0) } }
+        let name = args[i + 1]
+        guard args.contains("--demo") else { return .refused(["selftest: ng \(name) 見本データ（--demo）のときだけ使えます"]) }
+        guard !args.contains("--edit") else {
+            return .refused(["selftest: ng \(name) --edit と一緒には使えません"]
+                + (edit.map { ["editor: ng \($0.id) --selftest と一緒には使えません"] } ?? []))
+        }
+        return .selfTest(name)
+    }
+}
+
 struct Workflow: Codable, Equatable, Identifiable {
     var id: String
     var name: String

@@ -27,8 +27,9 @@ class World:
     def __init__(self):
         self.dir = tempfile.TemporaryDirectory()
         self.flows, self.conf, self.engine, self.slack = [], dict(ALL_DAY), FakeEngine(), FakeSource()
+        self.jira = FakeSource("atlassian")
         self.notified, self.refused, self._app, self.n = [], None, None, 0
-        self.mac, self.mac_log, self.mac_result = None, None, None
+        self.mac, self.mac_log, self.mac_result, self.mac_home = None, None, None, None
         # 表示名 → ID。ids は設定にないチャンネルも含む（定義にだけ書かれた場所を表すため）
         self.channels, self.ids = {"C1": "dev"}, {"dev": "C1"}
         self.host, self.undo, self.keychain = None, [], {}
@@ -56,7 +57,7 @@ class World:
         if not self._app:
             c = config.parse(dict(self.conf, slack={"channels": dict(self.channels)}))
             self.store = Store(self.dir.name)
-            self._app = core.App(c, self.store, self.engine, [self.slack], self.flows,
+            self._app = core.App(c, self.store, self.engine, [self.slack, self.jira], self.flows,
                                  notify=lambda *a: self.notified.append(a))
         return self._app
 
@@ -78,22 +79,34 @@ class World:
         self.app.take([self.last], [])
         self.drain()
 
-    def mac_selftest(self, name, timeout=60):
+    def mac_selftest(self, name, timeout=60, **how):
         """ビルド済みのアプリを見本データで起動し、画面の操作（自己テスト）の結果の行が出るか、終了するまで待つ。"""
         self.mac_name = name
-        self.mac_launch(["--selftest", name], "selftest:", timeout)
+        self.mac_launch(["--selftest", name], "selftest:", timeout, **how)
 
-    def mac_launch(self, args, prefix, timeout=60):
-        """見本データで起動し、標準エラーに prefix で始まる行が出るか、終了するまで待つ。"""
+    def mac_launch(self, args, prefix, timeout=60, demo=True, settle=3):
+        """起動し、標準エラーに prefix で始まる行が出るか、終了するまで待つ。
+
+        見本データ（demo）でないときは、保存先を一時フォルダ（mac_home）に差し替える。
+        差し替えずに起動すると、動かしている Mac の本物の保存先を読み書きしてしまう。
+        """
         assert os.path.isfile(self.mac_app), "ANDOON_APP の場所にアプリがありません: %s" % self.mac_app
+        env = dict(os.environ)
+        if not demo:
+            assert self.mac_home and os.path.isdir(self.mac_home), "見本でないアプリは、保存先を差し替えてから起動します"
+            # 以前の名前の保存先やトークンを、環境から拾わせない
+            env = {k: v for k, v in env.items() if not k.startswith("ANDOON_")}
+            env["ANDOON_HOME"] = self.mac_home
         self.mac_log = open(os.path.join(self.dir.name, "mac.log"), "w+b")
-        self.mac = subprocess.Popen([self.mac_app, "--demo"] + args, stdout=subprocess.DEVNULL, stderr=self.mac_log)
+        self.mac = subprocess.Popen([self.mac_app] + (["--demo"] if demo else []) + args,
+                                    stdout=subprocess.DEVNULL, stderr=self.mac_log, env=env)
         end = time.time() + timeout
         while time.time() < end and self.mac.poll() is None and not self.mac_result:
             time.sleep(0.3)
             self.mac_result = next((x for x in self.mac_output().splitlines() if x.startswith(prefix)), None)
         if self.mac_result:
-            time.sleep(1)  # 結果を書いた直後に落ちる場合も拾う
+            # 結果を書いたあとに落ちる場合も拾う。断られたはずの操作が、遅れて動いていないかを見るときは長めに待つ
+            time.sleep(settle)
 
     def mac_editor(self):
         """「editor: ok ID 名前=値 …」の行を読む。編集画面が出ていなければ、ここで失敗にする。"""
@@ -176,6 +189,11 @@ def _(w):
     w.flows[-1]["always"] = True
 
 
+@step(r"そのワークフローは、知らせたあとに確認なしで「(.+)」と返信する")
+def _(w, text):
+    w.flows[-1]["steps"].append(dict(wf.STEP, type="reply", text=text, confirm=False))
+
+
 @step(r"いまは勤務時間外")
 def _(w):
     w.conf.update(work_hours=["00:00", "00:01"], workdays=[])
@@ -207,6 +225,25 @@ def _(w):
     w.mac_app = os.environ["ANDOON_APP"]
 
 
+@step(r"ワークフローを (\d+) つ保存してある、見本でないアプリを用意している")
+def _(w, n):
+    # 本物の保存先の代わりの一時フォルダ。ここに書かれたかどうかを、アプリの外からファイルで確かめる
+    w.mac_app = os.environ["ANDOON_APP"]
+    w.mac_home = os.path.join(w.dir.name, "home")
+    os.makedirs(w.mac_home)
+    # オフにしておく。起動しただけで動き出すと、何を確かめているのか分からなくなる
+    flows = [dict(copy.deepcopy(t), enabled=False) for t in wf.TEMPLATES[:int(n)]]
+    assert len(flows) == int(n)
+    with open(os.path.join(w.mac_home, wf.FILE), "w", encoding="utf-8") as f:
+        json.dump(flows, f, ensure_ascii=False, indent=1)
+    w.mac_before = mac_saved(w)
+
+
+def mac_saved(w):
+    with open(os.path.join(w.mac_home, wf.FILE), "rb") as f:
+        return f.read()
+
+
 # ---- もし ----
 
 @step(r"ワークフローを新しく作り、編集画面で「(やめる|保存)」を押す")
@@ -222,6 +259,22 @@ def _(w):
 @step(r"改行のある文面の返信と投稿を入れたワークフローを編集画面で開き、「保存」を押す")
 def _(w):
     w.mac_selftest("editor-multiline")
+
+
+# 断られたあとに遅れて操作が動いていないかを見るので、自己テストが終わるはずの時間（起動、2秒の待ち、操作）より長く待つ
+REFUSED_SETTLE = 10
+
+
+@step(r"見本データを使わずに、自己テスト「([\w-]+)」を付けて起動する")
+def _(w, name):
+    w.mac_selftest(name, demo=False, settle=REFUSED_SETTLE)
+
+
+@step(r"自己テスト「([\w-]+)」と、ワークフロー「([^」]+)」の編集画面を開く引数を並べて起動する")
+def _(w, name, flow):
+    wid = next(f["id"] for f in demo.flows() if f["name"] == flow)
+    w.mac_name = name
+    w.mac_launch(["--selftest", name, "--edit", wid], "selftest:", settle=REFUSED_SETTLE)
 
 
 @step(r"設定画面で、登録済みのトークンの目のボタンを押して表示し、(もう一度押す|そのまま待つ|別の画面へ移る)")
@@ -310,6 +363,19 @@ def _(w, channel, sender, text):
     w.receive(channel, sender, text)
 
 
+@step(r"Jira の課題「(\S+) (.+)」の期限が近づく")
+def _(w, key, summary):
+    project = key.rsplit("-", 1)[0]
+    due = time.strftime("%Y-%m-%d", time.localtime(time.time() + 86400))
+    # 期限の出来事には、起きた時刻がない（sources.Atlassian._jira が at を入れない）
+    it = item(uid="jira-due:" + key, version=due + ":soon", source="jira", kind="jira.due", tags=("soon",),
+              place_id=project, place=project, sender="", title="%s %s" % (key, summary), body="期限は " + due,
+              meta={"why": "期限が近い", "issue": key, "due": due})
+    it["at"] = None
+    w.app.take([it], [])
+    w.drain()
+
+
 @step(r"ワークフローの編集画面を開く")
 def _(w):
     w.catalog = wf.catalog(w.app.c)
@@ -355,6 +421,26 @@ def _(w):
     assert code is None, "アプリが終了しました（終了コード %s）。出力の終わり:\n%s" % (code, tail)
     want = "selftest: ok " + w.mac_name
     assert w.mac_result == want, "「%s」が出るはずが、%r でした。出力の終わり:\n%s" % (want, w.mac_result, tail)
+
+
+@step(r"自己テストは「([^」]+)」を理由に断られ、アプリは動き続けている")
+def _(w, reason):
+    tail = "\n".join(w.mac_output().splitlines()[-15:])
+    code = w.mac.poll()
+    assert code is None, "アプリが終了しました（終了コード %s）。出力の終わり:\n%s" % (code, tail)
+    want = "selftest: ng %s " % w.mac_name
+    assert (w.mac_result or "").startswith(want) and reason in w.mac_result, \
+        "「%s…%s…」が出るはずが、%r でした。出力の終わり:\n%s" % (want, reason, w.mac_result, tail)
+    # 断ったと書きながら動かしていないか。自己テストと編集画面の「できた」の行が、1つも出ていないこと
+    done = [x for x in w.mac_output().splitlines() if x.startswith(("selftest: ok", "editor: ok", "saved-lines:"))]
+    assert not done, "断ったはずの操作が動いています: %r" % done
+
+
+@step(r"保存先のワークフローのファイルは、起動の前と1文字も変わっていない")
+def _(w):
+    after = mac_saved(w)
+    assert after == w.mac_before, "保存先の %s が書き換わりました。\n前: %s\n後: %s" % (
+        wf.FILE, w.mac_before.decode("utf-8", "replace"), after.decode("utf-8", "replace"))
 
 
 @step(r"保存された返信と投稿の文面は、どちらも (\d+) 行のまま")
@@ -417,6 +503,11 @@ def _(w, n):
 def _(w, text):
     got = w.runs("state='waiting'")[0]["pending"]
     assert got == text, "内容は「%s」でした" % got
+
+
+@step(r"Jira への送信は (\d+) 回")
+def _(w, n):
+    assert len(w.jira.sent) == int(n), "送信は %d 回でした: %r" % (len(w.jira.sent), w.jira.sent)
 
 
 @step(r"Slack への送信は (\d+) 回")

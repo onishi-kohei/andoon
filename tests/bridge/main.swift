@@ -23,6 +23,26 @@ guard Narrow.allKinds("slack.message") == "すべての投稿", Narrow.allPlaces
       Narrow.placeHint("schedule") == nil
 else { print("NG: 「すべて」の言葉か、場所の案内が違います"); exit(3) }
 print("launch-edit ok")
+// 自己テストの起動引数も、見本データのときだけ効く。本物のデータで動くと、保存してあるワークフローを消す・足す。
+// 断るときは、理由を1行書くだけにする。--edit と並べたときは、同じ編集画面を取り合うので、どちらも動かさない
+func refusal(_ args: [String]) -> [String]? { if case .refused(let lines)? = LaunchCheck.read(args) { return lines }; return nil }
+// 最後の1つは、まだない名前。断るかどうかは名前によらないので、あとから足した自己テストも同じ入口で止まる
+let tests = ["editor-cancel", "editor-save", "editor-delete", "editor-multiline",
+             "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep",
+             "secret-toggle", "secret-timeout", "secret-leave", "not-yet-added"]
+guard tests.allSatisfy({ LaunchCheck.read(["Andoon", "--demo", "--selftest", $0]) == .selfTest($0) }),
+      tests.allSatisfy({ refusal(["Andoon", "--selftest", $0]) == ["selftest: ng \($0) 見本データ（--demo）のときだけ使えます"] }),
+      refusal(["Andoon", "--selftest", "editor-delete", "--edit", "t-slack-mention"]) == ["selftest: ng editor-delete 見本データ（--demo）のときだけ使えます"],
+      refusal(["Andoon", "--demo", "--selftest", "editor-delete", "--edit", "t-slack-mention"])
+        == ["selftest: ng editor-delete --edit と一緒には使えません", "editor: ng t-slack-mention --selftest と一緒には使えません"],
+      refusal(["Andoon", "--demo", "--edit", "t-slack-mention", "--selftest", "editor-save"])?.first == "selftest: ng editor-save --edit と一緒には使えません",
+      refusal(["Andoon", "--demo", "--selftest", "editor-save", "--edit"]) == ["selftest: ng editor-save --edit と一緒には使えません"],
+      LaunchCheck.read(["Andoon"]) == nil, LaunchCheck.read(["Andoon", "--demo"]) == nil, LaunchCheck.read(["Andoon", "--demo", "--page", "flows"]) == nil,
+      LaunchCheck.read(["Andoon", "--selftest"]) == nil, LaunchCheck.read(["Andoon", "--demo", "--selftest"]) == nil,
+      LaunchCheck.read(["Andoon", "--edit", "t-slack-mention"]) == nil,
+      LaunchCheck.read(["Andoon", "--demo", "--edit", "t-slack-mention", "--edit-place", "C1"]) == .edit(e1)
+else { print("NG: 起動引数 --selftest の読み方が違います"); exit(3) }
+print("launch-selftest ok")
 let b = Backend(); var n = 0; var approved = false; var saved = false; var canned = false; var secrets = 0
 b.onState = { s in n += 1
   if !saved, s.workflows.count == 6 { saved = true

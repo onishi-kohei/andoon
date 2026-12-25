@@ -174,11 +174,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 }
             }
         }
-        if let i = args.firstIndex(of: "--selftest"), i + 1 < args.count {
-            selfTest(args[i + 1])
-        }
-        if let edit = LaunchEdit(args) {
-            openEditor(edit)
+        // 自己テストと編集画面の撮影は、見本データのときだけ、どちらか一方だけを動かす（Backend.swift の LaunchCheck）
+        switch LaunchCheck.read(args) {
+        case .selfTest(let name): selfTest(name)
+        case .edit(let edit): openEditor(edit)
+        case .refused(let lines): lines.forEach { _ = fputs($0 + "\n", stderr) }
+        case nil: break
         }
         if args.contains("--demo") {
             // 自動チェックが、ウィンドウが出たかを記録から確かめる
@@ -207,6 +208,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         func report(_ problem: String?) {
             _ = fputs("selftest: \(problem == nil ? "ok" : "ng") \(name)\(problem.map { " " + $0 } ?? "")\n", stderr)
         }
+        // LaunchCheck が --demo を見ているが、呼び出し方が変わっても、待つ間に「見本を終わる」で本物に切り替わっても、
+        // 本物のワークフローを消したり足したりしないよう、待ち直しのたびにここでも確かめる
+        guard model.demo else { return report(Self.demoOnly) }
         guard ["editor-cancel", "editor-save", "editor-delete", "editor-multiline",
                "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep",
                "secret-toggle", "secret-timeout", "secret-leave"].contains(name) else {
@@ -218,12 +222,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             if tries == 0 { return report("見本データかウィンドウの用意ができませんでした") }
             return after(0.2) { self.selfTest(name, tries: tries - 1) }
         }
-        if name.hasPrefix("editor-kinds-") { return kindsTest(name, catalog, report) }
         model.page = .flows
-        model.editing = name == "editor-delete" ? saved : name == "editor-multiline" ? multiline(catalog) : catalog.blank
-        after(2) {
+        switch name {
+        case "editor-delete": model.editing = saved
+        case "editor-multiline": model.editing = multiline(catalog)
+        case "editor-kinds-all", "editor-kinds-one":
+            var w = catalog.blank
+            w.name = "種類の選び方"
+            model.editing = w
+        case "editor-kinds-keep":  // 種類を2つ選んである見本
+            guard let kept = model.state.workflows.first(where: { $0.id == "t-slack-mention" }) else {
+                return report("見本のワークフローがありません")
+            }
+            model.editing = kept
+        default: model.editing = catalog.blank
+        }
+        // 編集画面が実際に描かれてから操作する。描かれる前に閉じると、再描画で落ちる不具合があっても通ってしまう
+        func whenShown(_ tries: Int, _ work: @escaping @MainActor () -> Void) {
+            guard model.demo else { return report(Self.demoOnly) }
+            guard let open = model.editing else { return report("編集画面が開いていません") }
+            if model.editorShown == open.id && mainWindows > 0 { return after(2) { work() } }
+            if tries == 0 { return report("編集画面が出ていません") }
+            after(0.2) { whenShown(tries - 1, work) }
+        }
+        whenShown(50) {
+            // 操作（裏側への送信）の直前にも確かめる
+            guard model.demo else { return report(Self.demoOnly) }
             guard let open = model.editing else { return report("編集画面が開いていません") }
             switch name {
+            case "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep":
+                return self.kindsTest(name, open, report)
             case "editor-save":
                 model.saveFlow(open, thenTest: false)
             case "editor-multiline":
@@ -246,51 +274,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
     }
 
+    private static let demoOnly = "見本データのときだけ使えます"
+
     /// 種類の「すべて」と個別の選択を、ボタンと同じ処理（Narrow）で切り替えて保存し、保存された定義の種類を標準エラーに1行書く。
-    private func kindsTest(_ name: String, _ catalog: Catalog, _ report: @escaping @MainActor (String?) -> Void) {
+    /// selfTest が、編集画面が描かれるのを待ってから呼ぶ。
+    private func kindsTest(_ name: String, _ opened: Workflow, _ report: @escaping @MainActor (String?) -> Void) {
         let model = Model.shared
-        // 保存まで行うので、本物のデータでは何もしない
-        guard model.demo else { return report("見本データのときだけ使えます") }
-        let keep = name == "editor-kinds-keep"
-        var w = catalog.blank
-        w.name = "種類の選び方"
-        if keep {
-            guard let saved = model.state.workflows.first(where: { $0.id == "t-slack-mention" }) else {
-                return report("見本のワークフローがありません")
-            }
-            w = saved
+        var open = opened
+        switch name {
+        case "editor-kinds-all":
+            open.trigger.when = Narrow.pick(Narrow.pickAll(open.trigger.when), "mention", on: true)
+            guard !Narrow.isAll(open.trigger.when) else { return report("種類を選んだのに、「すべて」が選ばれたままです") }
+            open.trigger.when = Narrow.pickAll(open.trigger.when)
+            guard Narrow.isAll(open.trigger.when) else { return report("「すべて」を選んだのに、選ばれていません") }
+        case "editor-kinds-one":
+            open.trigger.when = Narrow.pick(Narrow.pickAll(open.trigger.when), "thread", on: true)
+            guard !Narrow.isAll(open.trigger.when) else { return report("種類を選んだのに、「すべて」が選ばれたままです") }
+        default:
+            break  // 何も変えずに保存する。種類が残ることは、シナリオが saved-kinds の行で確かめる
         }
-        let before = w.trigger
-        model.page = .flows
-        model.editing = w
-        after(2) {
-            guard var open = model.editing else { return report("編集画面が開いていません") }
-            switch name {
-            case "editor-kinds-all":
-                open.trigger.when = Narrow.pick(Narrow.pickAll(open.trigger.when), "mention", on: true)
-                guard !Narrow.isAll(open.trigger.when) else { return report("種類を選んだのに、「すべて」が選ばれたままです") }
-                open.trigger.when = Narrow.pickAll(open.trigger.when)
-                guard Narrow.isAll(open.trigger.when) else { return report("「すべて」を選んだのに、選ばれていません") }
-            case "editor-kinds-one":
-                open.trigger.when = Narrow.pick(Narrow.pickAll(open.trigger.when), "thread", on: true)
-                guard !Narrow.isAll(open.trigger.when) else { return report("種類を選んだのに、「すべて」が選ばれたままです") }
-            default:
-                guard open.trigger == before else { return report("開いただけで、きっかけの条件が変わりました") }
-            }
-            model.editing = open
-            // 新しい選択で画面が描き直されたあとに保存する
-            self.after(1) {
-                guard let open = model.editing else { return report("編集画面が開いていません") }
-                model.saveFlow(open, thenTest: false)
-                self.after(3) {
-                    guard model.editing == nil else { return report("編集画面が閉じていません") }
-                    // 裏側から届いた一覧（保存された定義）の種類を見る
-                    guard let saved = model.state.workflows.first(where: { keep ? $0.id == open.id : $0.name == open.name }) else {
-                        return report("保存されたワークフローが見つかりません")
-                    }
-                    _ = fputs("saved-kinds: \(saved.trigger.when.joined(separator: " "))\n", stderr)
-                    report(saved.trigger.when == open.trigger.when ? nil : "保存された種類が、画面で選んだ種類と違います")
+        model.editing = open
+        // 新しい選択で画面が描き直されたあとに保存する
+        after(1) {
+            // 待つ間に「見本を終わる」で本物に切り替わっていれば、保存しない
+            guard model.demo else { return report(Self.demoOnly) }
+            guard let open = model.editing else { return report("編集画面が開いていません") }
+            model.saveFlow(open, thenTest: false)
+            self.after(3) {
+                guard model.editing == nil else { return report("編集画面が閉じていません") }
+                // 裏側から届いた一覧（保存された定義）の種類を見る。新しく作ったものは、保存で ID が付くので名前で探す
+                guard let saved = model.state.workflows.first(where: { open.id.isEmpty ? $0.name == open.name : $0.id == open.id }) else {
+                    return report("保存されたワークフローが見つかりません")
                 }
+                _ = fputs("saved-kinds: \(saved.trigger.when.joined(separator: " "))\n", stderr)
+                report(saved.trigger.when == open.trigger.when ? nil : "保存された種類が、画面で選んだ種類と違います")
             }
         }
     }

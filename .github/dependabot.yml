@@ -1,0 +1,18 @@
+# CI の道具（requirements-ci.txt）とアクション（.github/workflows/）の更新を、PR で知らせる。
+# アプリは外部ライブラリを使わないので、対象は CI と開発の道具だけ。
+# 更新の PR は自動ではマージしない: hold が付き、作者が持ち主でないので自動マージの条件（ci.yml）にも当たらない。
+# 本人が中身を読み、hold を外して Mac のジョブを通してから、手でマージする。
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 2
+    labels: ["hold"]
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 2
+    labels: ["hold"]
