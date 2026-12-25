@@ -1,2 +1,2 @@
-editor: ok t-slack-mention places=2 chosen=1 steps=3 workflows=6 unchanged=true
+editor: ok t-slack-mention places=2 chosen=1 hint=false steps=3 workflows=6 unchanged=true
 windows: 1
