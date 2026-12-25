@@ -15,7 +15,7 @@ EVENT_NOTE = {
  'slack.message': '',
  'github.notification': '',
  'jira.updated': '担当・報告・ウォッチ中の課題が対象',
- 'jira.due': '',
+ 'jira.due': '担当の課題が対象。「勤務時間外も動かす」がオンでも、勤務時間にだけ実行する',
  'confluence.mention': '',
  'schedule': '勤務日に1日1回',
 }
@@ -58,6 +58,8 @@ SETTINGS = [
 SETTINGS_ELSEWHERE = ['gather_seconds', 'watch_seconds', 'slack.enabled', 'atlassian.enabled', 'github.enabled', 'about_me', 'claude_path']
 
 EVENTS, STEPS, ACCESS, TEMPLATES = D.events(), D.steps(), D.access(), D.templates()
+# 検証状況に載せる件数。手で書くと変更のたびに古くなるので、実際のシナリオとテストから数える
+CHECKS = D.checks()
 D.require_same('きっかけの補足（docs/spec/build.py の EVENT_NOTE）', [e['key'] for e in EVENTS], EVENT_NOTE)
 D.require_same('やることの説明（docs/spec/build.py の STEP_NOTE）', [x['key'] for x in STEPS], STEP_NOTE)
 D.require_same('権限の説明（docs/spec/build.py の ACCESS_NOTE）', [a['key'] for a in ACCESS], ACCESS_NOTE)
@@ -146,7 +148,7 @@ sec('run', '実行と確認', '書き込みの手前で止めるかは、やる�
   ['書き込みの失敗','届いたか分からないため、やり直さずに確認待ちに回す'],
   ['二重実行の防止','実行を始めた確認待ちは、もう一度実行できない'],
   ['Claudeの失敗','費用の上限や時間切れで失敗した実行は記録に残し、「もう一度」でその手順から再開する'],
-  ['勤務時間','時間外の出来事は、次の勤務時間に実行する。「勤務時間外も動かす」をオンにしたワークフローは、すぐ実行する'],
+  ['勤務時間','時間外の出来事は、次の勤務時間に実行する。「勤務時間外も動かす」をオンにしたワークフローは、すぐ実行する。ただしJiraの期限の出来事は、オンでも次の勤務時間まで待つ。待って古くなった分の書き込みは、「古い出来事」の規則で確認待ちになる'],
   ['途中終了','実行中にアプリが終わった場合、自動では再開しない']])))
 
 sec('events', '受信', 'Slackはその場で、ほかは60秒おきに受け取る',
@@ -226,20 +228,20 @@ sec('errors', '異常時', '失敗は画面に出し、書き込みはやり直�
 sec('limits', '制約と検証', '使う前に、Macでの動作確認と社内の了承が要る',
  h('検証状況'),
  table(['対象','状況'],[
-  ['裏側の動作','自動テスト33件が通過（Python 3.9と3.13）'],
+  ['裏側の動作','シナリオ%d件とテスト%d件を、変更をmainに入れる前にCIが実行する（Python %sと、Macに付属の `/usr/bin/python3`）。シナリオのうち画面の操作の%d件は、MacのCIでだけ動く' % (CHECKS['scenarios'], CHECKS['tests'], '、'.join(D.ci_pythons()), CHECKS['mac'])],
   ['画面と裏側の会話','見本データで、受信、自動の返信、確認待ちの実行、ワークフローの保存と試し実行まで確認'],
-  ['Macでのビルドと画面表示','未確認（画面のコードは型の検査のみ）'],
+  ['Macでのビルドと画面表示','変更をmainに入れる前に、CIのMacで、ビルド、見本データでの起動と各画面が開くこと、画面の操作（上の%d件）を確認。利用者のMacでの動作は確かめていない' % CHECKS['mac']],
   ['Claude Codeの実際の呼び出し','未確認。権限とコネクタの指定は公式ドキュメントに沿って組んだが、実行して確かめていない。利用者のMacでは、設定の「Claudeを試しに呼ぶ」で確かめられる'],
   ['実際のSlack・GitHub・Atlassianとの接続','未確認']]),
  h('仕様上の制約'),
  ul('GitHub・Jira・Confluenceは最大60秒遅れる。','Slackの投稿が後から編集されても、実行は変わらない。','GitHubのCIの通知には、コメントできる先がない場合がある。','コネクタの名前の誤りは保存時には分からず、実行時にClaudeが使えないだけになる。','表示名はClaudeに渡る。伏せ字の対象ではない。'),
  h('決める必要があること'),
  table(['事項','決める人'],[
-  ['常駐アプリからClaude Codeを自動で呼び出してよいか','AI推進チーム'],
-  ['対象の場所の文章を、相手の名前を含めてClaudeに渡してよいか','AI推進チーム'],
-  ['Slackアプリの作成、GitHubのclassicトークン、AtlassianのAPIトークンの利用を認めるか','AI推進チーム、各サービスの管理者'],
-  ['確認なしの自動返信・自動更新を、どの場所まで認めるか','AI推進チーム、利用者'],
-  ['Claudeにコネクタやコマンド実行を許す範囲','AI推進チーム、利用者']]))
+  ['常駐アプリからClaude Codeを自動で呼び出してよいか','社内の担当部署'],
+  ['対象の場所の文章を、相手の名前を含めてClaudeに渡してよいか','社内の担当部署'],
+  ['Slackアプリの作成、GitHubのclassicトークン、AtlassianのAPIトークンの利用を認めるか','社内の担当部署、各サービスの管理者'],
+  ['確認なしの自動返信・自動更新を、どの場所まで認めるか','社内の担当部署、利用者'],
+  ['Claudeにコネクタやコマンド実行を許す範囲','社内の担当部署、利用者']]))
 
 body = ''.join('<section class="band" id="%s"><h2>%s</h2><div class="b">%s</div></section>' % (i, t, re.sub(r'\*\*([^*]+)\*\*', r'<b>\1</b>', b)) for i, n, t, b in S)
 nav = ''.join('<a href="#%s">%s</a>' % (i, n) for i, n, _, _ in S)

@@ -270,6 +270,23 @@ class WorkflowRunTest(Base):
         self.drain(a)
         self.assertEqual([r["state"] for r in self.runs()], ["queued", "done"])
 
+    def test_due_waits_for_work_hours_even_with_always(self):
+        night = {"work_hours": ["00:00", "00:01"], "workdays": []}
+        a = self.app([flow([step("notify", title="期限")], event="jira.due", always=True),
+                      flow([step("notify", title="更新")], event="jira.updated", wid="w2", always=True)], **night)
+        due = item(uid="jira-due:PAY-1", source="jira", kind="jira.due", tags=("soon",), place_id="PAY", place="PAY")
+        due["at"] = None  # 期限の出来事には、起きた時刻がない
+        a.take([due, item(uid="jira:PAY-1", source="jira", kind="jira.updated", tags=("updated",), place_id="PAY", place="PAY")], [])
+        self.drain(a)
+        # 期限だけが待つ。ほかの出来事の「勤務時間外も動かす」は変えない
+        self.assertEqual([(r["wf_id"], r["state"]) for r in self.runs()], [("w1", "queued"), ("w2", "done")])
+        self.later(600)
+        self.morning(a)
+        self.drain(a)
+        # 一晩待っても、知らせるだけなら止めずに出す（古さで確認待ちにするのは、外への書き込みだけ）
+        self.assertEqual(self.runs()[0]["state"], "done")
+        self.assertIn("期限", [n["title"] for n in a.state()["notices"]])
+
     def test_test_run_forces_confirm_and_sample(self):
         a = self.app([])
         w = flow([step("reply", text="定型", confirm=False)], contains=["障害"])
