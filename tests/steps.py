@@ -169,6 +169,39 @@ def _(w, name, state):
     w.flows.append(dict(template(name), enabled=state == "有効"))
 
 
+# ひな形にない組み合わせは、空のワークフローに「やること」を1つずつ、行う順に足して作る
+
+@step(r"(Slack の投稿で|決まった時刻に)動くワークフローが(有効|停止中)")
+def _(w, trigger, state):
+    event = {"Slack の投稿で": "slack.message", "決まった時刻に": "schedule"}[trigger]
+    w.flows.append(dict(wf.WORKFLOW, id="w%d" % len(w.flows), name=trigger + "動くワークフロー", enabled=state == "有効",
+                        trigger=dict(wf.TRIGGER, event=event), steps=[]))
+
+
+def add_step(w, kind, **fields):
+    w.flows[-1]["steps"].append(dict(wf.STEP, type=kind, **fields))
+
+
+@step(r"そのワークフローは「([^」]+)」と知らせる")
+def _(w, title):
+    add_step(w, "notify", title=title)
+
+
+@step(r"そのワークフローは Claude に「([^」]+)」と依頼する")
+def _(w, prompt):
+    add_step(w, "claude", prompt=prompt)
+
+
+@step(r"そのワークフローは「([^」]+)」と返信する（確認(あり|なし)）")
+def _(w, text, confirm):
+    add_step(w, "reply", text=text, confirm=confirm == "あり")
+
+
+@step(r"そのワークフローは「([^」]+)」に「([^」]+)」と投稿する（確認(あり|なし)）")
+def _(w, channel, text, confirm):
+    add_step(w, "slack_post", channel=w.cid(channel), text=text, confirm=confirm == "あり")
+
+
 @step(r"Slack のチャンネル「([^」]+)」も設定してある")
 def _(w, name):
     w.channels[w.cid(name)] = name
@@ -207,6 +240,16 @@ def _(w, seconds):
 @step(r"Claude は「(.+)」と答える")
 def _(w, text):
     w.engine.text = text
+
+
+@step(r"Claude の返事には (\d+) 分かかる")
+def _(w, minutes):
+    ask = w.engine.ask
+
+    def slow(*args, **kwargs):
+        w.later(int(minutes))
+        return ask(*args, **kwargs)
+    w.engine.ask = slow
 
 
 @step(r"Claude は対応不要と判断する")
@@ -457,6 +500,13 @@ def _(w, n):
 def _(w, text):
     got = w.runs("state='waiting'")[0]["pending"]
     assert got == text, "内容は「%s」でした" % got
+
+
+@step(r"確認待ちの理由は「(.+)」")
+def _(w, why):
+    # 送信に失敗しても確認待ちになる。止めた理由まで見ないと、守りが働いたのか、たまたま送れなかったのか分からない
+    got = [(r["note"], r["error"]) for r in w.app.state()["runs"] if r["state"] == "waiting"]
+    assert got == [(why + "、実行前に止めています", None)], "確認待ちの理由とエラーは %r でした" % got
 
 
 @step(r"Jira への送信は (\d+) 回")
