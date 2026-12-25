@@ -9,6 +9,9 @@ import shutil
 import subprocess
 import sys
 
+from .sources import clip
+
+ERROR_MAX = 200  # 記録に残す、失敗の文の長さ
 FLAGS = ["--safe-mode", "--strict-mcp-config", "--no-session-persistence",
          "--disable-slash-commands", "--max-budget-usd", "--json-schema", "--tools",
          "--restricted", "--system-prompt", "--permission-mode", "--allowedTools"]
@@ -93,11 +96,11 @@ class Claude:
             out = json.loads(r.stdout)
             assert isinstance(out, dict)
         except (ValueError, AssertionError):
-            raise EngineError("Claude Code: " + (r.stderr or r.stdout or "応答なし").strip()[:200])
+            raise EngineError("Claude Code: " + clip(r.stderr or r.stdout or "応答なし", ERROR_MAX))
         if isinstance(out.get("total_cost_usd"), (int, float)):
             self.store.settle(rid, out["total_cost_usd"])
         if out.get("is_error") or "structured_output" not in out:
-            raise EngineError("Claude Code: " + str(out.get("result") or out.get("subtype") or "結果なし")[:200])
+            raise EngineError("Claude Code: " + clip(str(out.get("result") or out.get("subtype") or "結果なし"), ERROR_MAX))
         return out["structured_output"]
 
     def check(self):

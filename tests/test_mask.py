@@ -3,6 +3,7 @@
 安全の約束 3（保存と Claude への送信の前に伏せ字をかける）を確かめる。伏せる形を1つずつ挙げてあるほか、
 はじめの実装の正規表現をそのまま OLD に残し、細かい入力をたくさん作って、結果が1字も変わらないことを見る。
 """
+import ast
 import itertools
 import random
 import re
@@ -10,7 +11,7 @@ import time
 import unittest
 from unittest import mock
 
-from andoon import sources
+from andoon import engine, sources
 
 # はじめの実装（Issue #84 で直す前）。長い入力では遅いので、ここでは短い入力にだけ使う。
 # 伏せ方を変えるときは、ここも合わせて変えることになる。それは安全の約束に触れる変更（.claude/rules/safety.md）。
@@ -334,6 +335,75 @@ class ClipTest(unittest.TestCase):
         self.assertEqual(len(text), sources.SCAN_MAX)
         self.assertEqual(sources.clip(text, 10 ** 7), text.strip())
         self.assertTrue(sources.clip(text + "x い", 10 ** 7).endswith(self.TAIL))
+
+
+class CutAfterMaskTest(unittest.TestCase):
+    """本文に載せる前に短くする所（それまでの会話、コメント、説明など）でも、伏せてから切る。"""
+
+    def slack(self, text):
+        def fake(method, url, headers, data=None):
+            return {"ok": True, "user_id": "ME", "user": {"profile": {"display_name": "佐藤"}}}
+        s = sources.Slack({"channels": {"C1": "dev"}}, "t", None)
+        with mock.patch.object(sources, "http_json", fake):
+            return s.build("C1", {"ts": "2.0", "thread_ts": "1.0", "user": "U", "text": "OK"},
+                           [{"ts": "1.0", "user": "U", "text": text}], [])
+
+    def jira(self, **fields):
+        def fake(method, url, headers, data=None):
+            if "myself" in url:
+                return {"accountId": "ME"}
+            return {"issues": []} if "duedate+%3C%3D" in url else {"issues": [{"key": "PAY-1", "fields": dict(fields, summary="直す")}]}
+        conf = {"site": "https://a.atlassian.net", "email": "e", "jira_projects": ["PAY"], "confluence_spaces": [], "due_within_days": 2}
+        with mock.patch.object(sources, "http_json", fake):
+            (items, _, _), = sources.Atlassian(conf, "t", mock.Mock(get=lambda k, d: d)).fetch()
+        return items[0]
+
+    def github(self, body="", comment=""):
+        def fake(method, url, headers, data=None):
+            return {"login": "me"} if url.endswith("/user") else {"number": 1, "body": comment if "comments" in url else body}
+        api = "https://api.github.com/repos/o/r/"
+        with mock.patch.object(sources, "http_json", fake):
+            return sources.GitHub({"repos": ["o/r"]}, "t", None)._thread("o/r", {
+                "id": "1", "reason": "comment", "subject": {"title": "x", "url": api + "issues/1", "latest_comment_url": api + "issues/comments/2"}})
+
+    def places(self):
+        return {"Slack の前の会話": (sources.CONTEXT_MAX, self.slack),
+                "Jira のコメント": (sources.JIRA_MAX, lambda t: self.jira(comment={"comments": [{"author": {}, "body": t}]})),
+                "Jira の説明": (sources.JIRA_MAX, lambda t: self.jira(description=t)),
+                "GitHub の本文": (sources.GITHUB_MAX, lambda t: self.github(body=t)),
+                "GitHub のコメント": (sources.GITHUB_MAX, lambda t: self.github(comment=t))}
+
+    def test_no_piece_of_a_secret_is_left_wherever_the_cut_falls(self):
+        for name, (limit, build) in self.places().items():
+            for s in SECRETS:
+                for inside in range(1, len(s) + 1):
+                    text = "あ" * (limit - inside - 1) + " " + s + " うしろ"
+                    body = build(text)["body"]
+                    self.assertIn("ああああ", body, name)
+                    for i in range(len(core(s)) - 3):
+                        self.assertNotIn(core(s)[i:i + 4], body, (name, s, inside))
+
+    def test_each_part_is_still_shortened(self):
+        for name, (limit, build) in self.places().items():
+            body = build("い" * 5000)["body"]
+            self.assertEqual(body.count("い"), limit, name)
+            self.assertIn("い…（以下省略）", body, name)
+
+    def test_long_parts_do_not_take_long(self):
+        for name, (_, build) in self.places().items():
+            began = time.perf_counter()
+            build("a" * 1_000_000 + " " + "a@" * 500_000)
+            self.assertLess(time.perf_counter() - began, MaskSpeedTest.LIMIT, name)
+
+    def test_text_from_outside_is_shortened_only_in_clip(self):
+        """伏せる前の文章を扱うファイルでは、先頭の何字かを取る書き方（x[:n]）を clip の中だけに限る。
+        順番を間違えた所（切ってから伏せる）を、新しく足したときに気づくため。"""
+        for module in (sources, engine):
+            with open(module.__file__, encoding="utf-8") as f:
+                tree = ast.parse(f.read())
+            allowed = {id(x) for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef) and fn.name == "clip" for x in ast.walk(fn)}
+            cuts = [x.lineno for x in ast.walk(tree) if isinstance(x, ast.Slice) and x.upper and not x.lower and id(x) not in allowed]
+            self.assertEqual(cuts, [], "%s: x[:n] ではなく clip(x, n) を使ってください（伏せてから切るため）" % module.__name__)
 
 
 if __name__ == "__main__":

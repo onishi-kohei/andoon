@@ -8,6 +8,7 @@ import re
 import subprocess
 import tempfile
 import time
+from datetime import datetime
 from unittest import mock
 
 from bdd import step
@@ -309,6 +310,61 @@ def _(w, channel, sender, head, secret):
     assert at < sources.SCAN_MAX < at + len(secret), "秘匿情報が上限をまたいでいません（%d 字目から）" % at
 
 
+def at_cut(secret, limit):
+    """limit 字で切ると、秘匿情報の先頭の 9 字だけが残る文章。"""
+    return "引き継ぎです。".ljust(limit - 10, "あ") + " " + secret + " のあとも文が続きます"
+
+
+def fetched(w, source, answers):
+    """本物の受信側（sources）に、代役の応答を読ませて届ける。answers は (URL の一部, 応答) を、先に当てる順に並べたもの。"""
+    def fake(method, url, headers, data=None):
+        return next(body for part, body in answers if part in url)
+    with mock.patch.object(sources, "http_json", fake):
+        for items, closed, _ in source.fetch():
+            w.app.take(items, closed)
+    w.drain()
+
+
+@step(r"Slack の「([^」]+)」のスレッドに自分宛ての投稿が届き、前の会話の切れ目に「(.+)」と「(.+)」がある")
+def _(w, channel, a, b):
+    now = time.time()
+    thread = [{"ts": "%f" % (now - 30 + n), "user": "U1", "text": at_cut(s, sources.CONTEXT_MAX)} for n, s in enumerate((a, b))]
+    ev = {"type": "message", "channel": w.cid(channel), "user": "U2", "text": "<@ME> お願いします", "ts": "%f" % now,
+          "thread_ts": thread[0]["ts"]}
+
+    def fake(method, url, headers, data=None):
+        if "auth.test" in url:
+            return {"ok": True, "user_id": "ME", "url": "https://t.slack.com/"}
+        if "users.info" in url:
+            return {"ok": True, "user": {"profile": {"display_name": "佐藤"}}}
+        return {"ok": True, "messages": thread + [ev]}
+    with mock.patch.object(sources, "http_json", fake):
+        items, closed = sources.Slack(w.app.c["slack"], "x", w.app.store).on_message(ev)
+    w.app.take(items, closed)
+    w.drain()
+
+
+@step(r"Jira の課題が更新され、コメントと説明の切れ目に「(.+)」と「(.+)」がある")
+def _(w, a, b):
+    comments = [{"author": {"accountId": "A", "displayName": "佐藤"}, "updated": "x", "body": at_cut(s, sources.JIRA_MAX)} for s in (a, b)]
+    issue = {"key": "PAY-1", "fields": {"summary": "直す", "updated": datetime.now().astimezone().isoformat(), "status": {"name": "進行中"},
+                                        "description": at_cut(b, sources.JIRA_MAX), "comment": {"comments": comments}}}
+    conf = dict(config.DEFAULTS["atlassian"], site="https://a.atlassian.net", email="e", jira_projects=["PAY"])
+    fetched(w, sources.Atlassian(conf, "t", w.app.store),
+            [("myself", {"accountId": "ME"}), ("duedate+%3C%3D", {"issues": []}), ("search/jql", {"issues": [issue]})])
+
+
+@step(r"GitHub のレビュー依頼が届き、本文とコメントの切れ目に「(.+)」と「(.+)」がある")
+def _(w, a, b):
+    api = "https://api.github.com/repos/o/r/"
+    note = {"id": "1", "reason": "review_requested", "updated_at": datetime.now().astimezone().isoformat(),
+            "subject": {"title": "直す", "type": "PullRequest", "url": api + "pulls/7", "latest_comment_url": api + "issues/comments/9"}}
+    fetched(w, sources.GitHub({"repos": ["o/r"]}, "t", w.app.store),
+            [("/user", {"login": "me"}), ("/notifications", [note]),
+             ("/pulls/7", {"number": 7, "body": at_cut(a, sources.GITHUB_MAX), "user": {"login": "sato"}}),
+             ("/comments/9", {"body": at_cut(b, sources.GITHUB_MAX), "user": {"login": "sato"}})])
+
+
 @step(r"ワークフローの編集画面を開く")
 def _(w):
     w.catalog = wf.catalog(w.app.c)
@@ -459,7 +515,8 @@ def everything_kept(w):
 @step(r"保存したものにも、Claude に渡したものにも、「(.+)」は出てこない")
 def _(w, text):
     kept = everything_kept(w)
-    assert "【新着】" in kept, "保存したものを集められていません"
+    bodies = [r["body"] for r in w.app.store.q("SELECT body FROM items")]
+    assert bodies and all(json.dumps(b, ensure_ascii=False) in kept for b in bodies), "保存したものを集められていません"
     assert text not in kept, "残っていました: …%s…" % kept[max(0, kept.index(text) - 60):kept.index(text) + 60]
 
 

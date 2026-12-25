@@ -14,6 +14,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 BODY_MAX = 1500
+CONTEXT_MAX, JIRA_MAX, GITHUB_MAX = 300, 500, 600  # 本文に載せる、1つ分の長さ（それまでの会話、コメントと説明、本文とコメント）
 FIRST_LOOKBACK = 24 * 3600
 LATE = 30 * 60  # これより古い出来事では、外への書き込みを自動では行わない
 THREAD_WINDOW = 3 * 86400
@@ -124,7 +125,10 @@ _BREAK = re.compile(r"[\n\r]|\s(?!\d)")
 
 
 def clip(text, n=BODY_MAX):
-    # 先に伏せてから切る。逆にすると、切れた秘密情報が検出から漏れる
+    """伏せてから、先頭の n 字にする。外から来た文章を短くするときは、x[:n] と書かず、必ずこれを使う。
+
+    逆の順にすると、切れ目に当たった秘匿情報の前半が、伏せ字の形に当てはまらずに残る。
+    """
     text = (text or "").strip()
     cut = len(text) > SCAN_MAX
     if cut:
@@ -215,7 +219,7 @@ class Slack:
         label = self.c["channels"][cid]
         root = m.get("thread_ts", m["ts"])
         before = [x for x in th if float(x["ts"]) < float(m["ts"])][-6:]
-        ctx = "\n".join("%s: %s" % (self.username(x.get("user")), self.readable(x.get("text"))[:300]) for x in before)
+        ctx = "\n".join("%s: %s" % (self.username(x.get("user")), clip(self.readable(x.get("text")), CONTEXT_MAX)) for x in before)
         who, text = self.username(m.get("user")), self.readable(m.get("text"))
         base = self.whoami().get("url", "https://slack.com/").rstrip("/")
         names = {"mention": "自分宛て", "broadcast": "全体宛て", "thread": "参加中のスレッド"}
@@ -393,8 +397,8 @@ class Atlassian:
                 (f.get("assignee") or {}).get("displayName", "なし"))]
             for c in comments:
                 lines.append("コメント %s: %s" % ((c.get("author") or {}).get("displayName", "?"),
-                                              adf_text(c.get("body")).strip()[:500]))
-            lines.append("説明: " + adf_text(f.get("description")).strip()[:500])
+                                              clip(adf_text(c.get("body")), JIRA_MAX)))
+            lines.append("説明: " + clip(adf_text(f.get("description")), JIRA_MAX))
             it = self._issue(i, "jira:" + i["key"], f.get("updated", ""), "\n".join(lines), "更新あり", "jira.updated", ["updated"])
             it["sender"] = ((last or {}).get("author") or {}).get("displayName", "")
             it["at"] = when(f.get("updated"))
@@ -516,9 +520,9 @@ class GitHub:
         lines = ["種類: %s / 理由: %s" % ({"PullRequest": "プルリクエスト", "Issue": "Issue"}.get(sub.get("type"), sub.get("type", "?")),
                                        self.REASONS.get(reason, reason))]
         if detail.get("body"):
-            lines.append("本文: " + detail["body"][:600])
+            lines.append("本文: " + clip(detail["body"], GITHUB_MAX))
         if comment.get("body"):
-            lines.append("最新のコメント %s: %s" % (actor, comment["body"][:600]))
+            lines.append("最新のコメント %s: %s" % (actor, clip(comment["body"], GITHUB_MAX)))
         return {"uid": "github:%s:%s" % (repo, t["id"]), "version": t.get("updated_at", ""), "source": "github",
                 "kind": "github.notification", "tags": [tag], "place_id": repo, "place": repo, "sender": actor,
                 "at": when(t.get("updated_at")), "_closed": detail.get("state") == "closed",
