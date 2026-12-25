@@ -43,6 +43,8 @@ final class Model: ObservableObject {
     var editorShown: String?
     /// 編集画面に、場所の設定先の案内が出たか。自動チェックが確かめるのに使う
     var placeHintShown = false
+    /// 編集画面に、きっかけの切り替えで「すべて」になったことの表示が出たか。自動チェックが確かめるのに使う
+    var widenedShown = false
     /// 設定画面で値を表示している項目の名前（値そのものは Model に置かない。設定画面の中だけで持つ）。
     /// 自動チェックが、表示されたことと隠れたことを確かめるのに使う
     var secretShown: String?
@@ -213,6 +215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         guard model.demo else { return report(Self.demoOnly) }
         guard ["editor-cancel", "editor-save", "editor-delete", "editor-multiline",
                "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep",
+               "editor-switch-service", "editor-switch-jira",
                "secret-toggle", "secret-timeout", "secret-leave"].contains(name) else {
             return report("その名前の自己テストはありません")
         }
@@ -229,6 +232,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         case "editor-kinds-all", "editor-kinds-one":
             var w = catalog.blank
             w.name = "種類の選び方"
+            model.editing = w
+        case "editor-switch-service", "editor-switch-jira":  // 場所を1つ選んである状態から始める
+            let id = name == "editor-switch-jira" ? "t-jira-update" : "t-slack-mention"
+            guard var w = model.state.workflows.first(where: { $0.id == id }),
+                  let place = catalog.events.first(where: { $0.key == w.trigger.event })?.places.first else {
+                return report("見本のワークフローか、場所の選択肢がありません")
+            }
+            w.trigger.places = [place.key]
             model.editing = w
         case "editor-kinds-keep":  // 種類を2つ選んである見本
             guard let kept = model.state.workflows.first(where: { $0.id == "t-slack-mention" }) else {
@@ -252,6 +263,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             switch name {
             case "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep":
                 return self.kindsTest(name, open, report)
+            case "editor-switch-service", "editor-switch-jira":
+                return self.switchTest(name == "editor-switch-jira" ? "jira.due" : "github.notification", report)
             case "editor-save":
                 model.saveFlow(open, thenTest: false)
             case "editor-multiline":
@@ -310,6 +323,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 report(saved.trigger.when == open.trigger.when ? nil : "保存された種類が、画面で選んだ種類と違います")
             }
         }
+    }
+
+    /// 画面の「何が起きたら」で別のきっかけを選んで保存し、「すべて」になったことの表示と、保存された場所・種類を標準エラーに書く。
+    private func switchTest(_ event: String, _ report: @escaping @MainActor (String?) -> Void) {
+        let model = Model.shared
+        pickEvent(event) { problem in
+            if let problem { return report(problem) }
+            guard model.demo else { return report(Self.demoOnly) }
+            guard let open = model.editing else { return report("編集画面が開いていません") }
+            _ = fputs("widened-shown: \(model.widenedShown)\n", stderr)
+            model.saveFlow(open, thenTest: false)
+            self.after(3) {
+                guard model.editing == nil else { return report("保存できません: \(model.message ?? "")") }
+                guard let saved = model.state.workflows.first(where: { $0.id == open.id }) else {
+                    return report("保存されたワークフローが見つかりません")
+                }
+                _ = fputs("saved-event: \(saved.trigger.event)\n", stderr)
+                _ = fputs("saved-places: \(saved.trigger.places.joined(separator: " "))\n", stderr)
+                _ = fputs("saved-kinds: \(saved.trigger.when.joined(separator: " "))\n", stderr)
+                report(nil)
+            }
+        }
+    }
+
+    /// 編集画面の「何が起きたら」のメニューで、利用者が選ぶのと同じ項目を選ぶ。切り替わったことを確かめてから続ける。
+    private func pickEvent(_ event: String, done: @escaping @MainActor (String?) -> Void) {
+        let model = Model.shared
+        let label: (String?) -> String? = { key in model.catalog?.events.first { $0.key == key }?.label }
+        func find(_ view: NSView, _ title: String) -> NSPopUpButton? {
+            if let b = view as? NSPopUpButton, b.titleOfSelectedItem == title { return b }
+            for sub in view.subviews { if let b = find(sub, title) { return b } }
+            return nil
+        }
+        var menu: NSPopUpButton?
+        for window in NSApplication.shared.windows where window.isVisible && menu == nil {
+            if let content = window.contentView, let now = label(model.editing?.trigger.event) { menu = find(content, now) }
+        }
+        guard let menu, let title = label(event) else { return done("「何が起きたら」のメニューが見つかりません") }
+        let i = menu.indexOfItem(withTitle: title)
+        guard i >= 0 else { return done("「何が起きたら」に「\(title)」がありません: \(menu.itemTitles)") }
+        menu.menu?.performActionForItem(at: i)
+        after(1) { done(model.editing?.trigger.event == event ? nil : "きっかけが切り替わりません") }
     }
 
     /// 設定画面の目のボタンの自己テスト。見本データ（作りものの値）でだけ動かす。本物のキーチェーンの値を画面に出さないため。
