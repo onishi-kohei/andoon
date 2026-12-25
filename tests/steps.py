@@ -410,6 +410,26 @@ def _(w, channel, sender, text):
     w.receive(channel, sender, text)
 
 
+@step(r"Slack から「([^」]+)」に、(\S+) の、「(.+)」のあとに空白のない字が (\d+) 万字続く投稿が届く")
+def _(w, channel, sender, head, n):
+    text = head + "a" * (int(n) * 10000)
+    began = time.perf_counter()
+    w.receive(channel, sender, text)
+    w.took = time.perf_counter() - began
+
+
+@step(r"Slack から「([^」]+)」に、(\S+) の、「(.+)」で始まり、読む上限をまたぐ所に「(.+)」がある投稿が届く")
+def _(w, channel, sender, head, secret):
+    # 伏せると短くなる前置き（秘密鍵）を置く。こうすると、上限の近くの字が、保存される先頭の部分に入ってくる
+    key = "-----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----\n"
+    room = sources.SCAN_MAX - len(secret) // 2 - len("【新着】%s: %s\n" % (sender, head))
+    text = "%s\n%s%s のあとも文が続きます" % (head, key % ("A" * (room - len(key % ""))), secret)
+    w.receive(channel, sender, text)
+    body = "【新着】%s: %s" % (sender, text)
+    at = body.index(secret)
+    assert at < sources.SCAN_MAX < at + len(secret), "秘匿情報が上限をまたいでいません（%d 字目から）" % at
+
+
 @step(r"Jira の課題「(\S+) (.+)」の期限が近づく")
 def _(w, key, summary):
     project = key.rsplit("-", 1)[0]
@@ -619,6 +639,26 @@ def _(w, n, access, folder, model, connectors):
     want = {"access": ACCESS[access], "folder": None if folder == "なし" else w.conf["work_folders"][folder[1:-1]],
             "model": model, "connectors": "" if connectors == "なし" else connectors[1:-1]}
     assert got == want, "渡したのは %r でした" % got
+
+
+def everything_kept(w):
+    """保存先のデータベースの全部の表、Claude への依頼、通知、Slack へ送った文面。"""
+    out = [json.dumps(c, ensure_ascii=False) for c in w.engine.calls] + [repr(w.notified), repr(w.slack.sent)]
+    for t in w.app.store.q("SELECT name FROM sqlite_master WHERE type='table'"):
+        out += [json.dumps(dict(r), ensure_ascii=False, default=str) for r in w.app.store.q("SELECT * FROM %s" % t["name"])]
+    return "\n".join(out)
+
+
+@step(r"保存したものにも、Claude に渡したものにも、「(.+)」は出てこない")
+def _(w, text):
+    kept = everything_kept(w)
+    assert "【新着】" in kept, "保存したものを集められていません"
+    assert text not in kept, "残っていました: …%s…" % kept[max(0, kept.index(text) - 60):kept.index(text) + 60]
+
+
+@step(r"届いてから扱い終えるまでは (\d+) 秒以内")
+def _(w, n):
+    assert w.took < int(n), "%.1f 秒かかりました" % w.took
 
 
 @step(r"Claude に渡した資料に「(.+)」が含まれる")

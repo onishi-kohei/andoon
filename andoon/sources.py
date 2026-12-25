@@ -66,27 +66,72 @@ def http_json(method, url, headers, data=None):
         raise SourceError("%s に接続できません: %s" % (host, why))
 
 
-_MASKS = [
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", re.S), "[秘密鍵]"),
-    (re.compile(r"\b(?:xox[a-z]-[\w-]{8,}|sk-[\w-]{16,}|gh[pousr]_\w{20,}|github_pat_\w{20,}|AKIA[0-9A-Z]{16}|ATATT[\w=-]{20,}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]*)"), "[認証情報]"),
-    (re.compile(r"(?i)\b(password|passwd|secret|api[_-]?key|token)(\s*[:=]\s*)\S+"), r"\1\2[認証情報]"),
-    (re.compile(r"(パスワード)(\s*(?:[:：=]|は)\s*)\S+"), r"\1\2[認証情報]"),
-    (re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "[メール]"),
-    (re.compile(r"(?<!\d)0\d{1,4}-\d{1,4}-\d{3,4}(?!\d)"), "[電話]"),
-    (re.compile(r"(?<!\d)(?:\d{4}[ -]){3}\d{4}(?!\d)"), "[カード番号]"),
-]
+# 伏せ字の式は、どれも「入力の長さに比例する時間」で終わる形にしてある。設定した場所に書ける人なら誰でも、
+# 空白のない長い文字列を置ける。失敗するたびに並びの終わりまで読み直す式が1つでもあると、裏側が固まる。
+_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
+# 最後の (eyJ) は JWT の書き出し。続きは _tokens が調べる（ここに続きまで書くと、JWT にならない eyJ が
+# 同じ並びに何度も出たときに、そのたびに並びの終わりまで読むことになる）
+_TOKEN = re.compile(r"\b(?:xox[a-z]-[\w-]{8,}|sk-[\w-]{16,}|gh[pousr]_\w{20,}|github_pat_\w{20,}"
+                    r"|AKIA[0-9A-Z]{16}|ATATT[\w=-]{20,}|(eyJ))")
+_JWT = re.compile(r"eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]*")
+_RUN = re.compile(r"[\w-]*")
+_SECRET = re.compile(r"(?i)\b(password|passwd|secret|api[_-]?key|token)(\s*[:=]\s*)\S+")
+_SECRET_JA = re.compile(r"(パスワード)(\s*(?:[:：=]|は)\s*)\S+")
+# 後ろの | は、メールアドレスにならなかった並びを読み飛ばすためのもの。並びのどこから始めても結果は同じ
+# （@ は並びの直後にしか来ない）なので、1字ずつずらして試し直さない
+_MAIL = re.compile(r"([\w.+-]+@[\w-]+(?:\.[\w-]+)+)|[\w.+-]+")
+_PHONE = re.compile(r"(?<!\d)0\d{1,4}-\d{1,4}-\d{3,4}(?!\d)")
+_CARD = re.compile(r"(?<!\d)(?:\d{4}[ -]){3}\d{4}(?!\d)")
+
+
+def _tokens(text):
+    out, pos, dead = [], 0, 0
+    while True:
+        m = _TOKEN.search(text, pos)
+        if not m:
+            break
+        end = m.end()
+        if m.group(1):
+            # JWT は「eyJ から並びの終わりまで」「.」「10字以上」「.」の形。なれるかどうかは並びの後ろで決まるので、
+            # 一度なれなかった並び（dead まで）の中の eyJ は、調べ直さない
+            jwt = None
+            if m.start() >= dead:
+                jwt = _JWT.match(text, m.start())
+                dead = jwt.end() if jwt else _RUN.match(text, end).end()
+            if not jwt:
+                out.append(text[pos:end])
+                pos = end
+                continue
+            end = jwt.end()
+        out += [text[pos:m.start()], "[認証情報]"]
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def mask(text):
-    for rx, to in _MASKS:
-        text = rx.sub(to, text)
-    return text
+    text = _tokens(_KEY.sub("[秘密鍵]", text))
+    text = _SECRET_JA.sub(r"\1\2[認証情報]", _SECRET.sub(r"\1\2[認証情報]", text))
+    text = _MAIL.sub(lambda m: "[メール]" if m.group(1) else m.group(0), text)
+    return _CARD.sub("[カード番号]", _PHONE.sub("[電話]", text))
+
+
+SCAN_MAX = 100_000  # 伏せ字をかける長さの上限。返すのは先頭の BODY_MAX 字ほどなので、これより後ろは読まずに捨てる
+# 上限を超えた文章を切ってよい所: 空白。秘匿情報の形は空白をまたがないので、切れ端が伏せられないまま残らない
+# （秘密鍵は、終わりの行がなくても文末まで伏せる）。数字の直後の空白だけは、カード番号の途中かもしれないので避ける。
+# 後ろから探すので、式は逆さの並びに当てる
+_BREAK = re.compile(r"[\n\r]|\s(?!\d)")
 
 
 def clip(text, n=BODY_MAX):
     # 先に伏せてから切る。逆にすると、切れた秘密情報が検出から漏れる
-    text = mask((text or "").strip())
-    return text if len(text) <= n else text[:n] + "…（以下省略）"
+    text = (text or "").strip()
+    cut = len(text) > SCAN_MAX
+    if cut:
+        at = _BREAK.search(text[SCAN_MAX::-1])
+        text = text[:SCAN_MAX - at.start()] if at else ""  # 切ってよい所がなければ、何も読まない
+    text = mask(text)
+    return text[:n] + "…（以下省略）" if cut or len(text) > n else text
 
 
 # ---------- Slack ----------
