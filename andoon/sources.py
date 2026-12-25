@@ -138,6 +138,15 @@ def clip(text, n=BODY_MAX):
     return text[:n] + "…（以下省略）" if cut or len(text) > n else text
 
 
+def person(name):
+    """外から来た人の名前は、使う前に必ずこれを通す。表示名は本人が自由に決められ、メールアドレスのこともある。
+
+    文に混ぜてからまとめて伏せるのでは足りない。前の字とつながって（「x.y@」＋名前）、伏せる範囲がずれることがある。
+    だれの操作かを見分けるときは、伏せた名前ではなく、ID か、伏せる前の値で比べる。
+    """
+    return mask(name or "")
+
+
 # ---------- Slack ----------
 
 class Slack:
@@ -177,7 +186,7 @@ class Slack:
             try:
                 u = self.call("users.info", user=uid)["user"]
                 p = u.get("profile", {})
-                self.names[uid] = p.get("display_name") or u.get("real_name") or uid
+                self.names[uid] = person(p.get("display_name") or u.get("real_name")) or uid
             except SourceError:
                 return uid
         return self.names[uid]
@@ -220,7 +229,7 @@ class Slack:
         root = m.get("thread_ts", m["ts"])
         before = [x for x in th if float(x["ts"]) < float(m["ts"])][-6:]
         ctx = "\n".join("%s: %s" % (self.username(x.get("user")), clip(self.readable(x.get("text")), CONTEXT_MAX)) for x in before)
-        who, text = self.username(m.get("user")), self.readable(m.get("text"))
+        who, text = self.username(m.get("user")), self.readable(m.get("text"))  # who は伏せてある
         base = self.whoami().get("url", "https://slack.com/").rstrip("/")
         names = {"mention": "自分宛て", "broadcast": "全体宛て", "thread": "参加中のスレッド"}
         return {
@@ -315,7 +324,7 @@ def adf_text(node):
     if t == "hardBreak":
         return "\n"
     if t == "mention":
-        return node.get("attrs", {}).get("text", "")
+        return person(node.get("attrs", {}).get("text"))
     if t == "inlineCard":
         return node.get("attrs", {}).get("url", "")
     s = adf_text(node.get("content"))
@@ -394,13 +403,13 @@ class Atlassian:
                 continue
             lines = ["状態: %s / 期限: %s / 担当: %s" % (
                 (f.get("status") or {}).get("name", "-"), f.get("duedate") or "なし",
-                (f.get("assignee") or {}).get("displayName", "なし"))]
+                person((f.get("assignee") or {}).get("displayName")) or "なし")]
             for c in comments:
-                lines.append("コメント %s: %s" % ((c.get("author") or {}).get("displayName", "?"),
+                lines.append("コメント %s: %s" % (person((c.get("author") or {}).get("displayName")) or "?",
                                               clip(adf_text(c.get("body")), JIRA_MAX)))
             lines.append("説明: " + clip(adf_text(f.get("description")), JIRA_MAX))
             it = self._issue(i, "jira:" + i["key"], f.get("updated", ""), "\n".join(lines), "更新あり", "jira.updated", ["updated"])
-            it["sender"] = ((last or {}).get("author") or {}).get("displayName", "")
+            it["sender"] = person(((last or {}).get("author") or {}).get("displayName"))
             it["at"] = when(f.get("updated"))
             items.append(it)
         # 期限は日付だけで分かるので AI を使わない
@@ -439,8 +448,8 @@ class Atlassian:
             items.append({
                 "uid": "confluence:" + str(p["id"]), "version": str(v.get("number", 1)), "source": "confluence",
                 "kind": "confluence.mention", "tags": [], "place_id": (p.get("space") or {}).get("key", ""),
-                "sender": (v.get("by") or {}).get("displayName", ""), "at": when(v.get("when")),
-                "place": (p.get("space") or {}).get("name", "Confluence"), "title": clip(p.get("title", ""), 100),
+                "sender": person((v.get("by") or {}).get("displayName")), "at": when(v.get("when")),
+                "place": person((p.get("space") or {}).get("name")) or "Confluence", "title": clip(p.get("title", ""), 100),
                 "body": clip(text), "url": self.c["site"] + "/wiki" + (p.get("_links") or {}).get("webui", ""),
                 "meta": {"why": "あなたへのメンション"}})
         yield items, [], (key, now)
@@ -516,6 +525,7 @@ class GitHub:
         actor = ((comment or detail).get("user") or {}).get("login", "")
         if actor == self.whoami() and reason != "ci_activity":
             return None  # 自分の操作で届いた通知
+        actor = person(actor)  # 自分かどうかを比べたあとで伏せる
         number = detail.get("number")
         lines = ["種類: %s / 理由: %s" % ({"PullRequest": "プルリクエスト", "Issue": "Issue"}.get(sub.get("type"), sub.get("type", "?")),
                                        self.REASONS.get(reason, reason))]

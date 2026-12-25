@@ -44,5 +44,5 @@ fi
 rm -rf "$DEST"
 ditto "$APP" "$DEST"
 echo "できました: $DEST"
-echo "設定・ワークフロー・トークンは、入れ直してもそのまま残ります（~/Library/Application Support/Andoon/data とキーチェーン）"
+echo "入れ替えたのはアプリ本体だけです。設定・ワークフロー（~/Library/Application Support/Andoon/data）とトークン（キーチェーン）には触れていません"
 open "$DEST"
