@@ -1335,6 +1335,31 @@ def _(w, label, field, quoted, n, name):
     save_flow(w, dict(catalog["blank"], name=name, trigger=dict(catalog["blank"]["trigger"], when=[]), steps=[st]))
 
 
+@step(r"設定で、受け取る Slack のチャンネルに「([^」]+)」も足してある")
+def _(w, label):
+    f = form(w)
+    w.ids[label] = "C0123ABC%d" % len(w.ids)  # 設定の保存が通す形の ID
+    f["slack"]["channels"].append({"key": w.ids[label], "value": label})
+    w.host.do("config_save", {"config": f, "secrets": {}})
+    w.channels[w.ids[label]] = label
+
+
+@step(r"編集画面で場所((?:「[^」]+」)+)を選び、届いたら知らせるワークフロー「([^」]+)」を保存する")
+def _(w, names, name):
+    w.catalog = running(w).do("wf_meta", {})["catalog"]
+    key = {p["value"]: p["key"] for p in slack_places(w)}
+    # 画面と同じく、選択肢の key をそのまま定義に入れる
+    trigger = dict(w.catalog["blank"]["trigger"], when=[], places=[key[n] for n in re.findall(r"「([^」]+)」", names)])
+    save_flow(w, dict(w.catalog["blank"], name=name, trigger=trigger))
+
+
+@step(r"開き直したワークフロー「([^」]+)」の場所は((?:「[^」]+」)+)")
+def _(w, name, names):
+    got = [x["trigger"]["places"] for x in wire(w.host.app.state()["workflows"]) if x["name"] == name]
+    want = [w.ids[n] for n in re.findall(r"「([^」]+)」", names)]
+    assert got == [want], "場所は %r、期待は %r" % (got, [want])
+
+
 @step(r"そのワークフローの「実行前に確認する」をオフにして、保存し直す")
 def _(w):
     # 編集画面で開き直したときと同じく、保存してある定義を元にする

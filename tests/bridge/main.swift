@@ -26,7 +26,7 @@ guard tests.allSatisfy({ LaunchCheck.read(["Andoon", "--demo", "--selftest", $0]
       LaunchCheck.read(["Andoon", "--demo", "--edit", "t-slack-mention", "--edit-place", "C1"]) == .edit(e1)
 else { print("NG: 起動引数 --selftest の読み方が違います"); exit(3) }
 print("launch-selftest ok")
-let b = Backend(); var n = 0; var approved = false; var saved = false; var canned = false; var secrets = 0
+let b = Backend(); var n = 0; var approved = false; var saved = false; var canned = false; var secrets = 0; var picked: [String] = []
 b.onState = { s in n += 1
   if !saved, s.workflows.count == 6 { saved = true
     // 設定画面の目のボタン（secret_show）。見本では作りものの値が返る。未登録の項目と、設定画面にない名前は、値なしで断られる
@@ -37,7 +37,11 @@ b.onState = { s in n += 1
     b.send("wf_meta", NoArgs()) { r in
       let c = r.catalog!; print("catalog", c.events.map { $0.key }.count, c.steps.count, r.templates!.count, c.events[0].places)
       var w = c.blank; w.name = "自作"; w.steps[0].connectors = "slack"
+      // 編集画面で場所を選んだときと同じく、選択肢の key を定義に入れる。保存の返事も、あとから届く一覧も、同じ場所のままであること
+      picked = c.events.first { $0.key == w.trigger.event }!.places.prefix(1).map { $0.key }; w.trigger.places = picked
       b.send("wf_save", FlowArgs(workflow: w)) { r in print("save", r.ok, r.workflow?.id.isEmpty == false, r.workflow?.steps[0].stopIfUnneeded as Any)
+        guard !picked.isEmpty, r.workflow?.trigger.places == picked
+        else { print("NG: 選んだ場所 \(picked) が、保存の返事では \(r.workflow?.trigger.places ?? []) です"); exit(5) }
         var bad = w; bad.steps = []
         b.send("wf_save", FlowArgs(workflow: bad)) { r in print("bad", r.ok, r.error ?? "") }
         b.send("wf_toggle", FlowIdArgs(id: r.workflow!.id, on: false))
@@ -51,6 +55,9 @@ b.onState = { s in n += 1
     print("flows", s.workflows.count, "notices", s.notices.count, "disabled", s.workflows.filter { !$0.enabled }.map { $0.name })
     guard secrets == 4 else { print("NG: secret_show の返事が違います（合っていたのは \(secrets)/4）"); exit(4) }
     print("secret-show ok")
+    let kept = s.workflows.first { $0.name == "自作" }?.trigger.places
+    guard !picked.isEmpty, kept == picked else { print("NG: 選んだ場所 \(picked) が、保存後の一覧では \(kept ?? []) です"); exit(5) }
+    print("places ok", picked)
     b.stop(); DispatchQueue.main.asyncAfter(deadline: .now() + 1) { print("states", n); exit(0) } } }
 b.onNotify = { print("NOTIFY", $0, "|", $1.prefix(30), "|", $2) }
 b.onEnd = { print("END", $0 ?? ""); exit(1) }
