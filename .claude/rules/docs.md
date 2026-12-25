@@ -8,6 +8,7 @@
 |---|---|---|
 | 振る舞いの約束 | `features/*.feature` | README と仕様書の文章 |
 | 種類（きっかけ、絞り込める種類、やること、差し込める言葉、権限、ひな形）と設定の初期値 | コード（`andoon/workflows.py`、`andoon/config.py`、`andoon/engine.py` の `TIMEOUT`） | README の生成部分、仕様書の表 |
+| シナリオとテストの件数、CI が使う Python の版 | `features/`、`tests/`、`.github/workflows/ci.yml`（`scripts/docdata.py` の `checks`、`ci_pythons` が数える） | 仕様書の「検証状況」 |
 | 使い方、理由、注意、画面の説明 | README（`README.md`）と仕様書（`docs/spec/build.py`）の文章 | — |
 | 開発の決まりと手順 | `.claude/`、`docs/automation.md` | — |
 
