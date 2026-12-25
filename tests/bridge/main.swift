@@ -28,7 +28,7 @@ print("launch-edit ok")
 func refusal(_ args: [String]) -> [String]? { if case .refused(let lines)? = LaunchCheck.read(args) { return lines }; return nil }
 // 最後の1つは、まだない名前。断るかどうかは名前によらないので、あとから足した自己テストも同じ入口で止まる
 let tests = ["editor-cancel", "editor-save", "editor-delete", "editor-multiline",
-             "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep",
+             "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep", "editor-words-return", "editor-words-typing",
              "secret-toggle", "secret-timeout", "secret-leave", "not-yet-added"]
 guard tests.allSatisfy({ LaunchCheck.read(["Andoon", "--demo", "--selftest", $0]) == .selfTest($0) }),
       tests.allSatisfy({ refusal(["Andoon", "--selftest", $0]) == ["selftest: ng \($0) 見本データ（--demo）のときだけ使えます"] }),
