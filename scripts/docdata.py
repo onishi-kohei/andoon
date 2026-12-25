@@ -2,9 +2,12 @@
 
 README（scripts/sync-docs.py）と機能仕様書（docs/spec/build.py）が同じものを使う。
 種類や初期値の正は andoon/ なので、ここでは値を書かずに読むだけにする。
+シナリオとテストの件数も、手で書くと変更のたびに古くなるので、ここで数える。
 """
 import os
+import re
 import sys
+import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -95,6 +98,38 @@ def setting_paths(d=None, prefix=""):
         else:
             out.append(prefix + k)
     return out
+
+
+def checks(tests=None, features=None):
+    """自動で確かめている件数: シナリオ、そのうち Mac でだけ動くもの（@mac）、ほかのテスト。
+
+    unittest が実行するときと同じ探し方で数える。別の数え方（def の数など）だと、
+    シナリオのようにあとから作られるテストでずれる。
+    """
+    tests = tests or os.path.join(ROOT, "tests")
+    loader = unittest.TestLoader()
+    total = loader.discover(tests).countTestCases()
+    if loader.errors:
+        # 読み込めないテストは「失敗するテスト1件」として数に入ってしまう。違う件数を載せずに止める
+        raise DocError("テストを読み込めないので、件数を数えられません:\n%s" % "\n".join(loader.errors))
+    if os.path.join(ROOT, "tests") not in sys.path:
+        sys.path.insert(0, os.path.join(ROOT, "tests"))
+    import bdd
+    scenarios = bdd.load(features or os.path.join(ROOT, "features"))
+    return {"scenarios": len(scenarios), "mac": sum("mac" in s.tags for s in scenarios),
+            "tests": total - len(scenarios)}
+
+
+def ci_pythons(text=None):
+    """CI（.github/workflows/ci.yml）が Linux でテストに使う Python の版。"""
+    if text is None:
+        with open(os.path.join(ROOT, ".github", "workflows", "ci.yml"), encoding="utf-8") as f:
+            text = f.read()
+    m = re.search(r"^\s*python:\s*\[([^\]]*)\]", text, re.M)
+    found = re.findall(r"[\d.]+", m.group(1)) if m else []
+    if not found:
+        raise DocError("CI の設定（.github/workflows/ci.yml）から、テストに使う Python の版を読めません。")
+    return found
 
 
 def require_same(what, in_code, in_doc):
