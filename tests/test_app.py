@@ -1264,8 +1264,100 @@ class KeepSettingsTest(unittest.TestCase):
                     self.assertLess(len(problems[0]), 300)  # 桁の多い値を、そのまま画面に出さない
                     with self.assertRaises(config.ConfigError):
                         config.load()
-        c = config.parse({"watch_seconds": 90.5, "retention_days": 30, "atlassian": {"due_within_days": 0}})
-        self.assertEqual((c["watch_seconds"], c["retention_days"], c["atlassian"]["due_within_days"]), (90.5, 30, 0))
+        c = config.parse({"watch_seconds": 90, "retention_days": 30, "atlassian": {"due_within_days": 0}})
+        self.assertEqual((c["watch_seconds"], c["retention_days"], c["atlassian"]["due_within_days"]), (90, 30, 0))
+
+    def test_integer_settings_are_integers_the_screen_can_read(self):
+        self.home()
+        whole = [(k,) for k, v in config.DEFAULTS.items() if type(v) is int] + [
+            (k, n) for k, d in config.DEFAULTS.items() if isinstance(d, dict) for n, v in d.items() if type(v) is int]
+        self.assertEqual(sorted(whole), [("atlassian", "due_within_days"), ("gather_seconds",), ("retention_days",), ("watch_seconds",)])
+
+        def nest(keys, v):
+            for k in reversed(keys):
+                v = {k: v}
+            return v
+        for keys in whole:
+            for bad in (90.5, 1e300, 2 ** 63, -2 ** 63 - 1, 1e19, "90", True, None):
+                with self.subTest(keys=keys, bad=bad):
+                    self.write(dict(nest(keys, bad), about_me="残る"))
+                    c, problems = config.read()
+                    self.assertEqual({k: v for k, v in c.items() if not k.startswith("_")}, dict(config.DEFAULTS, about_me="残る"))
+                    self.assertEqual(bool(c.get(config.KEEP)), keys == ("retention_days",))  # ほかの項目では、掃除を止めない
+                    self.assertEqual(len(problems), 1)
+                    self.assertIn(".".join(keys), problems[0])
+                    self.assertIn("そこだけ初期値で動かしています", problems[0])
+                    if type(bad) in (int, float):
+                        self.assertIn(".".join(keys) + " は、大きすぎない整数にしてください", problems[0])
+                    self.assertIn("config.json.bak に残しました", problems[0])
+                    with self.assertRaises(config.ConfigError):
+                        config.load()
+            for good in (90, 90.0, 9e1):
+                got = config.parse(nest(keys, good))
+                for k in keys:
+                    got = got[k]
+                self.assertEqual((got, type(got)), (90, int))
+        big = 2 ** 63 - 1  # いままで使えていた大きな値は、画面が読めるかぎり残す
+        self.assertEqual(config.parse({"retention_days": big})["retention_days"], big)
+
+    def test_unread_retention_must_be_confirmed_by_the_number(self):
+        self.home()
+        self.write({"retention_days": 30.5})
+        h = host.Host(io.StringIO())
+        self.addCleanup(h.store.db.close)
+        h.ready = h.connect = lambda: None
+        got = h.do("config_get", {})
+        self.assertIs(got["retention_unread"], True)
+        self.assertNotIn(config.KEEP, got["config"])
+        form = dict(got["config"], retention_days=1)
+        with mock.patch.object(config, "set_secret") as token:
+            for told in ({}, {"retention_ok": None}, {"retention_ok": 7}, {"retention_ok": True}, {"retention_ok": "1"}):
+                with self.subTest(told=told), self.assertRaisesRegex(ValueError, "1日より古い記録が消えます"):
+                    h.do("config_save", dict({"config": form, "secrets": {"slack": "xoxp-1234567890"}}, **told))
+            token.assert_not_called()  # 断った保存は、トークンだけを入れ替えることもしない
+            with open(config.path(), encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"retention_days": 30.5})
+            h.do("config_save", {"config": form, "secrets": {}, "retention_ok": 1})
+        self.assertIs(h.do("config_get", {})["retention_unread"], False)
+        with open(config.path(), encoding="utf-8") as f:
+            self.assertNotIn(config.KEEP, f.read())
+        h.do("config_save", {"config": form, "secrets": {}})  # 決めたあとは、毎回は確かめない
+        with mock.patch.object(h.store, "cleanup") as clean:
+            h.app.collect(None)
+        clean.assert_called_once_with(1)
+
+    def test_readable_retention_does_not_stop_cleaning(self):
+        self.home()
+        for raw in ({}, {"retention_days": 30}, {"retention_days": 30.0}, {"retention_days": 30, "watch_seconds": "x", "future": 1}):
+            self.write(raw)
+            self.assertNotIn(config.KEEP, config.read()[0], raw)
+        for raw in ([], "x", {"retention_days": 0}, {"retention_days": None}):
+            self.write(raw)
+            c, problems = config.read()
+            self.assertIs(c.get(config.KEEP), True, raw)
+            self.assertIn("古い記録は消していません", problems[0])
+
+    def test_budget_keeps_fractions(self):
+        # 費用の上限は小数の項目。整数の決まりを広げて、2.5 ドルを初期値の 10 ドルに緩めない
+        self.assertEqual(config.parse({"budget": {"daily_usd": 2.5}})["budget"]["daily_usd"], 2.5)
+
+    def test_unreadable_workdays_never_add_days(self):
+        self.home()
+        for raw, want in ((["月"], []), ([1, "水", 7], [1]), ([0.5, 2.0, -1], [2]), ([True, None, 3], [3]), ([1e300, 4], [4]), ([5, 7], [5]), ([-1, 0], [0])):
+            with self.subTest(raw=raw):
+                self.write({"workdays": raw})
+                c, problems = config.read()
+                self.assertEqual(c["workdays"], want)
+                self.assertEqual([type(x) for x in c["workdays"]], [int] * len(want))
+                self.assertEqual(len(problems), 1)
+                self.assertIn("workdays（曜日は 0（月）から 6（日）の整数で書いてください。読めた曜日だけを使います）", problems[0])
+                self.assertIn("そこだけ初期値（曜日は読めた分）で動かしています", problems[0])
+                with self.assertRaises(config.ConfigError):
+                    config.load()
+        for fine in ([], [6, 0], [0.0, 1]):
+            self.write({"workdays": fine})
+            c, problems = config.read()
+            self.assertEqual((c["workdays"], problems), ([int(x) for x in fine], []))
 
     def test_read_survives_any_shape(self):
         self.home()

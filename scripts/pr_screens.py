@@ -50,6 +50,7 @@ LABELS = {
     "editor-slack-places": "編集画面（Slack のきっかけ、場所を選ぶ）", "editor-slack-reply": "編集画面（返信の文面）",
     "settings-secret-shown": "設定（トークンを1つ表示。見本用の値）",
     "settings-load-failed": "設定（読み込めなかったとき）",
+    "settings-retention-ask": "設定（保存日数を読めていないときの「保存」）",
 }
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.png")
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")

@@ -10,6 +10,7 @@ import time
 from datetime import datetime
 
 from . import workflows as wf
+from .config import KEEP
 from .engine import EngineError
 from .sources import LATE, SourceError, clip
 from .store import BudgetError
@@ -167,7 +168,9 @@ class App:
             self.at["watch"] = now + self.c["watch_seconds"]
             if not only:
                 self.at["sweep"] = now + 3600
-                self.store.cleanup(self.c["retention_days"])
+                c = self.c  # 途中で設定が保存されても、同じ設定の印と日数を見る
+                if not c.get(KEEP):
+                    self.store.cleanup(c["retention_days"])
         finally:
             self.busy = None
 

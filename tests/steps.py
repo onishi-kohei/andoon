@@ -364,6 +364,16 @@ def _(w):
     w.mac_selftest("settings-load-retry")
 
 
+@step(r"設定画面で、保存日数を読めていないときに「保存」を押す")
+def _(w):
+    w.mac_selftest("settings-retention-ask")
+
+
+@step(r"設定画面で、保存日数を読めていないときに「保存」を押し、一度やめてから、もう一度押して確かめる")
+def _(w):
+    w.mac_selftest("settings-retention-save")
+
+
 @step(r"ワークフロー「([^」]+)」の編集画面を、場所「([^」]+)」を選んだ状態で開いて起動する")
 def _(w, name, place):
     # 起動の引数には ID を渡す。シナリオには、利用者が画面で見る名前を書く
@@ -681,6 +691,13 @@ def _(w):
     after = mac_saved(w)
     assert after == w.mac_before, "保存先の %s が書き換わりました。\n前: %s\n後: %s" % (
         wf.FILE, w.mac_before.decode("utf-8", "replace"), after.decode("utf-8", "replace"))
+
+
+@step(r"保存は、確かめたあとに 1 回だけ送られている")
+def _(w):
+    got = [x for x in w.mac_output().splitlines() if x.startswith("retention: ")]
+    want = ["retention: " + x for x in ("notice", "asked", "cancelled", "sent")]
+    assert got == want, "設定画面の記録は %r でした" % got
 
 
 @step(r"設定画面は、(読み込めなかったことを出していて、「保存」は押せない|設定の中身を出していて、「保存」が押せる)")
@@ -1044,16 +1061,102 @@ def _(w, label, value):
 
 
 NUMBERS = {"見る間隔": ("watch_seconds",), "保存日数": ("retention_days",),
-           "期限の日数": ("atlassian", "due_within_days"), "1日の費用の上限": ("budget", "daily_usd")}
+           "期限の日数": ("atlassian", "due_within_days"), "曜日": ("workdays",), "1日の費用の上限": ("budget", "daily_usd")}
 
 
-@step(r"設定ファイルに、チャンネル「(.+)」と、(見る間隔|保存日数|期限の日数|1日の費用の上限)「(.+)」が書かれている")
+@step(r"設定ファイルに、チャンネル「(.+)」と、(見る間隔|保存日数|期限の日数|曜日|1日の費用の上限)「(.+)」が書かれている")
 def _(w, label, what, value):
     # 手で書いたときの字のまま置く。Python の数を経由すると、1e999 のような書き方が残らない
     text = "1" + "0" * 400 if value == "10の400乗" else value
     for k in reversed(NUMBERS[what]):
         text = '{"%s": %s}' % (k, text)
     put(w, "config.json", '{"slack": {"channels": {"%s": "%s"}}, %s' % (CHANNEL, label, text[1:]))
+
+
+@step(r"設定ファイルに、設定の形でない文字「(.+)」が書かれている")
+def _(w, text):
+    put(w, "config.json", text)
+
+
+@step(r"(\d+) 日前、(\d+) 日前、(\d+) 日前の記録が残っている")
+def _(w, *days):
+    # 前に動いていたときの記録。起動より前に、本物と同じデータベースへ入れておく
+    store = Store(home(w))
+    for d in days:
+        at = time.time() - int(d) * 86400
+        store.run("INSERT INTO items(uid,version,title,body,created) VALUES(?,'1',?,'本文',?)", "old:" + d, d, at)
+        store.run("INSERT INTO notices(title,text,place,created) VALUES(?,'本文','',?)", d, at)
+        store.run("INSERT INTO runs(wf_id,title,state,created,updated) VALUES('old',?,'waiting',?,?)", d, at, at)
+        store.run("INSERT INTO log(kind,text,created) VALUES('old',?,?)", d, at)
+    store.db.close()
+
+
+@step(r"残っている記録は「(.+)」日前のもの")
+def _(w, days):
+    # 本文、知らせ、実行（確認待ちを含む）、記録の一覧の、どれも同じ日数で消える
+    for sql in ("SELECT title t FROM items WHERE uid LIKE 'old:%' AND body<>'' ORDER BY id", "SELECT title t FROM notices ORDER BY id",
+                "SELECT title t FROM runs WHERE wf_id='old' ORDER BY id", "SELECT text t FROM log WHERE kind='old' ORDER BY id"):
+        got = [r["t"] for r in w.store.q(sql)]
+        assert got == days.split("、"), "残っているのは %r でした（%s）" % (got, sql)
+
+
+def start_up(w):
+    """起動して、裏で動くスレッド（App._reactor）が最初に行う読み直しまでを、水曜の10時として行う。古い記録の掃除も、ここで動く。"""
+    launch(w)
+    assert w.host.app.at["sweep"] == 0
+    w.host.app.tick(datetime(2026, 12, 23, 10, 0))
+    assert w.host.app.at["sweep"] > 0, "読み直しが動いていません"
+
+
+@step(r"アプリを起動し、最初の読み直しが終わる")
+def _(w):
+    start_up(w)
+
+
+@step(r"設定ファイルの保存日数を「(.+)」に直して、アプリを起動し直し、最初の読み直しが終わる")
+def _(w, value):
+    put(w, "config.json", '{"slack": {"channels": {"%s": "決済"}}, "retention_days": %s}' % (CHANNEL, value))
+    start_up(w)
+
+
+def save_settings(w, **more):
+    """設定を保存し、そのあとに頼まれる読み直しまで済ませる。"""
+    f = form(w)
+    f["retention_days"] = more.pop("days", f["retention_days"])
+    w.answer = ask(w, "config_save", dict({"config": f, "secrets": {}}, **more))
+    stand_in(w)
+    w.host.app.errors.pop("claude", None)  # この環境に Claude Code がないという知らせは、ここでは見ない
+    while not w.host.app.events.empty():
+        w.host.app.handle(*w.host.app.events.get())
+
+
+@step(r"保存日数を確かめずに、設定を保存する")
+def _(w):
+    save_settings(w)
+
+
+@step(r"保存日数を (\d+) 日にし、(\d+) 日より古い記録が消えることを確かめて、設定を保存する")
+def _(w, days, told):
+    save_settings(w, days=int(days), retention_ok=int(told))
+
+
+@step(r"設定画面は、数字の項目を整数として受け取れる")
+def _(w):
+    # 画面（macos/Backend.swift の Config）が Int で受け取る項目。Int でない値が1つでもあると、設定の全部を読めない
+    f = form(w)
+    got = [f["watch_seconds"], f["gather_seconds"], f["retention_days"], f["atlassian"]["due_within_days"]] + f["workdays"]
+    bad = [v for v in got if type(v) is not int or not -2 ** 63 <= v < 2 ** 63]
+    assert not bad, "画面が読めない値は %r でした" % bad
+
+
+@step(r"見る間隔は (\d+) 秒")
+def _(w, n):
+    assert w.host.c["watch_seconds"] == int(n), "見る間隔は %r でした" % w.host.c["watch_seconds"]
+
+
+@step(r"動く曜日は「(.)」だけ")
+def _(w, day):
+    assert w.host.c["workdays"] == ["月火水木金土日".index(day)], "動く曜日は %r でした" % w.host.c["workdays"]
 
 
 @step(r"(見る間隔|保存日数|期限の日数|1日の費用の上限)は初期値のまま")
@@ -1158,7 +1261,10 @@ def _(w):
 
 @step(r"設定画面でそのまま保存する")
 def _(w):
-    w.host.do("config_save", {"config": form(w), "secrets": {}})
+    got = running(w).do("config_get", {})
+    # 保存日数を読めていないときは、画面が日数を確かめてから保存する。出ている日数のまま「保存する」を押したことにする
+    told = {"retention_ok": got["config"]["retention_days"]} if got["retention_unread"] else {}
+    w.host.do("config_save", dict({"config": got["config"], "secrets": {}}, **told))
 
 
 @step(r"ワークフロー「(.+)」を停止にする")

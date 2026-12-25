@@ -299,6 +299,8 @@ struct Reply: Decodable {
     var saved: [String: Bool]?
     /// 設定（config）が見本のものか
     var demo: Bool?
+    /// 設定ファイルの保存日数を読めず、古い記録を消すのを止めているか
+    var retentionUnread: Bool?
     /// 設定画面の目のボタン（secret_show）の返事にだけ入る、トークンの値。受け取った画面が隠すときに捨てる。ほかへ写さない、記録しない
     var value: String?
     var checks: [Check]?
@@ -320,7 +322,8 @@ struct RunArgs: Encodable { var id: Int; var act: String; var text: String? }
 struct FlowArgs: Encodable { var workflow: Workflow }
 struct FlowIdArgs: Encodable { var id: String; var on: Bool? }
 /// demo は、この設定を読んだときの返事にあった印。見本の設定が本当の設定に書かれるのを、裏側でも断るために渡す
-struct SaveArgs: Encodable { var config: Config; var secrets: [String: String]; var demo: Bool }
+/// retentionOk は、「この日数より古い記録が消える」と本人が確かめた日数。保存日数を読めていないときだけ要る（なければ裏側が断る）
+struct SaveArgs: Encodable { var config: Config; var secrets: [String: String]; var demo: Bool; var retentionOk: Int? }
 struct SecretArgs: Encodable { var name: String }
 
 /// 設定画面が読み込んだ設定。読めていない間は中身を持たない。前に読んだ設定（見本のものを含む）が残っていると、
@@ -328,6 +331,8 @@ struct SecretArgs: Encodable { var name: String }
 struct LoadedSettings {
     var config: Config?
     private(set) var demo = false
+    /// 保存日数を読めていないので、保存の前に、消える記録の日数を確かめる
+    private(set) var retentionUnread = false
     /// 読み込めなかった理由
     private(set) var error: String?
     private var turn = 0
@@ -337,6 +342,7 @@ struct LoadedSettings {
         turn += 1
         config = nil
         error = nil
+        retentionUnread = false
         return turn
     }
 
@@ -349,8 +355,12 @@ struct LoadedSettings {
         }
         config = c
         demo = from
+        retentionUnread = r.retentionUnread == true
         return true
     }
+
+    /// 保存の前に確かめるか。told は、本人が確かめた日数。確かめたあとで日数が変わっていたら、もう一度確かめる
+    func mustAsk(told: Int?) -> Bool { retentionUnread && told != config?.retentionDays }
 
     /// 裏側が入れ替わったときに、読み直しが要るか。見本と通常が同じままなら、入力の途中の内容を残す
     func needsReload(demo now: Bool) -> Bool { config == nil || demo != now }

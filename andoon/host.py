@@ -205,7 +205,8 @@ class Host:
         elif op == "config_get":
             # 見本では本物のキーチェーンを読まない。登録済みかどうかも、見本用の作りものから決める
             # demo は、見本の設定だという印。画面は保存のときにそのまま付けて返す（config_save が確かめる）
-            return {"config": to_form(self.c), "demo": self.demo,
+            # retention_unread は、保存日数を読めておらず、古い記録を消すのを止めている印。保存の前に、画面が日数を確かめる
+            return {"config": to_form(self.c), "demo": self.demo, "retention_unread": bool(self.c.get(config.KEEP)),
                     "saved": {k: k in demo.SECRETS if self.demo else bool(config.secret(k)) for k in config.SECRETS}}
         elif op == "secret_show":
             # トークンの値が画面へ渡るのは、この返事の1回だけ。state にも記録にも入れない
@@ -217,6 +218,11 @@ class Host:
                 # 画面が見本から切り替わったのに、前の中身が残っていたとき。画面の側でも捨てるが、本当の設定が消えるので、ここでも断る
                 raise ValueError("画面にあるのは見本の設定なので、保存しませんでした。設定画面を開き直してください")
             c = from_form(a["config"])
+            told = a.get("retention_ok")
+            if self.c.get(config.KEEP) and (type(told) is not int or told != c["retention_days"]):
+                # 保存すると消し始める。本人が「この日数より古い記録が消える」と確かめた日数でなければ、画面の作りによらず断る
+                raise ValueError("保存日数を読めなかったので、保存しませんでした。保存すると、%d日より古い記録が消えます。"
+                                 "設定画面を開き直し、日数を確かめてから保存してください" % c["retention_days"])
             for k, v in a["secrets"].items():
                 if v.strip():
                     config.set_secret(k, v)

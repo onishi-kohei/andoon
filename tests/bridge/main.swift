@@ -68,7 +68,8 @@ let tests = ["editor-cancel", "editor-save", "editor-delete", "editor-multiline"
              "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep", "editor-words-return", "editor-words-typing",
              "editor-switch-service", "editor-switch-jira",
              "secret-toggle", "secret-timeout", "secret-leave",
-             "settings-load-failure", "settings-load-retry", "not-yet-added"]
+             "settings-load-failure", "settings-load-retry",
+             "settings-retention-ask", "settings-retention-save", "not-yet-added"]
 guard tests.allSatisfy({ LaunchCheck.read(["Andoon", "--demo", "--selftest", $0]) == .selfTest($0) }),
       tests.allSatisfy({ refusal(["Andoon", "--selftest", $0]) == ["selftest: ng \($0) 見本データ（--demo）のときだけ使えます"] }),
       refusal(["Andoon", "--selftest", "editor-delete", "--edit", "t-slack-mention"]) == ["selftest: ng editor-delete 見本データ（--demo）のときだけ使えます"],
@@ -99,7 +100,14 @@ func checkSettings(_ r: Reply) {
   var unmarked = r; unmarked.demo = nil
   let fourth = s.begin(); let unknown = !s.finish(fourth, unmarked) && s.config == nil && s.error != nil
   let again = s.finish(s.begin(), r) && s.config == r.config && s.error == nil
-  let all = [empty, took, sides, cleared, late, failed, hollow, unknown, again]
+  // 保存日数を読めていないときだけ、いま画面に出ている日数を確かめるまで保存しない
+  let days = r.config?.retentionDays ?? 0; let calm = r.retentionUnread == false && !s.mustAsk(told: nil)
+  var unread = r; unread.retentionUnread = true
+  let asks = s.finish(s.begin(), unread) && s.mustAsk(told: nil) && s.mustAsk(told: days + 1) && !s.mustAsk(told: days)
+  s.config?.retentionDays = days + 1; let moved = s.mustAsk(told: days) && !s.mustAsk(told: days + 1)
+  let calmAgain = s.finish(s.begin(), r) && !s.mustAsk(told: nil)
+  let sent = (try? JSONEncoder().encode(SaveArgs(config: r.config!, secrets: [:], demo: true, retentionOk: days))).map { String(decoding: $0, as: UTF8.self) }
+  let all = [empty, took, sides, cleared, late, failed, hollow, unknown, again, calm, asks, moved, calmAgain, sent?.contains("\"retentionOk\":\(days)") == true]
   guard r.config != nil, r.demo == true, all.allSatisfy({ $0 }) else { print("NG: 設定の読み込みの扱いが違います \(all)"); exit(6) }
   print("settings-load ok")
 }
