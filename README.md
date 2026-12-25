@@ -206,6 +206,7 @@ Slack アプリは**1人に1つ**作ってください。共用すると、出�
 コードでは決められないので、リポジトリの Settings で持ち主が入れます（CI やスクリプトは、この設定を変えません）。
 
 - **main のルール:** 直接の push と force push、ブランチの削除を禁じ、PR と CI の成功を必須にする。
+- **マージした PR のブランチの削除:** オンにする（General → Pull Requests →「Automatically delete head branches」）。オンにしたあとでマージした PR に効く。前からあるブランチは手で消す。
 - **フォークの PR の実行:** 外の人の PR では、持ち主が承認するまで Actions を動かさない（Actions → General →「Require approval for all external contributors」）。
 - **Actions の既定の権限:** `GITHUB_TOKEN` を読み取りだけにする（「Read repository contents and packages permissions」）。書き込みが要るジョブは、`ci.yml` で個別に指定している。
 - **シークレットスキャンと push 保護:** オンにする（Secret scanning、Push protection）。

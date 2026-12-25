@@ -340,31 +340,39 @@ class ClipTest(unittest.TestCase):
 class Received(unittest.TestCase):
     """本物の受信側に、代役の応答を読ませて、出来事を1つ作る。"""
 
-    def slack(self, text):
+    def slack(self, text, new="OK"):
         def fake(method, url, headers, data=None):
             return {"ok": True, "user_id": "ME", "user": {"profile": {"display_name": "佐藤"}}}
         s = sources.Slack({"channels": {"C1": "dev"}}, "t", None)
         with mock.patch.object(sources, "http_json", fake):
-            return s.build("C1", {"ts": "2.0", "thread_ts": "1.0", "user": "U", "text": "OK"},
+            return s.build("C1", {"ts": "2.0", "thread_ts": "1.0", "user": "U", "text": new},
                            [{"ts": "1.0", "user": "U", "text": text}], [])
 
     def jira(self, **fields):
         def fake(method, url, headers, data=None):
             if "myself" in url:
                 return {"accountId": "ME"}
-            return {"issues": []} if "duedate+%3C%3D" in url else {"issues": [{"key": "PAY-1", "fields": dict(fields, summary="直す")}]}
+            return {"issues": []} if "duedate+%3C%3D" in url else {"issues": [{"key": "PAY-1", "fields": dict({"summary": "直す"}, **fields)}]}
         conf = {"site": "https://a.atlassian.net", "email": "e", "jira_projects": ["PAY"], "confluence_spaces": [], "due_within_days": 2}
         with mock.patch.object(sources, "http_json", fake):
             (items, _, _), = sources.Atlassian(conf, "t", mock.Mock(get=lambda k, d: d)).fetch()
         return items[0]
 
-    def github(self, body="", comment=""):
+    def confluence(self, by=None, **page):
+        def fake(method, url, headers, data=None):
+            return {"accountId": "ME"} if "myself" in url else {"results": [dict({"id": 1, "title": "x", "version": {"by": by}}, **page)]}
+        conf = {"site": "https://a.atlassian.net", "email": "e", "jira_projects": [], "confluence_spaces": ["DEV"]}
+        with mock.patch.object(sources, "http_json", fake):
+            (items, _, _), = sources.Atlassian(conf, "t", mock.Mock(get=lambda k, d: d)).fetch()
+        return items[0]
+
+    def github(self, body="", comment="", title="x"):
         def fake(method, url, headers, data=None):
             return {"login": "me"} if url.endswith("/user") else {"number": 1, "body": comment if "comments" in url else body}
         api = "https://api.github.com/repos/o/r/"
         with mock.patch.object(sources, "http_json", fake):
             return sources.GitHub({"repos": ["o/r"]}, "t", None)._thread("o/r", {
-                "id": "1", "reason": "comment", "subject": {"title": "x", "url": api + "issues/1", "latest_comment_url": api + "issues/comments/2"}})
+                "id": "1", "reason": "comment", "subject": {"title": title, "url": api + "issues/1", "latest_comment_url": api + "issues/comments/2"}})
 
 
 class CutAfterMaskTest(Received):
@@ -386,6 +394,26 @@ class CutAfterMaskTest(Received):
                     self.assertIn("ああああ", body, name)
                     for i in range(len(core(s)) - 3):
                         self.assertNotIn(core(s)[i:i + 4], body, (name, s, inside))
+
+    def test_titles_and_whole_bodies_are_masked_before_the_cut_too(self):
+        """題名と、本文全体を短くする所。前に付く字（名前、課題の番号など）があるので、切れ目の前後を広めにずらす。"""
+        for name, (limit, field, build) in {
+                "Slack の題名": (80, "title", lambda t: self.slack("前", new=t)),
+                "Slack の本文": (sources.BODY_MAX, "body", lambda t: self.slack("前", new=t)),
+                "Jira の題名": (100, "title", lambda t: self.jira(summary=t)),
+                "Confluence の題名": (100, "title", lambda t: self.confluence(title=t)),
+                "Confluence の本文": (sources.BODY_MAX, "body", lambda t: self.confluence(body={"view": {"value": t}})),
+                "GitHub の題名": (100, "title", lambda t: self.github(title=t))}.items():
+            cuts = 0
+            for s in SECRETS:
+                for inside in range(1, len(s) + 40):
+                    text = "あ" * (limit - inside - 1) + " " + s + " うしろ" + "い" * 300
+                    got = build(text)[field]
+                    self.assertTrue(got.endswith("…（以下省略）"), name)
+                    cuts += "い" not in got
+                    for i in range(len(core(s)) - 3):
+                        self.assertNotIn(core(s)[i:i + 4], got, (name, s, inside))
+            self.assertGreater(cuts, 100, name)
 
     def test_each_part_is_still_shortened(self):
         for name, (limit, build) in self.places().items():
@@ -426,17 +454,11 @@ class PersonTest(Received):
     def items(self, name):
         who = {"accountId": "A", "displayName": name}
 
-        def confluence(method, url, headers, data=None):
-            return {"accountId": "ME"} if "myself" in url else {"results": [{"id": 1, "title": "x", "version": {"by": who}, "space": {"key": "DEV", "name": name}}]}
-
         def github(method, url, headers, data=None):
             return {"login": "me"} if url.endswith("/user") else {"number": 1, "body": "x", "user": {"login": name}}
         api = "https://api.github.com/repos/o/r/issues/"
-        conf = {"site": "https://a.atlassian.net", "email": "e", "jira_projects": [], "confluence_spaces": ["DEV"]}
         out = {"slack": self.slack_item(name), "jira": self.jira(assignee=who, comment={"comments": [{"author": who, "body": "x"}]})}
-        with mock.patch.object(sources, "http_json", confluence):
-            (found, _, _), = sources.Atlassian(conf, "t", mock.Mock(get=lambda k, d: d)).fetch()
-        out["confluence"] = found[0]
+        out["confluence"] = self.confluence(by=who, space={"key": "DEV", "name": name})
         with mock.patch.object(sources, "http_json", github):
             out["github"] = sources.GitHub({"repos": ["o/r"]}, "t", None)._thread("o/r", {
                 "id": "1", "reason": "comment", "subject": {"title": "x", "url": api + "1", "latest_comment_url": api + "comments/2"}})

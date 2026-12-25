@@ -801,6 +801,7 @@ def _(w, name):
 
 CHANNEL = "C0123ABCD"
 OLD_TOKEN = "xoxp-old-0123456789"
+NOW_TOKEN = "xoxp-now-0123456789"
 
 
 def home(w, which="new"):
@@ -970,10 +971,28 @@ def _(w, name):
     put(w, "workflows.json", [dict(a_flow(name), id="w-now")])
 
 
+@step(r"まだ一度も起動していない保存先に、中身が「(.+)」だけの「(.+)」がある")
+def _(w, text, name):
+    fresh(w)
+    put(w, name, text)
+
+
 @step(r"以前の名前のキーチェーンに Slack のトークンがある")
 def _(w):
     home(w)
     w.keychain[("mimawari", "slack")] = OLD_TOKEN
+
+
+@step(r"いまのキーチェーンに Slack のトークンがある")
+def _(w):
+    home(w)
+    w.keychain[(config.SERVICE, "slack")] = NOW_TOKEN
+
+
+@step(r"いまの Slack のトークンは、変わっていない")
+def _(w):
+    # 値は、失敗したときの表示にも出さない
+    assert w.keychain.get((config.SERVICE, "slack")) == NOW_TOKEN, "いまのトークンが書き換わりました"
 
 
 @step(r"アプリを起動する")
@@ -1425,6 +1444,31 @@ def _(w, label, field, quoted, n, name):
     if st["type"] == "slack_post":
         st["channel"] = catalog["channels"][0]["key"]
     save_flow(w, dict(catalog["blank"], name=name, trigger=dict(catalog["blank"]["trigger"], when=[]), steps=[st]))
+
+
+@step(r"設定で、受け取る Slack のチャンネルに「([^」]+)」も足してある")
+def _(w, label):
+    f = form(w)
+    w.ids[label] = "C0123ABC%d" % len(w.ids)  # 設定の保存が通す形の ID
+    f["slack"]["channels"].append({"key": w.ids[label], "value": label})
+    w.host.do("config_save", {"config": f, "secrets": {}})
+    w.channels[w.ids[label]] = label
+
+
+@step(r"編集画面で場所((?:「[^」]+」)+)を選び、届いたら知らせるワークフロー「([^」]+)」を保存する")
+def _(w, names, name):
+    w.catalog = running(w).do("wf_meta", {})["catalog"]
+    key = {p["value"]: p["key"] for p in slack_places(w)}
+    # 画面と同じく、選択肢の key をそのまま定義に入れる
+    trigger = dict(w.catalog["blank"]["trigger"], when=[], places=[key[n] for n in re.findall(r"「([^」]+)」", names)])
+    save_flow(w, dict(w.catalog["blank"], name=name, trigger=trigger))
+
+
+@step(r"開き直したワークフロー「([^」]+)」の場所は((?:「[^」]+」)+)")
+def _(w, name, names):
+    got = [x["trigger"]["places"] for x in wire(w.host.app.state()["workflows"]) if x["name"] == name]
+    want = [w.ids[n] for n in re.findall(r"「([^」]+)」", names)]
+    assert got == [want], "場所は %r、期待は %r" % (got, [want])
 
 
 @step(r"そのワークフローの「実行前に確認する」をオフにして、保存し直す")

@@ -27,7 +27,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python }}
       # 道具は、版とハッシュを決めたロックファイルからだけ入れる（差し替えられた配布物や、新しい版が黙って入らないように）。
@@ -74,7 +74,7 @@ jobs:
           bash scripts/check.sh mac
       - name: 起動して落ちないことを確かめ、画面を撮る
         run: bash scripts/screens.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
         with:
           name: screens
@@ -202,12 +202,16 @@ jobs:
           head=$(git -C pr rev-parse HEAD)
           for try in 1 2 3 4 5 6; do
             gh pr merge --squash --delete-branch --match-head-commit "$head" "$PR" && break
+            # リポジトリの設定で GitHub が先にブランチを消していても、gh はそれを成功として扱う（422 と 404）。
+            # ほかの理由でブランチの片づけだけが失敗したときも、マージ済みなら先へ進む（やり直しても、もうマージはできない）
+            [ "$(gh api "repos/${{ github.repository }}/pulls/$NUMBER" --jq .merged)" = true ] && break
             if [ "$try" = 6 ]; then echo "::error::マージできませんでした"; exit 1; fi
             sleep 10
           done
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.html_url }}
+          NUMBER: ${{ github.event.pull_request.number }}
       # GITHUB_TOKEN でのマージでは main の CI が動かないため、PR で撮った画面を screens/main に積む（中身はスクリプトの説明）。
       # 失敗しても、次の「Issue を閉じる」まで進める。そのとき screens/pr-番号 は消さずに残るので、貼った画像は切れない
       - name: マージした PR の画面を、main の画面として残す
@@ -260,3 +264,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.pull_request.number }}
+
+  screens-clean:
+    name: マージ済みの PR の画面のブランチを片づける
+    # 本人が手でマージした PR の screens/pr-番号 は、自動マージの手順を通らないので残る。それを片づける。
+    # Mac のジョブも screens/main を進めるので、重ならないよう、そのあとで動かす。Mac のジョブが落ちていても片づける
+    needs: mac
+    if: >-
+      !cancelled() && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write  # screens/ のブランチに積んで消すため。main への push でだけ動くので、動くのは main のスクリプト
+      pull-requests: read  # マージ済みかどうかを読むため
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - name: 画像を screens/main の履歴に積んでから、ブランチを消す
+        shell: bash
+        run: |
+          python3 scripts/pr_screens.py --repo "$GITHUB_REPOSITORY" --clean ||
+            echo "::warning::片づけられない画面のブランチ（screens/pr-番号）があります。次の main への push で、また試します"
+        env:
+          GH_TOKEN: ${{ github.token }}

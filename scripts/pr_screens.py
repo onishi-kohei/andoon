@@ -18,6 +18,11 @@ GitHub とのやりとりもここに書くのは、シェルに書くとテス�
 
 マージのあとに、PR の画面（screens/pr-番号）を main の画面（screens/main）に積み、screens/pr-番号 を消す。
 自動マージが使う。どう積むかは keep の説明。終了コード: 0 = 積んだ（か、積む画面がない）。2 = 積めなかった。
+
+    python3 scripts/pr_screens.py --repo OWNER/REPO --clean
+
+マージ済みの PR の、残っている screens/pr-番号 を片づける。main への push の CI が使う。何を消すかは clean の説明。
+終了コード: 0 = 片づけた（か、片づけるものがない）。2 = 片づけられなかったものがある（そのブランチは残っている）。
 """
 import argparse
 import html
@@ -48,6 +53,17 @@ LABELS = {
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.png")
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _SHA = re.compile(r"[0-9a-f]{40}")
+_PR_BRANCH = re.compile(r"screens/pr-([1-9][0-9]*)")  # 消してよいブランチの名前。ほかの形は、どこから呼ばれても消さない
+
+# どのブランチからも届かなくなっていた画像のコミット（PR 50・66・71・75 の説明が指している）。clean が screens/main の履歴に積み直す。
+# screens/main を付け替えていたころの名残りで、一度積めば何もしなくなる。積めたことを確かめたら、この一覧は空にしてよい
+RESCUE = (
+    "8323d1e3a21ff11c0224b6b6332513020492910a",
+    "1c55e2193cdd6d8867b78df749cbf11b4023117a",
+    "e2b6558e83728a231079db526521911b2fee29ed",
+    "9ec2a90165b48823a8ae74e1433cbca405c73e6d",
+    "ba6a8eded7183416c14126ba8ad3a794037677a1",
+)
 
 
 class FillError(Exception):
@@ -313,6 +329,15 @@ def _write(gh, what, method, path, data):
         raise FillError("%sの応答が JSON ではありません: %s" % (what, out.strip()[:200]))
 
 
+def _delete_branch(gh, repo, name):
+    """screens/pr-番号 のブランチを消す。ほかの名前は消さない。"""
+    if not _PR_BRANCH.fullmatch(name):
+        raise FillError("画面のブランチ（screens/pr-番号）ではないので、消しません: %r" % name)
+    code, _, err = gh(["api", "-X", "DELETE", "repos/%s/git/refs/heads/%s" % (repo, name), "--silent"])
+    if code != 0:
+        raise FillError("%s を消せませんでした: %s" % (name, err.strip()))
+
+
 def _stack(repo, name, gh):
     git = "repos/%s/git" % repo
     new = _branch(gh, repo, name)
@@ -331,9 +356,10 @@ def _stack(repo, name, gh):
         commit = _write(gh, "コミットを作るの", "POST", git + "/commits",
                         {"message": "画面: %s のマージ" % name, "tree": tree["sha"], "parents": [old, new]})
         _write(gh, "screens/main を進めるの", "PATCH", git + "/refs/heads/screens/main", {"sha": commit["sha"], "force": False})
-    code, _, err = gh(["api", "-X", "DELETE", "%s/refs/heads/%s" % (git, name), "--silent"])
-    if code != 0:  # 残っていても害はない（画像は screens/main からも届く）
-        print("%s を消せませんでした: %s" % (name, err.strip()), file=sys.stderr)
+    try:
+        _delete_branch(gh, repo, name)
+    except FillError as error:  # 残っていても害はない（画像は screens/main からも届く）。次の片づけ（clean）が消す
+        print(error, file=sys.stderr)
 
 
 def keep(repo, number, gh=_gh, wait=time.sleep):
@@ -357,13 +383,107 @@ def keep(repo, number, gh=_gh, wait=time.sleep):
     return 2
 
 
+def _reached(gh, repo, sha, main):
+    """main（screens/main のコミット）の履歴に、sha が入っているか。"""
+    found = _read(gh, "%s が screens/main に積んであるか" % sha[:7], ["api", "repos/%s/compare/%s...%s" % (repo, sha, main)], missing_ok=True)
+    if found is None:  # 履歴がつながっていないと 404 になる
+        return False
+    status = found.get("status") if isinstance(found, dict) else None
+    if status not in ("ahead", "identical", "behind", "diverged"):
+        raise FillError("%s が screens/main に積んであるかを、応答から読み取れませんでした" % sha[:7])
+    return status in ("ahead", "identical")
+
+
+def _is_merged(gh, repo, number):
+    pr = _read(gh, "PR %d " % number, ["api", "repos/%s/pulls/%d" % (repo, number)])
+    if not isinstance(pr, dict) or pr.get("number") != number or not isinstance(pr.get("merged"), bool) or pr.get("state") not in ("open", "closed"):
+        raise FillError("PR %d がマージ済みかどうかを、応答から読み取れませんでした" % number)
+    if pr["merged"] and pr["state"] != "closed":
+        raise FillError("PR %d の応答がおかしいので、触れません（開いているのにマージ済み）" % number)
+    return pr["merged"]
+
+
+def _clean(repo, gh, rescue):
+    git = "repos/%s/git" % repo
+    code, out, err = gh(["api", "--paginate", git + "/matching-refs/heads/screens/pr-?per_page=100", "--jq", ".[] | [.ref, .object.sha] | @tsv"])
+    if code != 0:
+        raise FillError("画面のブランチの一覧を読めませんでした: %s" % err.strip())
+    problems, targets = [], []
+    for line in out.splitlines():
+        ref, _, sha = line.partition("\t")
+        name = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ""
+        found = _PR_BRANCH.fullmatch(name)
+        if not found or not _SHA.fullmatch(sha):
+            continue
+        try:
+            if _is_merged(gh, repo, int(found.group(1))):
+                targets.append((name, sha))
+        except FillError as error:  # 1つ読めなくても、ほかは片づける
+            problems.append(str(error))
+    main = _branch(gh, repo, "screens/main")
+    if not main:
+        raise FillError("screens/main がないので、積む先がありません")
+    add = [sha for _, sha in targets if not _reached(gh, repo, sha, main)]
+    for sha in rescue:
+        if not _reached(gh, repo, sha, main):
+            if _read(gh, "コミット %s " % sha[:7], ["api", "%s/commits/%s" % (git, sha)], missing_ok=True) is None:
+                print("%s は GitHub にもう残っていないので、積めません" % sha[:7], file=sys.stderr)
+            else:
+                add.append(sha)
+    if add:
+        commit = _read(gh, "screens/main のコミット", ["api", "%s/commits/%s" % (git, main)])
+        tree = commit.get("tree", {}).get("sha", "") if isinstance(commit, dict) and isinstance(commit.get("tree"), dict) else ""
+        if not isinstance(tree, str) or not _SHA.fullmatch(tree):
+            raise FillError("screens/main の画像の一覧を読み取れませんでした")
+        # 画像の一覧（tree）は前の main のまま。親に足すだけなので、main の画面は変わらない
+        new = _write(gh, "コミットを作るの", "POST", git + "/commits",
+                     {"message": "画面: マージ済みの PR の画像を履歴に残す", "tree": tree, "parents": [main] + list(dict.fromkeys(add))})
+        _write(gh, "screens/main を進めるの", "PATCH", git + "/refs/heads/screens/main", {"sha": new["sha"], "force": False})
+        print("%d 個のコミットを screens/main の履歴に積みました" % len(set(add)), file=sys.stderr)
+    for name, sha in targets:
+        # 消す直前に、GitHub のいまの状態で確かめ直す。「積んだつもり」では消さない
+        if _branch(gh, repo, name) != sha:
+            problems.append("%s は、調べているあいだに変わったので、消しません" % name)
+        elif not _reached(gh, repo, sha, _branch(gh, repo, "screens/main")):
+            problems.append("%s の画像に screens/main から届かないので、消しません" % name)
+        else:
+            _delete_branch(gh, repo, name)
+            print("%s を消しました" % name, file=sys.stderr)
+    if problems:
+        raise FillError("。".join(problems))
+
+
+def clean(repo, gh=_gh, wait=time.sleep, rescue=RESCUE):
+    """マージ済みの PR の画面のブランチを片づける。終了コードを返す。
+
+    - 消すのは、名前が screens/pr-番号 の形で、その PR がマージ済みで、画像のコミットに screens/main から届くものだけ。
+      どれかを確かめられなければ消さない（次の main への push で、また試す）。
+    - 消す前に、画像のコミットを screens/main の履歴に積む。説明に貼った画像を、マージのあとも見られるようにするため。
+    - 開いている PR の分には触れない。マージせずに閉じた PR の分も残す（開き直せるし、説明が画像を指しているため）。
+    """
+    for left in (2, 1, 0):
+        try:
+            if not _REPO.fullmatch(repo):
+                raise FillError("--repo は OWNER/REPO の形で渡してください")
+            _clean(repo, gh, rescue)
+            return 0
+        except FillError as error:
+            print("片づけられませんでした: %s" % error, file=sys.stderr)
+            if left:
+                wait(3)
+    return 2
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description="PR の説明に、画面の before / after の画像を入れる")
     parser.add_argument("--repo", required=True, help="OWNER/REPO")
-    parser.add_argument("--number", required=True, help="PR の番号")
+    parser.add_argument("--number", default="", help="PR の番号（--clean では要らない）")
     parser.add_argument("--after", default="", help="この PR の CI が撮った画像のコミット。撮れていなければ空")
     parser.add_argument("--keep", action="store_true", help="説明は書き換えず、マージした PR の画面を screens/main に積む")
+    parser.add_argument("--clean", action="store_true", help="説明は書き換えず、マージ済みの PR の screens/pr-番号 を片づける")
     args = parser.parse_args(argv)
+    if args.clean:
+        return clean(args.repo)
     if not re.fullmatch(r"[1-9][0-9]*", args.number):
         print("書き換えませんでした: --number は PR の番号（数字）で渡してください", file=sys.stderr)
         return 2

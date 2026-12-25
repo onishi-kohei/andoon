@@ -13,7 +13,7 @@ import urllib.request
 from datetime import datetime
 from unittest import mock
 
-from andoon import config, core, demo, engine, host, socketmode, sources
+from andoon import config, core, demo, engine, host, legacy, socketmode, sources
 from andoon import workflows as wf
 from andoon.store import BudgetError, Store
 
@@ -1058,6 +1058,53 @@ class KeepSettingsTest(unittest.TestCase):
                 self.assertEqual("いまの知らせ" in names, have == wf.FILE)
                 self.assertEqual(h.app.state()["errors"], [])
                 self.assertNotIn("引き継ぎました", " ".join(r["text"] for r in h.store.q("SELECT text FROM log")))
+
+    def test_legacy_copies_nothing_over_an_empty_current_file(self):
+        # 中身が空でも「ある」。全部消した人のところへ、以前のものを戻さない
+        for have, other in (("config.json", wf.FILE), (wf.FILE, "config.json")):
+            for text in ("", "{}", "[]", "\n"):
+                with self.subTest(have=have, text=text):
+                    old = self.both_old()
+                    before = self.contents(old)
+                    with open(os.path.join(config.data_dir(), have), "w", encoding="utf-8") as f:
+                        f.write(text)
+                    h = self.start()
+                    with open(os.path.join(config.data_dir(), have), encoding="utf-8") as f:
+                        self.assertEqual(f.read(), text)
+                    self.assertFalse(os.path.exists(os.path.join(config.data_dir(), other)))
+                    self.assertEqual(h.c["github"]["repos"], [])
+                    self.assertNotIn("昔の知らせ", [w["name"] for w in h.app.flows])
+                    self.assertEqual(self.contents(old), before)  # 写さなかったときも、以前のデータに手を付けない
+
+    def contents(self, folder):
+        got = {}
+        for name in os.listdir(folder):
+            with open(os.path.join(folder, name), "rb") as f:
+                got[name] = f.read()
+        return got
+
+    def test_legacy_does_not_overwrite_tokens_when_no_file_is_copied(self):
+        # いま使っている人がアプリを上げるとき。ファイルは写さず、いまないトークンだけを引き継ぐ
+        keychain = {("mimawari", "slack"): "xoxp-old-000000", ("andoon", "slack"): "xoxp-new-000000",
+                    ("mimawari", "slack_app"): "xapp-old-000000"}
+        os.environ["ANDOON_LEGACY_HOME"] = self.legacy(keychain, ANDOON_LEGACY_HOME="x")  # home() の差し替えが元へ戻す
+        self.write({"github": {"repos": ["me/now"]}})
+        h = self.start()
+        self.assertEqual(h.c["github"]["repos"], ["me/now"])
+        self.assertEqual(keychain[("andoon", "slack")], "xoxp-new-000000")
+        self.assertEqual(keychain[("andoon", "slack_app")], "xapp-old-000000")
+
+    def test_legacy_is_marked_done_before_copying(self):
+        # 写している途中でアプリが落ちても、次の起動でもう一度写さない
+        self.both_old()
+        first = Store(config.data_dir())
+        self.addCleanup(first.db.close)
+        with mock.patch.object(legacy.shutil, "copyfileobj", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                legacy.take_over(config.data_dir(), first)
+        h = self.start()
+        self.assertFalse(os.path.exists(config.path()))
+        self.assertNotIn("昔の知らせ", [w["name"] for w in h.app.flows])
 
     def test_broken_legacy_file_does_not_stop_startup_and_is_reported(self):
         cut = '{"github": {"repos": ["acme/'

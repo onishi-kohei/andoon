@@ -830,6 +830,242 @@ class KeepScreensTest(unittest.TestCase):
                 self.assertEqual(repo.refs, before)
 
 
+
+class FakeCleanRepo(FakeScreensRepo):
+    """片づけ（--clean）が読む、PR・ブランチの一覧・祖先かどうかの応答を足した代役。"""
+
+    def __init__(self, prs, extra=()):
+        """prs: {番号: "merged" / "closed" / "open"}。それぞれに screens/pr-番号 を作る。extra は、ほかに置くブランチの名前。"""
+        super().__init__(main={"notices.png": "main"})
+        self.prs, self.deleted = dict(prs), []
+        for name in ["screens/pr-%d" % n for n in prs] + list(extra):
+            self.refs[name] = self.commit(self.tree({"notices.png": name}), [])
+
+    def __call__(self, args, stdin=None):
+        full = [a for a in args if a.startswith("repos/")][0]
+        path = full[len("repos/someone/app/"):]
+        method = args[args.index("-X") + 1] if "-X" in args else "GET"
+        if method == "DELETE":
+            self.deleted.append(path[len("git/refs/heads/"):])
+        for (m, prefix), answers in self.fail.items():
+            if (m, prefix.startswith("/")) == (method, True) and path.startswith(prefix[1:]) and answers:
+                return answers.pop(0)
+        if path.startswith("pulls/"):
+            number = int(path[len("pulls/"):])
+            state = self.prs.get(number)
+            if not state:
+                return FakeGh.NOT_FOUND
+            return 0, json.dumps({"number": number, "state": "open" if state == "open" else "closed", "merged": state == "merged"}), ""
+        if path.startswith("git/matching-refs/heads/screens/pr-"):
+            return 0, "".join("refs/heads/%s\t%s\n" % (k, v) for k, v in sorted(self.refs.items()) if k.startswith("screens/pr-")), ""
+        if path.startswith("compare/"):
+            base, head = path[len("compare/"):].split("...")
+            if base == head:
+                return 0, '{"status": "identical"}', ""
+            seen, todo = set(), [head]
+            while todo:
+                sha = todo.pop()
+                seen.add(sha)
+                todo += self.commits[sha][1]
+            return (0, '{"status": "ahead"}', "") if base in seen else FakeGh.NOT_FOUND  # 履歴がつながっていないと 404
+        if method == "GET" and path.startswith("git/commits/"):
+            found = self.commits.get(path[len("git/commits/"):])
+            return (0, json.dumps({"tree": {"sha": found[0]}}), "") if found else FakeGh.NOT_FOUND
+        return super().__call__(args, stdin)
+
+
+class CleanScreensTest(unittest.TestCase):
+    """main への push の CI で、マージ済みの PR の画面のブランチを片づける（scripts/pr_screens.py --clean）。"""
+
+    def clean(self, repo, rescue=()):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = pr_screens.clean("someone/app", repo, wait=lambda seconds: None, rescue=rescue)
+        self.err = err.getvalue()
+        return code
+
+    def test_マージ済みの_PR_の画面は_履歴に積んでから消し_main_の画像は変えない(self):
+        repo = FakeCleanRepo({9: "merged", 12: "merged"})
+        shas = {repo.refs[x] for x in ["screens/main", "screens/pr-9", "screens/pr-12"]}
+        self.assertEqual(self.clean(repo), 0)
+        self.assertEqual(sorted(repo.deleted), ["screens/pr-12", "screens/pr-9"])
+        self.assertEqual(list(repo.refs), ["screens/main"])
+        self.assertLessEqual(shas, repo.reachable("screens/main"))
+        self.assertEqual(repo.files("screens/main"), {"notices.png": "main"})
+
+    def test_開いている_PR_と_マージせずに閉じた_PR_の画面には触れない(self):
+        repo = FakeCleanRepo({9: "open", 12: "closed"})
+        before = dict(repo.refs)
+        self.assertEqual(self.clean(repo), 0)
+        self.assertEqual((repo.refs, repo.deleted), (before, []))
+
+    def test_名前の形が違うブランチは_消さない(self):
+        names = ["screens/pr-9-old", "screens/pr-", "screens/pr-09", "screens/pr-9/x", "screens/pr-９", "screens/pr-1９", "screens/pr-x"]
+        repo = FakeCleanRepo({}, extra=names)
+        repo.prs[9] = "merged"  # 数字の所だけを読むと、マージ済みの PR に見える
+        before = dict(repo.refs)
+        self.assertEqual(self.clean(repo), 0)
+        self.assertEqual((repo.refs, repo.deleted), (before, []))
+
+    def test_消す関数は_名前の形が違えば_何も呼ばずに止まる(self):
+        for name in ["main", "screens/main", "claude/issue-1-x", "screens/pr-9-old", "screens/pr-09", "screens/pr-９", "screens/pr-1９", "screens/pr-9\n", "screens/pr-9/../main", ""]:
+            with self.subTest(name=name):
+                calls = []
+                with self.assertRaises(pr_screens.FillError):
+                    pr_screens._delete_branch(lambda *a: calls.append(a), "someone/app", name)
+                self.assertEqual(calls, [])
+
+    def test_マージ済みかどうかを読めなければ_消さずに知らせる_ほかの_PR_は片づける(self):
+        for answer in [FakeGh.SERVER_ERROR, FakeGh.NOT_FOUND, (0, '{"message":"x"}', ""), (0, "", ""), (0, '{"number":12,"state":"closed","merged":true}', ""),
+                       (0, '{"number":9,"state":"closed","merged":"true"}', ""), (0, '{"number":9,"state":"open","merged":true}', ""), (0, "[]", "")]:
+            with self.subTest(answer=answer):
+                repo = FakeCleanRepo({9: "merged", 12: "merged"})
+                repo.fail[("GET", "/pulls/9")] = [answer] * 9
+                self.assertEqual(self.clean(repo), 2)
+                self.assertEqual(repo.deleted, ["screens/pr-12"])
+                self.assertIn("screens/pr-9", repo.refs)
+
+    def test_積めなければ_1つも消さない(self):
+        for step in [("GET", "/git/matching-refs/"), ("GET", "ref/heads/screens/main"), ("GET", "/compare/"), ("GET", "/git/commits/"), ("POST", "commits"), ("PATCH", "refs/")]:
+            with self.subTest(step=step):
+                repo = FakeCleanRepo({9: "merged"})
+                before = dict(repo.refs)
+                repo.fail[step] = [FakeGh.SERVER_ERROR] * 9
+                self.assertEqual(self.clean(repo), 2)
+                self.assertEqual((repo.refs, repo.deleted), (before, []))
+
+    def test_積んだあとの_main_に届かなければ_消さない(self):
+        # 進めた応答は成功でも、直後にほかの何かが screens/main を付け替えていたら、消すと画像を失う
+        repo = FakeCleanRepo({9: "merged"})
+        original = repo.__class__.__call__
+
+        def overwritten(args, stdin=None):
+            answer = original(repo, args, stdin)
+            if "PATCH" in args:
+                repo.refs["screens/main"] = repo.commit(repo.tree({}), [])
+            return answer
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(pr_screens.clean("someone/app", overwritten, wait=lambda seconds: None, rescue=()), 2)
+        self.assertEqual(repo.deleted, [])
+
+    def test_調べたあとで画面が撮り直されていたら_消さない(self):
+        repo = FakeCleanRepo({9: "merged"})
+        original = repo.__class__.__call__
+
+        def pushed(args, stdin=None):
+            answer = original(repo, args, stdin)
+            if "PATCH" in args:
+                repo.refs["screens/pr-9"] = repo.commit(repo.tree({"notices.png": "again"}), [])
+            return answer
+        with contextlib.redirect_stderr(io.StringIO()):
+            pr_screens.clean("someone/app", pushed, wait=lambda seconds: None, rescue=())
+        self.assertEqual(repo.deleted, [])
+
+    def test_もう積んである画面は_積み直さずに消す(self):
+        repo = FakeCleanRepo({9: "merged"})
+        repo.refs["screens/main"] = repo.commit(repo.tree({"notices.png": "main"}), [repo.refs["screens/main"], repo.refs["screens/pr-9"]])
+        main = repo.refs["screens/main"]
+        self.assertEqual(self.clean(repo), 0)
+        self.assertEqual((repo.refs, repo.deleted), ({"screens/main": main}, ["screens/pr-9"]))
+
+    def test_ほかのマージと重なったら_取り直して_両方に届く(self):
+        repo = FakeCleanRepo({9: "merged"})
+
+        def other(r):
+            r.refs["screens/main"] = r.commit(r.tree({"notices.png": "newer"}), [r.refs["screens/main"]])
+        repo.fail[("PATCH", "refs/")] = [other]
+        self.assertEqual(self.clean(repo), 0)
+        self.assertEqual(repo.files("screens/main"), {"notices.png": "newer"})
+        self.assertEqual(repo.deleted, ["screens/pr-9"])
+
+    def test_main_の画面のブランチがなければ_何も消さない(self):
+        repo = FakeCleanRepo({9: "merged"})
+        del repo.refs["screens/main"]
+        self.assertEqual(self.clean(repo), 2)
+        self.assertEqual(repo.deleted, [])
+
+    def test_届かなくなった画像のコミットを_履歴に積み直す_2回目は何もしない(self):
+        repo = FakeCleanRepo({})
+        lost = repo.commit(repo.tree({"notices.png": "lost"}), [])
+        gone = "f" * 40  # GitHub がもう片づけたコミット。これがあっても、ほかは積む
+        self.assertEqual(self.clean(repo, rescue=(lost, gone)), 0)
+        self.assertIn(lost, repo.reachable("screens/main"))
+        self.assertEqual(repo.files("screens/main"), {"notices.png": "main"})
+        main = repo.refs["screens/main"]
+        self.assertEqual(self.clean(repo, rescue=(lost, gone)), 0)
+        self.assertEqual(repo.refs["screens/main"], main)
+
+    def test_積み直すコミットの一覧は_40桁のコミットだけ(self):
+        for sha in pr_screens.RESCUE:
+            self.assertRegex(sha, r"\A[0-9a-f]{40}\Z")
+
+
+class AutomergeStepsTest(unittest.TestCase):
+    """自動マージのシェルを、代役の gh で実際に動かす。"""
+
+    GH = r'''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+log = os.environ["FAKE_LOG"]
+with open(log, "a") as f:
+    f.write(json.dumps(args) + "\n")
+with open(log) as f:
+    merged = '"merge"' in f.read()
+if args[:2] == ["pr", "merge"]:
+    sys.exit(int(os.environ["FAKE_MERGE_EXIT"]))
+path = [a for a in args if a.startswith("repos/")][0]
+if "-X" in args:
+    sys.exit(0)
+if path.endswith("/pulls/9"):
+    print("Closes #5" if ".body" in args[-1] else json.dumps(merged and os.environ["FAKE_MERGED"] == "1"))
+elif path.endswith("/issues/5"):
+    print("open")
+'''
+
+    def run_steps(self, merge_exit, merged):
+        with open(os.path.join(HERE, "..", ".github", "workflows", "ci.yml"), encoding="utf-8") as f:
+            text = f.read()
+        runs = [x for x in CiWorkflowTest.scripts(text) if "gh pr merge" in x or "closing_issues.py" in x]
+        self.assertEqual(len(runs), 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, body in [("gh", self.GH), ("git", "#!/bin/sh\necho abc\n"), ("sleep", "#!/bin/sh\n")]:
+                with open(os.path.join(tmp, name), "w", encoding="utf-8") as f:
+                    f.write(body)
+                os.chmod(os.path.join(tmp, name), 0o755)
+            os.symlink(os.path.abspath(os.path.join(HERE, "..")), os.path.join(tmp, "src"))
+            log = os.path.join(tmp, "log")
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], FAKE_LOG=log, FAKE_MERGE_EXIT=str(merge_exit),
+                       FAKE_MERGED="1" if merged else "0", PR="https://example.com/pull/9", NUMBER="9")
+            codes = []
+            for script in runs:
+                script = script.replace("${{ github.repository }}", "someone/app")
+                self.assertNotIn("${{", script)
+                done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                codes.append(done.returncode)
+                if done.returncode:
+                    break
+            with open(log, encoding="utf-8") as f:
+                return codes, [json.loads(x) for x in f]
+
+    def test_ブランチを_GitHub_が先に消していても_マージのあとの手順が失敗しない(self):
+        # リポジトリの設定「Automatically delete head branches」がオンだと、--delete-branch より先に消えることがある。
+        # gh はそれを成功として扱うが、もしブランチの片づけだけで失敗しても、マージ済みなら先へ進む
+        for merge_exit in [0, 1]:
+            with self.subTest(merge_exit=merge_exit):
+                codes, calls = self.run_steps(merge_exit, merged=True)
+                self.assertEqual(codes, [0, 0])
+                merges = [x for x in calls if x[:2] == ["pr", "merge"]]
+                self.assertEqual(len(merges), 1)  # マージ済みの PR を、もう一度マージしようとしない
+                self.assertIn("--match-head-commit", merges[0])
+                self.assertIn("--delete-branch", merges[0])
+                self.assertTrue([x for x in calls if "PATCH" in x and "repos/someone/app/issues/5" in x])
+
+    def test_マージできていなければ_失敗にして_Issue_は閉じない(self):
+        codes, calls = self.run_steps(1, merged=False)
+        self.assertEqual(codes, [1])
+        self.assertEqual(len([x for x in calls if x[:2] == ["pr", "merge"]]), 6)
+        self.assertFalse([x for x in calls if "PATCH" in x])
+
+
 def _load_sync_docs():
     # ファイル名にハイフンがあり import 文では読めないので、場所を指定して読む
     spec = importlib.util.spec_from_file_location("sync_docs", os.path.join(SCRIPTS, "sync-docs.py"))
@@ -957,7 +1193,7 @@ class CiWorkflowTest(unittest.TestCase):
     def simulate(self, event="pull_request", labels=(), draft=False, fork=False, author="me", actor="me", **outcomes):
         """ci.yml に書いてある if と needs を読み、どのジョブが動くかを求める。outcomes は、動いたジョブの結果（既定は success）。"""
         results = {}
-        for name in ["python", "mac", "screens-note", "automerge"]:
+        for name in ["python", "mac", "screens-note", "automerge", "screens-clean"]:
             text = self.job(name)
             found = re.search(r"^    needs: \[?([^\]\n]*)", text, re.M)
             needs = [x.strip() for x in found.group(1).split(",")] if found else []
@@ -1019,6 +1255,26 @@ class CiWorkflowTest(unittest.TestCase):
                     want = event == "pull_request" and author == "me" and not (hold or draft or fork) and set(results) == {"success"}
                     self.assertEqual(got["automerge"] == "success", want)
 
+    def test_画面のブランチの片づけは_main_への_push_のときだけ動く(self):
+        self.assertEqual(self.condition("screens-clean"), "!cancelled() && github.event_name == 'push'")
+        self.assertIn("  push:\n    branches: [main]\n", self.text)  # push で動くのは main だけ。なので、動くスクリプトも main のもの
+        for case in [dict(), dict(labels=["mac"]), dict(fork=True), dict(labels=["hold"]), dict(author="dependabot[bot]", actor="dependabot[bot]")]:
+            with self.subTest(**case):
+                self.assertEqual(self.simulate(**case)["screens-clean"], "skipped")
+        for mac in ["success", "failure"]:  # Mac のジョブが screens/main を進めたあとで動く。落ちていても片づける
+            self.assertEqual(self.simulate(event="push", mac=mac)["screens-clean"], "success")
+        job = self.job("screens-clean")
+        self.assertIn("    needs: mac", job.split("\n"))
+        self.assertNotIn("ref:", job)
+        run = self.scripts(job)
+        self.assertEqual(len(run), 1)
+        self.assertRegex(" ".join(run[0].split()), r'^python3 scripts/pr_screens\.py --repo "\$GITHUB_REPOSITORY" --clean \|\| echo "::warning::[^"]+"$')
+
+    def test_リポジトリに書き込めるジョブは_決まったものだけ(self):
+        jobs = re.findall(r"^  ([a-z-]+):\n", self.text.split("\njobs:\n")[1], re.M)
+        self.assertEqual([x for x in jobs if "contents: write" in self.job(x)], ["mac", "automerge", "screens-clean"])
+        self.assertRegex(self.job("screens-clean"), r"permissions:\n      contents: write[^\n]*\n      pull-requests: read[^\n]*\n    steps:")
+
     def test_画面を積めなかったときは_警告を出して_次へ進む(self):
         # 警告がないと、screens/main が古いままになったことに気づけない。失敗にすると、次の「Issue を閉じる」が動かない
         run = self.scripts(self.step("automerge", "マージした PR の画面を、main の画面として残す"))
@@ -1035,7 +1291,7 @@ class CiWorkflowTest(unittest.TestCase):
 
     def test_チェックのジョブは_取り出しのあとにトークンを残さない(self):
         # PR のコード（テスト、ビルド、スクリプト）を動かすジョブでは、.git/config にトークンを置かない
-        for job in ["python", "mac", "screens-note"]:
+        for job in ["python", "mac", "screens-note", "screens-clean"]:
             found = self.checkouts(job)
             self.assertTrue(found, job)
             for text in found:
