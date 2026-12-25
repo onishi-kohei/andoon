@@ -21,6 +21,7 @@ Slack・GitHub・Jira・Confluence の出来事を受け取り、利用者が組
 | `features/` | 振る舞いのシナリオ |
 | `tests/steps.py` | シナリオのステップの定義 |
 | `tests/test_app.py` | 部品ごとの細かいテスト |
+| `tests/test_mask.py` | 伏せ字のテスト（伏せる形の一覧、長い入力での時間、切れ目をまたぐ秘匿情報） |
 | `tests/bridge/main.swift` | 画面と裏側の会話を、見本データで端から端まで通すテスト |
 | `scripts/check.sh` | チェック一式。CI も同じものを使う |
 | `scripts/sync-docs.py` | README の生成部分（目印で囲んだ表）を、コードから作り直す |
