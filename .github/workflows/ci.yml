@@ -45,18 +45,14 @@ jobs:
 
   mac:
     name: Mac でのビルドと動作
-    # Mac のランナーは高く、同時に動かせる数も少ない。まだマージしない間（`reviewed` がない、`hold` がある）は動かさず、
-    # `reviewed` があって `hold` がないとき（自動マージの直前）に必ず動かす。その前に Mac で確かめたいとき
-    # （@mac のシナリオの赤を見る、画面を撮ってレビューする）は、PR に `mac` ラベルを付ける。
+    # Mac のランナーは高く、同時に動かせる数も少ない。`hold` が付いている間（＝まだマージしない間）は動かさず、
+    # `hold` を外したとき（自動マージの直前）に必ず動かす。`hold` のまま Mac で確かめたいとき
+    # （@mac のシナリオの赤を見る、画面を撮る）は、PR に `mac` ラベルを付ける。
     # 自動マージは needs でこのジョブの成功を待つので、飛ばした実行ではマージされない。
-    # 自動マージの対象にならない PR（フォーク、Dependabot など作者が持ち主でないもの）は、本人が手でマージするので、`hold` がなければ動かす
     if: >-
       github.event_name == 'push' ||
-      contains(github.event.pull_request.labels.*.name, 'mac') ||
-      (!contains(github.event.pull_request.labels.*.name, 'hold') &&
-      (contains(github.event.pull_request.labels.*.name, 'reviewed') ||
-      github.event.pull_request.head.repo.full_name != github.repository ||
-      github.event.pull_request.user.login != github.repository_owner))
+      !contains(github.event.pull_request.labels.*.name, 'hold') ||
+      contains(github.event.pull_request.labels.*.name, 'mac')
     runs-on: macos-15
     timeout-minutes: 20
     permissions:
@@ -117,7 +113,7 @@ jobs:
     # フォークの PR と Dependabot が起こした実行では動かさない（トークンが読み取りだけになり、画面も screens/ に置かれない。
     # 上の「画面を置く」ステップと同じ条件）。どちらの PR も、自動マージは作者の条件で動かない。
     # Mac のジョブが飛ばされたとき（`hold` が付いていて `mac` がない）は、撮った画面がないので一緒に飛ばす。
-    # 自動マージも needs で飛ばされるが、`hold` の間はもともとマージしない。`hold` を外した実行で、全部動く。
+    # 自動マージも needs で飛ばされるが、`hold` の間はもともとマージしない。`hold` を外した実行で、この2つは動く（自動マージには `reviewed` も要る）。
     # Mac のジョブが途中で落ちたときは動かし、撮れた分だけを貼る（撮れていなければ、そう書く）
     if: >-
       !cancelled() && github.event_name == 'pull_request' &&

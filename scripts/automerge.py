@@ -5,7 +5,8 @@
 
 自動マージしてよい状態かを、GitHub のいまの値で確かめる。終了コード: 0 = よい（か、もうマージ済み）。1 = だめ（理由を ::error:: に出す）。
 - ラベル reviewed があり、hold がなく、下書きでない。
-- リポジトリの持ち主が、そのコミットに対して「レビュー結果: 通す」と書いたレビュー（PR の review）があり、そのあとで「戻す」と書いていない。
+- リポジトリの持ち主が、そのコミットに対して「レビュー結果: 通す」と書いたレビュー（PR の review）があり、
+  そのあとで、ほかの結果（「戻す」や、形の違う「レビュー結果」）を書いていない。
 ラベルだけで決めないのは、ラベルがどのコミットに付いたものか分からないため。push のあとに外れ残ったラベルや、
 レビューの間に積まれたコミットに付いたラベルで、見ていない変更が入ってしまう。review は、GitHub がコミットと一緒に記録する。
 
@@ -35,11 +36,12 @@ import json
 import re
 import sys
 import time
+import unicodedata
 
 from closing_issues import closing_issues
 from pr_screens import _gh
 
-RESULT = re.compile(r"\s*レビュー結果[:：][ \t]*(通す|戻す)[ \t]*(?:\r?\n|$)")  # レビューの本文の、最初の行
+PASS = "レビュー結果: 通す"  # 通したレビューの、本文の最初の行。1文字でも違えば、通したとは数えない
 
 READS = 4  # 一時的な失敗で、マージ済みなのに Issue が開いたまま残ることがないよう、読み書きはこの回数まで試す
 
@@ -116,22 +118,43 @@ def _why_stop(pr):
     return ""
 
 
+def _verdict(review):
+    """レビューの結果。True = 通す、False = 通さない、None = 結果の記録ではない（補足など）。
+
+    「通す」は決まった形だけ。それ以外の、結果を書いたらしいものは「通さない」に数える。形の違う「戻す」を
+    読み飛ばして、その前の「通す」を生かさないため。取り違えて止まっても、記録を書き直せば済む。
+    """
+    body, state = review.get("body") or "", review.get("state")
+    if state == "PENDING":  # まだ送っていない下書き
+        return None
+    if state in ("COMMENTED", "APPROVED") and body.split("\n")[0].rstrip(" \t\r") == PASS:
+        return True
+    letters = re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", body))
+    first = next((line for line in body.split("\n") if line.strip()), "")
+    if state == "CHANGES_REQUESTED" or re.search("レビューの?結果", letters) or "戻" in first:
+        return False
+    return None
+
+
 def _why_unreviewed(gh, repo, number, commit, wait):
     """コミットが、レビューを通っていない理由。通っていれば空。"""
     def action():
-        # だれでも PR にレビューを書けるので、持ち主のものだけを見る。並びは古い順
+        # だれでも PR にレビューを書けるので、持ち主のものだけを見る
         out = _call(gh, ["api", "--paginate", "repos/%s/pulls/%d/reviews?per_page=100" % (repo, number),
-                         "--jq", ".[] | {user: .user.login, commit_id, state, body}"])
-        return [json.loads(line) for line in out.splitlines() if line.strip()]
+                         "--jq", ".[] | {user: .user.login, commit_id, state, body, submitted_at}"])
+        # 1行に1件。本文はだれでも書けるので、改行のほかでは切らない（splitlines は、本文の中の文字でも切ってしまう）
+        return [json.loads(line) for line in out.split("\n") if line.strip()]
     last = None
-    for review in _again("#%d のレビューを読めなかった" % number, wait, action):
-        found = RESULT.match(review.get("body") or "")
-        if found and review.get("user") == repo.split("/")[0] and review.get("state") in ("COMMENTED", "APPROVED", "CHANGES_REQUESTED"):
-            last = found.group(1), review.get("commit_id") or ""
+    reviews = _again("#%d のレビューを読めなかった" % number, wait, action)
+    # 送った順に見る。下書きのまま置いてあとから送ったものは、書き始めた順だと前に並ぶことがある
+    for review in sorted(reviews, key=lambda x: x.get("submitted_at") or ""):
+        passed = _verdict(review) if review.get("user") == repo.split("/")[0] else None
+        if passed is not None:
+            last = passed, review.get("commit_id") or ""
     if not last:
-        return "「レビュー結果: 通す」と書いた、持ち主のレビューがありません"
-    if last[0] != "通す":
-        return "最後のレビューの結果が「戻す」です"
+        return "「%s」と書いた、持ち主のレビューがありません" % PASS
+    if not last[0]:
+        return "最後のレビューの結果が「%s」ではありません（戻したか、最初の行の形が違います）" % PASS
     if last[1] != commit:
         return "最後に通したのは %s で、いまのコミット %s はレビューしていません" % (last[1][:7], commit[:7])
     return ""

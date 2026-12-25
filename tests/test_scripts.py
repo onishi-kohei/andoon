@@ -1203,15 +1203,36 @@ print(out)
             ("結果の行がない", [dict(self.OK, body="よいと思います")]),
             ("途中の行に引用しただけ", [dict(self.OK, body="前の記録:\nレビュー結果: 通す")]),
             ("本文がない", [dict(self.OK, body=None)]),
+            ("最後の1文字だけ違うコミット", [dict(self.OK, commit_id=self.REVIEWED[:-1] + "e")]),
+            ("送っていない下書き", [dict(self.OK, state="PENDING")]),
+            ("下書きのまま置いて、あとから戻した", [dict(no, submitted_at="2"), dict(self.OK, submitted_at="1")]),
+            ("直しを求めた", [self.OK, dict(self.OK, state="CHANGES_REQUESTED", body="")]),
             ("取り消した", [dict(self.OK, state="DISMISSED")]),
         ]:
             with self.subTest(name):
                 self.assert_stopped({"reviews": reviews})
 
+    def test_決まった形の_通す_だけを数え_形の違う結果があれば止まる(self):
+        # 形の違う「戻す」を読み飛ばすと、その前の「通す」でマージされてしまう。迷ったら止まる
+        for line in ["レビュー結果: 戻す。", "## レビュー結果: 戻す", "レビュー結果: 戻す（理由）", "**レビュー結果**: 戻す", "レビュー結果 戻す", "レビュー結果：戻す", "レビューの結果: 戻す",
+                     "ﾚﾋﾞｭｰ結果: 保留", "戻す", "差し戻します", "\n\nレビュー結果: 戻す", "確かめました。\n\nレビュー結果: 戻す", "レビュー結果: 保留",
+                     "レビュー結果: 通す。", "レビュー結果: 通すのは待つ", "レビュー結果: 通す（条件つき）", "## レビュー結果: 通す", "レビュー結果：通す", " レビュー結果: 通す", "\nレビュー結果: 通す"]:
+            with self.subTest(line=line):
+                self.assert_stopped({"reviews": [self.OK, dict(self.OK, body=line)]})
+
+    def test_本文にどんな区切り文字があっても_レビューを読める(self):
+        # 本文はだれでも書ける。1件読めないだけで全部が読めなくなると、その PR はずっとマージできない
+        odd = "".join(c for c in map(chr, range(0x3000)) if len(("a%sb" % c).splitlines()) > 1)
+        self.assertTrue(odd)
+        reviews = [dict(self.OK, user="stranger", body="x%sy" % odd), dict(self.OK, body="レビュー結果: 通す\n%s" % odd)]
+        gh = lambda args: (0, "\n".join(json.dumps(x, ensure_ascii=False) for x in reviews) + "\n", "")
+        self.assertEqual(automerge._why_unreviewed(gh, "someone/app", 9, self.REVIEWED, lambda seconds: None), "")
+
     def test_戻したあとで通せば_マージする_ほかの書き込みには左右されない(self):
         no = dict(self.OK, body="レビュー結果: 戻す")
         for reviews in [[no, self.OK], [dict(no, commit_id="e" * 40), self.OK], [self.OK, dict(no, user="stranger")], [self.OK, dict(self.OK, body="補足です")],
-                        [dict(self.OK, body="\r\nレビュー結果：通す \r\n")]]:
+                        [dict(self.OK, body="レビュー結果: 通す \r\n\r\n前のレビュー結果: 戻す")], [self.OK, dict(no, state="PENDING")],
+                        [dict(self.OK, submitted_at="2"), dict(no, submitted_at="1")]]:
             with self.subTest(reviews=reviews):
                 codes, shown, _ = self.run_steps({"reviews": reviews})
                 self.assertEqual(codes, [0, 0, 0], shown)
@@ -1497,15 +1518,12 @@ class CiWorkflowTest(unittest.TestCase):
                 out.append(value)
         return out
 
-    def test_Macのジョブは_マージの直前と_本人が手でマージするPRと_mainでは必ず動く(self):
+    def test_Macのジョブは_holdのないPRとmainでは必ず動く(self):
         self.assertEqual(
             self.condition("mac"),
             "github.event_name == 'push' || "
-            "contains(github.event.pull_request.labels.*.name, 'mac') || "
-            "(!contains(github.event.pull_request.labels.*.name, 'hold') && "
-            "(contains(github.event.pull_request.labels.*.name, 'reviewed') || "
-            "github.event.pull_request.head.repo.full_name != github.repository || "
-            "github.event.pull_request.user.login != github.repository_owner))")
+            "!contains(github.event.pull_request.labels.*.name, 'hold') || "
+            "contains(github.event.pull_request.labels.*.name, 'mac')")
 
     def test_reviewed_を外すジョブは_ラベルの付いた自分のPRでだけ動き_ほかのジョブを待たせない(self):
         self.assertEqual(
@@ -1519,6 +1537,10 @@ class CiWorkflowTest(unittest.TestCase):
         types = next(x for x in self.text.split("\n") if x.strip().startswith("types:"))
         for word in ["synchronize", "reopened", "labeled"]:  # push、閉じている間に積んで開き直す、記録なしにラベルだけ付ける
             self.assertRegex(types, r"\b%s\b" % word)
+
+    def test_自動マージの権限は_決まったものだけ(self):
+        block = self.job("automerge").split("    permissions:\n")[1].split("    steps:\n")[0]
+        self.assertEqual([x.split("#")[0].strip() for x in block.splitlines()], ["contents: write", "pull-requests: write", "issues: write"])
 
     def test_レビューの確認は_ドキュメントの直しを積む前にする(self):
         # あとにすると、レビューしていない PR のブランチにも push してしまう
@@ -1582,7 +1604,7 @@ class CiWorkflowTest(unittest.TestCase):
         table = [
             # きっかけと PR の状態                                              Mac   説明  自動マージ
             (dict(event="push"), ok, skip, skip),
-            (dict(), skip, skip, skip),
+            (dict(), ok, ok, skip),
             (dict(labels=["mac"]), ok, ok, skip),
             (dict(labels=["reviewed"]), ok, ok, ok),
             (dict(labels=["reviewed", "mac"]), ok, ok, ok),
@@ -1590,7 +1612,7 @@ class CiWorkflowTest(unittest.TestCase):
             (dict(labels=["reviewed", "hold", "mac"]), ok, ok, skip),
             (dict(labels=["hold"]), skip, skip, skip),
             (dict(labels=["hold", "mac"]), ok, ok, skip),
-            (dict(draft=True), skip, skip, skip),
+            (dict(draft=True), ok, ok, skip),
             (dict(draft=True, labels=["reviewed"]), ok, ok, skip),
             (dict(draft=True, labels=["hold"]), skip, skip, skip),
             (dict(fork=True), ok, skip, skip),
