@@ -1988,6 +1988,48 @@ class LockCiTest(unittest.TestCase):
         self.assertIn("lint の結果が CI と違うことがあります", text.split("すべて通りました")[1])
 
 
+# 初期値をどれも違う値に変えたもの。生成の関数どうしを比べると、関数の中身の誤り（別の設定を読む、値を直接書く）に
+# 気づけないので、変えた値が、決まった行に現れるかを見る
+CHANGED = {
+    "watch_seconds": 90, "gather_seconds": 25, "work_hours": ["00:30", "18:05"], "workdays": [1, 2, 3], "notify": False,
+    "retention_days": 30, "keep_awake": True,
+    "budget": {"daily_usd": 11.5, "monthly_usd": 170.0, "call_usd": 0.25, "tool_call_usd": 6.0},
+    "atlassian": dict(docdata.config.DEFAULTS["atlassian"], due_within_days=5),
+}
+CHANGED_MAX_PER_HOUR = 23
+# 60で割り切れない秒と、いまと違う「初期値」の権限
+CHANGED_TIMEOUT = {"text": 75, "read": 120, "edit": 1830}
+CHANGED_ACCESS = "read"
+
+
+class DocDataTest(unittest.TestCase):
+    """README と仕様書が一緒に使う、値の書き方。"""
+
+    def test_時刻は_頭の0を1つだけ取る(self):
+        for hours, want in [(["00:30", "19:00"], "0:30〜19:00"), (["09:00", "10:05"], "9:00〜10:05"),
+                            (["00:00", "00:01"], "0:00〜0:01"), (["9:00", "23:59"], "9:00〜23:59")]:
+            with self.subTest(hours=hours), mock.patch.dict(docdata.config.DEFAULTS, {"work_hours": hours}):
+                self.assertEqual(docdata.hours(), want)
+
+    def test_時間切れは_60で割り切れない秒を切り捨てない(self):
+        for seconds, want in [(240, "4分"), (3600, "60分"), (90, "1分30秒"), (601, "10分1秒"), (45, "45秒")]:
+            with self.subTest(seconds=seconds):
+                self.assertEqual(docdata.duration(seconds), want)
+
+    def test_変えた初期値は_どれもいまの初期値と違う(self):
+        # 同じ値が混ざると、その値を直接書いてしまっても、下のテストが通る
+        now = docdata.config.DEFAULTS
+        for k, v in CHANGED.items():
+            for key, new, old in ([(k + "." + x, v[x], now[k][x]) for x in v] if isinstance(v, dict) else [(k, v, now[k])]):
+                if not key.startswith("atlassian.") or key == "atlassian.due_within_days":
+                    with self.subTest(key=key):
+                        self.assertNotEqual(new, old)
+        self.assertNotEqual(CHANGED_MAX_PER_HOUR, docdata.wf.WORKFLOW["max_per_hour"])
+        self.assertNotEqual(CHANGED_ACCESS, docdata.wf.STEP["access"])
+        for k, v in docdata.engine.TIMEOUT.items():
+            self.assertNotEqual(CHANGED_TIMEOUT[k], v)
+
+
 class SyncDocsTest(unittest.TestCase):
     """README の生成部分。リポジトリの README がずれていても、自動マージが直すので、ここでは失敗にしない。"""
 
@@ -2006,6 +2048,11 @@ class SyncDocsTest(unittest.TestCase):
             code = sync_docs.main(list(argv), self.path)
         with open(self.path, encoding="utf-8") as f:
             return code, out.getvalue() + err.getvalue(), f.read()
+
+    def rows(self, name):
+        """作り直した README の、その生成部分にある表の行（見出しを含む）。"""
+        part = sync_docs._pattern(name).search(sync_docs.render(self.readme)).group(0)
+        return [[c.strip() for c in x.strip("|").split("|")] for x in part.splitlines() if x.startswith("| ")]
 
     def outside(self, text):
         """目印の外だけを残した文章。"""
@@ -2101,8 +2148,40 @@ class SyncDocsTest(unittest.TestCase):
         self.assertIn("| 新しいひな形 | Jira の期限が近づいた | Jira の状態を変える（自動） | ひな形から作る |", out)
 
     def test_設定の初期値を変えると_生成結果に現れる(self):
-        with mock.patch.dict(docdata.config.DEFAULTS, {"retention_days": 30}):
-            self.assertIn("| Mac に残す本文の保存日数 | 30日 |", sync_docs.render(self.readme))
+        with mock.patch.dict(docdata.config.DEFAULTS, CHANGED), \
+                mock.patch.dict(docdata.wf.WORKFLOW, {"max_per_hour": CHANGED_MAX_PER_HOUR}):
+            rows = self.rows("設定の初期値")
+        self.assertEqual(rows, [
+            ["項目", "初期値"],
+            ["1日・1か月の費用の上限", "$11.5 / $170"],
+            ["Claude 1回の費用の上限", "$0.25（文字を読むだけ）、$6（フォルダやコネクタを使う）"],
+            ["勤務時間・曜日", "0:30〜18:05、火〜木"],
+            ["Mac に残す本文の保存日数", "30日"],
+            ["GitHub・Jira・Confluence を確認する間隔", "90秒"],
+            ["Slack の連投をまとめるために待つ時間", "25秒"],
+            ["Jira の期限の何日前から知らせるか", "5日"],
+            ["Mac の通知", "オフ"],
+            ["電源につないでいる間は、Mac をスリープさせない", "オン"],
+            ["ワークフローごとの1時間の実行回数の上限", "23回"]])
+
+    def test_権限の時間切れと初期値の印を変えると_生成結果に現れる(self):
+        with mock.patch.dict(docdata.engine.TIMEOUT, CHANGED_TIMEOUT), \
+                mock.patch.dict(docdata.wf.STEP, {"access": CHANGED_ACCESS}):
+            rows = self.rows("Claude の権限")
+        label = docdata.wf.ACCESS
+        self.assertEqual(rows[1:], [
+            [label["text"], "1分15秒"],
+            [label["read"] + "（「Claude を呼ぶ」を足したときの初期値）", "2分"],
+            [label["edit"], "30分30秒"]])
+
+    def test_書き込みかどうかと返信できるかを変えると_生成結果に現れる(self):
+        wf = docdata.wf
+        with mock.patch.object(wf, "WRITES", ("notify",)), mock.patch.object(wf, "REPLY_EVENTS", ("schedule",)):
+            rows = self.rows("きっかけとやること")
+        for k, label in wf.STEPS.items():
+            self.assertIn([label, "はい（実行前に確認するかを選べる）" if k == "notify" else "いいえ"], rows)
+        can_reply = [r[0] for r in rows if len(r) == 3 and wf.STEPS["reply"] in r[2].split("、")]
+        self.assertEqual(can_reply, [wf.EVENTS["schedule"][0]])
 
     def test_設定に項目を足したのに扱いを決めていなければ_止まる(self):
         with mock.patch.dict(docdata.config.DEFAULTS, {"new_option": 1}):
@@ -2198,12 +2277,62 @@ class SpecBuildTest(unittest.TestCase):
             self.assertIn("<td>%s</td>" % t["name"].replace("Slack で", "Slackで").replace("GitHub の", "GitHubの").replace("Jira の", "Jiraの"), html)
         for k in wf.VARS:
             self.assertIn("<code>{{%s}}</code>" % k, html)
-        self.assertIn("<td>7日</td>", html)
+        self.assertIn(["本文の保存日数", "%d日" % docdata.config.DEFAULTS["retention_days"], "1〜90日"], self.rows(html))
+
+    @staticmethod
+    def rows(html):
+        """仕様書のすべての表の行。飾りの目印（<code> など）は外す。"""
+        return [[re.sub(r"<[^>]+>", "", c) for c in re.findall(r"<td>(.*?)</td>", r, re.S)]
+                for r in re.findall(r"<tr>(.*?)</tr>", html, re.S)]
 
     def test_初期値を変えると_仕様書に現れる(self):
-        code, err, html = self.build("config.DEFAULTS['retention_days'] = 30")
+        code, err, html = self.build("config.DEFAULTS.update(%r); wf.WORKFLOW['max_per_hour'] = %d" % (CHANGED, CHANGED_MAX_PER_HOUR))
         self.assertEqual(code, 0, err)
-        self.assertIn("<td>30日</td>", html)
+        got = {r[0]: r[1] for r in self.rows(html) if len(r) == 3}
+        for label, want in [("期限の何日前から出来事にするか", "5日"), ("勤務時間・曜日", "0:30〜18:05、火〜木"),
+                            ("電源接続中はスリープさせない", "オン"), ("Macの通知", "オフ"), ("本文の保存日数", "30日"),
+                            ("1日・1か月の上限", "$11.5 / $170"),
+                            ("Claude 1回の上限", "$0.25（文字を読むだけ）、$6（フォルダやコネクタを使う）")]:
+            with self.subTest(label=label):
+                self.assertEqual(got[label], want)
+        self.assertEqual({r[0]: r[2] for r in self.rows(html) if len(r) == 3}["費用の上限"], "1日$11.5、1か月$170（変更可）")
+        self.assertIn("（初期値23回、1〜120回）", html)
+        self.assertIn("Slackは25秒待って連投をまとめる", html)
+        self.assertIn("連投を待つ秒数（25秒）、GitHub・Jira・Confluenceの確認間隔（90秒、これより短くできない）", html)
+
+    def test_確認する間隔を変えると_受信の章に現れる(self):
+        code, err, html = self.build("config.DEFAULTS['watch_seconds'] = 90")
+        self.assertEqual(code, 0, err)
+        self.assertIn("ほかは90秒おきに受け取る", html)
+        got = {r[0]: r[1] for r in self.rows(html) if len(r) == 3}
+        self.assertEqual(got["GitHub"], "通知のAPIを、リポジトリごとに90秒おきに読む")
+        self.assertEqual(got["Jira"], "90秒おきに検索する")
+        self.assertEqual(got["Confluence"], "90秒おきに検索する")
+        self.assertNotIn("60秒", html.split('id="events"')[1].split("</section>")[0])
+
+    def test_権限の時間切れを変えると_仕様書に現れる(self):
+        code, err, html = self.build("from andoon import engine; engine.TIMEOUT.update(%r)" % CHANGED_TIMEOUT)
+        self.assertEqual(code, 0, err)
+        got = {r[0]: r[2] for r in self.rows(html) if len(r) == 3}
+        for k, want in [("text", "1分15秒"), ("read", "2分"), ("edit", "30分30秒")]:
+            with self.subTest(access=k):
+                self.assertEqual(got[docdata.wf.ACCESS[k]], want)
+
+    def test_返信できるかと_書き込みかどうかを変えると_仕様書に現れる(self):
+        wf = docdata.wf
+        code, err, html = self.build("wf.REPLY_EVENTS = ('schedule',); wf.WRITES = ('notify',)")
+        self.assertEqual(code, 0, err)
+        last = {r[0]: r[-1] for r in self.rows(html) if r}
+        self.assertEqual([last["T-%02d" % n] for n in range(1, len(wf.EVENTS) + 1)],
+                         ["できる" if e == "schedule" else "できない" for e in wf.EVENTS])
+        self.assertEqual([last["A-%02d" % n] for n in range(1, len(wf.STEPS) + 1)],
+                         ["選べる" if k == "notify" else "—" for k in wf.STEPS])
+
+    def test_ひな形の時刻は_頭の0を1つだけ取る(self):
+        code, err, html = self.build("[t for t in wf.TEMPLATES if t['id'] == 't-morning'][0]['trigger']['time'] = '00:30'")
+        self.assertEqual(code, 0, err)
+        flow = {r[0]: r[1] for r in self.rows(html) if len(r) == 3}["朝のまとめ"]
+        self.assertTrue(flow.startswith("0:30 → "), flow)
 
     def test_説明のない種類があれば_止まる(self):
         for patch, word in [("wf.STEPS['mail_send'] = 'メールを送る'", "mail_send"),
