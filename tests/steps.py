@@ -393,6 +393,12 @@ def _(w):
     w.mac_selftest("editor-kinds-keep")
 
 
+@step(r"場所「(?:決済チーム|PAY)」(?:と種類)?を選んだ (Slack|Jira) のワークフローを編集画面で開き、きっかけを「[^」]+」に切り替えて、「保存」を押す")
+def _(w, service):
+    # 場所と切り替え先は、アプリの自己テスト（App.swift の selfTest）が決めている。切り替わった先は「きっかけは」のステップで確かめる
+    w.mac_selftest({"Slack": "editor-switch-service", "Jira": "editor-switch-jira"}[service])
+
+
 @step(r"ワークフローを新しく作り、「この言葉を含むときだけ」に入力し、別の画面へ移って戻ってから、「保存」を押す")
 def _(w):
     w.mac_selftest("editor-words-return")
@@ -694,6 +700,36 @@ def _(w, labels):
     keys = {v: k for k, v in wf.EVENTS["slack.message"][1].items()}
     want = [keys[x] for x in re.findall(r"「([^」]+)」", labels)]
     assert saved_kinds(w) == want, "保存された種類は %r、期待は %r" % (saved_kinds(w), want)
+
+
+def saved_line(w, name):
+    # アプリが、裏側から届いた保存後の定義を1行に書く（App.swift の switchTest）
+    got = [x for x in w.mac_output().splitlines() if x.startswith(name + ":")]
+    assert len(got) == 1, "「%s」の記録は %r でした" % (name, got)
+    return got[0].split()[1:]
+
+
+@step(r"保存された定義のきっかけは「([^」]+)」")
+def _(w, label):
+    got = saved_line(w, "saved-event")
+    assert [wf.EVENTS[x][0] for x in got] == [label], "保存されたきっかけは %r でした" % got
+
+
+@step(r"保存された定義の場所は(?:、何も選んでいない状態|「([^」]+)」)")
+def _(w, place):
+    got = saved_line(w, "saved-places")
+    assert got == ([place] if place else []), "保存された場所は %r でした" % got
+
+
+@step(r"保存された定義に、「([^」]+)」で選べない種類はない")
+def _(w, label):
+    kinds = next(k for name, k in wf.EVENTS.values() if name == label)
+    assert not set(saved_kinds(w)) - set(kinds), "保存された種類は %r でした" % saved_kinds(w)
+
+
+@step(r"「すべて」が対象になったことが、保存の前に画面に出ている")
+def _(w):
+    assert saved_line(w, "widened-shown") == ["true"], "画面に出ていません。アプリの報告: %s" % w.mac_result
 
 
 def mac_line(w, name):
