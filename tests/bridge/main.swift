@@ -106,8 +106,8 @@ func checkSettings(_ r: Reply) {
 func check(_ ok: Bool, _ what: String) { guard ok else { print("NG: \(what)"); exit(7) } }
 let b = Backend(); var n = 0; var approved = false; var saved = false; var canned = false; var secrets = 0; var loads = 0; var picked: [String] = []
 // まだ来ていない返事と通知。1つでも残っているうちは成功にせず、時間切れで何が来なかったかを出す
-var left: Set = ["wf_save", "wf_save（不正な定義）", "wf_toggle", "wf_test", "approve 1", "approve 2", "確認待ちの通知", "知らせの通知"]
-var latest = AppState(); var mine: Workflow?; var asked = 0; var sent: [String] = []; var finished = false
+var left: Set = ["config_get", "secret_show slack", "secret_show atlassian", "secret_show mimawari", "secret_show ", "wf_save", "wf_save（不正な定義）", "wf_toggle", "wf_test", "approve 1", "approve 2", "確認待ちの通知", "知らせの通知"]
+var latest = AppState(); var mine: Workflow?; var asked = 0; var sent: [String] = []; var pausing = false; var finished = false
 func arrived(_ what: String) { left.remove(what); finish() }
 // 承認の返事。2つは裏側で同時に処理され、どちらが先に通るかは決まっていない。通るのは1つだけで、もう1つは断られる
 func approval(_ what: String, _ text: String, _ r: Reply) {
@@ -116,12 +116,24 @@ func approval(_ what: String, _ text: String, _ r: Reply) {
   left.remove(what)
   if !left.contains("approve 1"), !left.contains("approve 2") { check(sent.count == 1, "同じ確認待ちへの2回の承認のうち、\(sent.count) 回が通りました（1回だけのはず）") }
   finish() }
-// 返事と通知がそろい、承認した実行も終わったら、裏側に残った結果を確かめて終える
+// 返事と通知がそろい、承認した実行も終わったら、裏側に残った結果を確かめて終える。
+// 手元の一覧は、最後の返事より前に作られたものかもしれない。一覧は変わったときにしか届かないので、待つだけでは新しいものが来ないこともある。
+// そこで最後に休止を頼み、休止中になった一覧（どの命令よりもあとに作られたもの）で確かめる
 func finish() {
   let s = latest
   guard canned, !finished, left.isEmpty, let run = s.runs.first(where: { $0.id == asked }),
         !["waiting", "sending", "queued", "running"].contains(run.state) else { return }
+  if !pausing { pausing = true; left.insert("pause")
+    b.send("pause", PauseArgs(on: true)) { r in check(r.ok, "pause が失敗しました: \(r.error ?? "")"); arrived("pause") } }
+  guard s.paused, left.isEmpty else { return }
   finished = true
+  print("flows", s.workflows.count, "notices", s.notices.count, "disabled", s.workflows.filter { !$0.enabled }.map { $0.name })
+  guard secrets == 4 else { print("NG: secret_show の返事が違います（合っていたのは \(secrets)/4）"); exit(4) }
+  print("secret-show ok")
+  guard loads == 1 else { print("NG: config_get の返事が \(loads) 回でした"); exit(6) }
+  let kept = s.workflows.first { $0.name == "自作" }?.trigger.places
+  guard !picked.isEmpty, kept == picked else { print("NG: 選んだ場所 \(picked) が、保存後の一覧では \(kept ?? []) です"); exit(5) }
+  print("places ok", picked)
   let replies = run.trail.filter { $0.note.contains("のスレッドに返信: ") }
   check(run.state == "done" && replies.count == 1 && replies[0].note.hasSuffix("のスレッドに返信: " + sent[0]), "承認した文面「\(sent[0])」で1回だけ送った記録になっていません: \(run.state) \(run.trail)")
   let sends = s.log.filter { $0.kind == "send" && $0.text.contains(run.wfName) }.count
@@ -140,10 +152,10 @@ b.onState = { s in n += 1; latest = s
   if !saved, s.workflows.count == 6 { saved = true
     // 設定画面の目のボタン（secret_show）。見本では作りものの値が返る。未登録の項目と、設定画面にない名前は、値なしで断られる
     b.send("config_get", NoArgs()) { r in print("saved-keys", (r.saved ?? [:]).filter { $0.value }.keys.sorted(), (r.saved ?? [:]).filter { !$0.value }.keys.sorted())
-      check(r.saved?["slack"] == true && r.saved?["github"] == true && r.saved?["atlassian"] == false, "登録済みのトークンの印が違います: \(r.saved ?? [:])"); checkSettings(r); loads += 1 }
-    b.send("secret_show", SecretArgs(name: "slack")) { r in if r.ok, r.value?.hasPrefix("見本の値-") == true { secrets += 1 } }
+      check(r.saved?["slack"] == true && r.saved?["github"] == true && r.saved?["atlassian"] == false, "登録済みのトークンの印が違います: \(r.saved ?? [:])"); checkSettings(r); loads += 1; arrived("config_get") }
+    b.send("secret_show", SecretArgs(name: "slack")) { r in if r.ok, r.value?.hasPrefix("見本の値-") == true { secrets += 1 }; arrived("secret_show slack") }
     for name in ["atlassian", "mimawari", ""] {
-      b.send("secret_show", SecretArgs(name: name)) { r in if !r.ok, r.value == nil, r.error?.isEmpty == false { secrets += 1 } } }
+      b.send("secret_show", SecretArgs(name: name)) { r in if !r.ok, r.value == nil, r.error?.isEmpty == false { secrets += 1 }; arrived("secret_show " + name) } }
     b.send("wf_meta", NoArgs()) { r in
       let c = r.catalog!; print("catalog", c.events.map { $0.key }.count, c.steps.count, r.templates!.count, c.events[0].places)
       check(r.templates!.map { $0.id } == s.workflows.map { $0.id }, "ひな形が、見本のワークフローと合いません")
@@ -173,13 +185,6 @@ b.onState = { s in n += 1; latest = s
     print("auto:", r.trail.map { $0.label + "=" + $0.note }.joined(separator: " / "))
     let text = s.workflows.first { $0.name == r.wfName }!.steps.first { $0.type == "reply" }!.text
     check(r.trail.count == 2 && r.trail[0].note.hasSuffix(": " + text), "定型文の返信が、定義の文面「\(text)」で送られていません")
-    print("flows", s.workflows.count, "notices", s.notices.count, "disabled", s.workflows.filter { !$0.enabled }.map { $0.name })
-    guard secrets == 4 else { print("NG: secret_show の返事が違います（合っていたのは \(secrets)/4）"); exit(4) }
-    print("secret-show ok")
-    guard loads == 1 else { print("NG: config_get の返事が \(loads) 回でした"); exit(6) }
-    let kept = s.workflows.first { $0.name == "自作" }?.trigger.places
-    guard !picked.isEmpty, kept == picked else { print("NG: 選んだ場所 \(picked) が、保存後の一覧では \(kept ?? []) です"); exit(5) }
-    print("places ok", picked)
   }
   finish() }
 b.onNotify = { print("NOTIFY", $0, "|", $1.prefix(30), "|", $2)
@@ -188,5 +193,5 @@ b.onNotify = { print("NOTIFY", $0, "|", $1.prefix(30), "|", $2)
 b.onEnd = { print("END", $0 ?? ""); exit(1) }
 try! b.start(python: CommandLine.arguments[1], code: CommandLine.arguments[2], demo: true, log: NSTemporaryDirectory() + "andoon-bridge.log")
 DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
-  print("NG: 時間切れです。来なかったもの: \(left.sorted())、確認待ち: \(approved)、承認した実行: \(latest.runs.first { $0.id == asked }?.state ?? "なし")、定型文の返信: \(canned)"); exit(2) }
+  print("NG: 時間切れです。来なかったもの: \(left.sorted())、確認待ち: \(approved)、承認した実行: \(latest.runs.first { $0.id == asked }?.state ?? "なし")、定型文の返信: \(canned)、休止: \(latest.paused)"); exit(2) }
 dispatchMain()
