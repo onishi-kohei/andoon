@@ -60,11 +60,59 @@ struct Pair: Codable, Equatable {
 struct LaunchEdit: Equatable {
     var id: String
     var place: String?
+    /// 場所の選択肢が1つもない状態（設定に受け取る場所を入れていないとき）の見た目を撮るため
+    var noPlaces = false
 
     init?(_ args: [String]) {
         guard args.contains("--demo"), let i = args.firstIndex(of: "--edit"), i + 1 < args.count else { return nil }
         id = args[i + 1]
         if let j = args.firstIndex(of: "--edit-place"), j + 1 < args.count { place = args[j + 1] }
+        noPlaces = args.contains("--edit-no-places")
+    }
+}
+
+/// 編集画面の「場所」「種類」の選び方。
+/// 先頭の「すべて」は画面の上だけの選択肢で、定義には値を足さない。定義では、何も選んでいないことがすべてを表す。
+enum Narrow {
+    /// 先頭の「すべて」が選ばれて見えるか
+    static func isAll(_ chosen: [String]) -> Bool { chosen.isEmpty }
+
+    /// 「すべて」を押したあとの並び。ほかの選択は外れる。すでに「すべて」のときに押しても、すべてのまま
+    static func pickAll(_ chosen: [String]) -> [String] { [] }
+
+    /// 個別のボタンを押したあとの並び。最後の1つを外すと空になり、「すべて」に戻る
+    static func pick(_ chosen: [String], _ key: String, on: Bool) -> [String] {
+        chosen.filter { $0 != key } + (on ? [key] : [])
+    }
+
+    /// きっかけごとの、場所の呼び名と、設定画面での入れ先
+    private static func place(_ event: String) -> (name: String, section: String, field: String)? {
+        switch event {
+        case "slack.message": return ("チャンネル", "Slack", "受け取るチャンネル")
+        case "github.notification": return ("リポジトリ", "GitHub", "受け取るリポジトリ")
+        case "jira.updated", "jira.due": return ("プロジェクト", "Jira・Confluence", "Jira のプロジェクトキー")
+        case "confluence.mention": return ("スペース", "Jira・Confluence", "Confluence のスペースキー")
+        default: return nil
+        }
+    }
+
+    static func allPlaces(_ event: String) -> String {
+        "設定したすべての" + (place(event)?.name ?? "場所")
+    }
+
+    static func allKinds(_ event: String) -> String {
+        switch event {
+        case "slack.message": return "すべての投稿"
+        case "github.notification": return "すべての通知"
+        case "jira.due": return "期限前も、当日・超過も"
+        default: return "すべて"
+        }
+    }
+
+    /// 場所の選択肢が1つもないときの案内。場所を持たないきっかけでは nil
+    static func placeHint(_ event: String) -> String? {
+        guard let p = place(event) else { return nil }
+        return "選べる\(p.name)が、まだありません。「設定」の「\(p.section)」にある「\(p.field)」に入れると、ここで選べるようになります。"
     }
 }
 
