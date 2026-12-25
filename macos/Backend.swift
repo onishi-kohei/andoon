@@ -62,12 +62,15 @@ struct LaunchEdit: Equatable {
     var place: String?
     /// 場所の選択肢が1つもない状態（設定に受け取る場所を入れていないとき）の見た目を撮るため
     var noPlaces = false
+    /// 開いたあとに選ぶ、別のきっかけ。切り替えで「すべて」になったときの表示を撮るため
+    var event: String?
 
     init?(_ args: [String]) {
         guard args.contains("--demo"), let i = args.firstIndex(of: "--edit"), i + 1 < args.count else { return nil }
         id = args[i + 1]
         if let j = args.firstIndex(of: "--edit-place"), j + 1 < args.count { place = args[j + 1] }
         noPlaces = args.contains("--edit-no-places")
+        if let j = args.firstIndex(of: "--edit-switch"), j + 1 < args.count { event = args[j + 1] }
     }
 }
 
@@ -83,6 +86,28 @@ enum Narrow {
     /// 個別のボタンを押したあとの並び。最後の1つを外すと空になり、「すべて」に戻る
     static func pick(_ chosen: [String], _ key: String, on: Bool) -> [String] {
         chosen.filter { $0 != key } + (on ? [key] : [])
+    }
+
+    /// きっかけを切り替えたあとの定義。新しいきっかけの選択肢にない場所と種類は外し、ある分は残す
+    /// （残すと画面から外せず、どの出来事にも当てはまらないか、保存を断られる）。
+    /// widened は、選択がすべて外れて「すべて」になった欄。続けて切り替えても、選び直すまでは覚えておく
+    static func switched(_ t: Trigger, to kind: Catalog.EventKind, widened: Widened) -> (trigger: Trigger, widened: Widened) {
+        var out = t
+        out.event = kind.key
+        out.places = t.places.filter { key in kind.places.contains { $0.key == key } }
+        out.when = t.when.filter { key in kind.when.contains { $0.key == key } }
+        return (out, Widened(places: out.places.isEmpty && (widened.places || !t.places.isEmpty),
+                             when: out.when.isEmpty && (widened.when || !t.when.isEmpty)))
+    }
+
+    /// きっかけの切り替えで、選択が外れて「すべて」になった欄
+    struct Widened: Equatable {
+        var places = false
+        var when = false
+    }
+
+    static func widenedNote(_ all: String) -> String {
+        "きっかけを変えたので、前の選択を外しました。いまは「\(all)」が対象です。"
     }
 
     /// きっかけごとの、場所の呼び名と、設定画面での入れ先

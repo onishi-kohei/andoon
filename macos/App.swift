@@ -454,12 +454,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         model.editing = w
         waitEditor(edit.id, tries: 50) { shown in
             guard shown else { return report(false, "編集画面が出ていません") }
+            if let event = edit.event {
+                // 開いてから、画面のメニューで選ぶ。編集中の写しが変わるだけで、保存はしない
+                self.pickEvent(event) { problem in
+                    if let problem { report(false, problem) } else { settled() }
+                }
+            } else {
+                settled()
+            }
+        }
+        func settled() {
             // もし保存や削除が起きていれば、裏側から新しい状態が届く。それを待ってから見比べる
             self.after(3) {
                 guard let open = model.editing else { return report(false, "編集画面が閉じました") }
                 // 選択肢は、いま画面が持っているものを数える（途中で読み直されていれば、ここで分かる）
                 let shown = model.catalog?.events.first { $0.key == open.trigger.event }?.places.count ?? -1
-                report(true, "places=\(shown) chosen=\(open.trigger.places.count) hint=\(model.placeHintShown) steps=\(open.steps.count) "
+                report(true, "places=\(shown) chosen=\(open.trigger.places.count) hint=\(model.placeHintShown) widened=\(model.widenedShown) steps=\(open.steps.count) "
                     + "workflows=\(model.state.workflows.count) unchanged=\(model.state.workflows == before)")
             }
         }
@@ -1054,6 +1064,7 @@ struct FlowEditor: View {
     @Binding var w: Workflow
     var catalog: Catalog
     @State private var words = ""
+    @State private var widened = Narrow.Widened()
 
     private var event: Catalog.EventKind? { catalog.events.first { $0.key == w.trigger.event } }
 
@@ -1117,19 +1128,19 @@ struct FlowEditor: View {
                 Image(systemName: eventSymbol(w.trigger.event))
                 Text("開始のきっかけ").font(.headline)
             }
-            Picker("何が起きたら", selection: $w.trigger.event) {
+            Picker("何が起きたら", selection: eventChoice) {
                 ForEach(catalog.events, id: \.key) { Text($0.label).tag($0.key) }
             }
             if w.trigger.event == "schedule" {
                 TextField("時刻（勤務日のみ）", text: $w.trigger.time, prompt: Text("09:00")).textFieldStyle(.roundedBorder)
             } else {
                 if let places = event?.places, !places.isEmpty {
-                    choices("場所", all: Narrow.allPlaces(w.trigger.event), places, \.places)
+                    choices("場所", all: Narrow.allPlaces(w.trigger.event), places, \.places, \.places)
                 } else if let hint = Narrow.placeHint(w.trigger.event) {
                     placeHint(hint)
                 }
                 if let kinds = event?.when, !kinds.isEmpty {
-                    choices("種類", all: Narrow.allKinds(w.trigger.event), kinds, \.when)
+                    choices("種類", all: Narrow.allKinds(w.trigger.event), kinds, \.when, \.when)
                 }
                 TextField("この言葉を含むときだけ（、区切り。空ならすべて）", text: $words).textFieldStyle(.roundedBorder)
             }
@@ -1137,24 +1148,43 @@ struct FlowEditor: View {
     }
 
     /// 先頭の「すべて」と、個別の選択肢を並べる。「すべて」は、何も選んでいないときに選ばれて見える（定義には値を足さない）。
-    private func choices(_ title: String, all: String, _ items: [Pair], _ path: WritableKeyPath<Trigger, [String]>) -> some View {
+    private func choices(_ title: String, all: String, _ items: [Pair], _ path: WritableKeyPath<Trigger, [String]>,
+                         _ mark: WritableKeyPath<Narrow.Widened, Bool>) -> some View {
         VStack(alignment: .leading) {
             Text(title)
             // 選択肢が多くて1行に収まらないときは、「すべて」だけを上の行に分ける
             ViewThatFits(in: .horizontal) {
                 HStack {
-                    allChoice(all, path)
-                    itemChoices(items, path)
+                    allChoice(all, path, mark)
+                    itemChoices(items, path, mark)
                 }
                 VStack(alignment: .leading) {
-                    allChoice(all, path)
-                    HStack { itemChoices(items, path) }
+                    allChoice(all, path, mark)
+                    HStack { itemChoices(items, path, mark) }
                 }
             }
+            if widened[keyPath: mark] { widenedNote(all) }
         }
     }
 
-    private func allChoice(_ label: String, _ path: WritableKeyPath<Trigger, [String]>) -> some View {
+    /// 対象が黙って広がらないよう、切り替えで「すべて」になったことを、その欄のすぐ下に出す
+    private func widenedNote(_ all: String) -> some View {
+        Label(Narrow.widenedNote(all), systemImage: "exclamationmark.triangle")
+            .font(.callout).fixedSize(horizontal: false, vertical: true)
+            .onAppear { model.widenedShown = true }
+    }
+
+    private var eventChoice: Binding<String> {
+        Binding(get: { w.trigger.event }, set: { key in
+            guard key != w.trigger.event, let kind = catalog.events.first(where: { $0.key == key }) else { return }
+            let next = Narrow.switched(w.trigger, to: kind, widened: widened)
+            w.trigger = next.trigger
+            widened = next.widened
+        })
+    }
+
+    private func allChoice(_ label: String, _ path: WritableKeyPath<Trigger, [String]>,
+                           _ mark: WritableKeyPath<Narrow.Widened, Bool>) -> some View {
         Toggle(label, isOn: Binding(
             get: { Narrow.isAll(w.trigger[keyPath: path]) },
             // 選ばれているときに押しても、外れない（外すには、個別の選択肢を選ぶ）
@@ -1162,10 +1192,12 @@ struct FlowEditor: View {
                 var t = w.trigger
                 t[keyPath: path] = Narrow.pickAll(t[keyPath: path])
                 w.trigger = t
+                widened[keyPath: mark] = false  // 自分で選び直したので、知らせは要らない
             })).toggleStyle(.button)
     }
 
-    private func itemChoices(_ items: [Pair], _ path: WritableKeyPath<Trigger, [String]>) -> some View {
+    private func itemChoices(_ items: [Pair], _ path: WritableKeyPath<Trigger, [String]>,
+                             _ mark: WritableKeyPath<Narrow.Widened, Bool>) -> some View {
         ForEach(items, id: \.key) { item in
             Toggle(item.value, isOn: Binding(
                 get: { w.trigger[keyPath: path].contains(item.key) },
@@ -1173,6 +1205,7 @@ struct FlowEditor: View {
                     var t = w.trigger
                     t[keyPath: path] = Narrow.pick(t[keyPath: path], item.key, on: on)
                     w.trigger = t
+                    widened[keyPath: mark] = false
                 })).toggleStyle(.button)
         }
     }
@@ -1189,6 +1222,7 @@ struct FlowEditor: View {
                     model.page = .settings
                 }
             }
+            if widened.places { widenedNote(Narrow.allPlaces(w.trigger.event)) }
         }
         .onAppear { model.placeHintShown = true }
     }
