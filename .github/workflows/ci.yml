@@ -23,7 +23,7 @@ jobs:
         python: ["3.10", "3.13"]  # 3.9 は Mac のジョブで、利用者と同じ /usr/bin/python3 を使って確かめる
     steps:
       # ここから先は PR のコード（テスト、チェック）を動かすので、取り出しのあとに .git/config へトークンを残さない
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -62,7 +62,7 @@ jobs:
     steps:
       # PR のコード（テスト、ビルド）を動かすので、取り出しのあとに .git/config へトークンを残さない。
       # 画面の push は、下のステップが URL にトークンを付けて行う
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       - name: 利用者の Mac と同じ Python でテスト
@@ -125,7 +125,7 @@ jobs:
       pull-requests: write  # PR の説明を書き換えるため。ほかの書き込みは持たせない
     steps:
       # スクリプトにはトークンを GH_TOKEN で渡すので、.git/config には残さない
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       # 説明の書き換えで起きる pull_request の edited は、上の on: の types に入れていないので、CI はやり直しにならない
@@ -153,7 +153,7 @@ jobs:
       contents: read
       pull-requests: write  # PR のラベルを外すため。ほかの書き込みは持たせない
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       - name: 先頭のコミットを通したレビューがなければ外す
@@ -185,11 +185,11 @@ jobs:
     steps:
       # gh pr merge が手元のブランチを触らないよう、作業フォルダの直下ではなく src/ に取り出す。
       # このジョブの取り出しはトークンを残す（persist-credentials は既定のまま）。ドキュメントの直しを PR のブランチに push するため
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           path: src
       # ドキュメントの直しを PR のブランチに積むため、CI が確かめた PR の先頭のコミットも pr/ に取り出す
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           path: pr
           ref: ${{ github.event.pull_request.head.sha }}
@@ -275,7 +275,7 @@ jobs:
       contents: write  # screens/ のブランチに積んで消すため。main への push でだけ動くので、動くのは main のスクリプト
       pull-requests: read  # マージ済みかどうかを読むため
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       - name: 画像を screens/main の履歴に積んでから、ブランチを消す
