@@ -33,7 +33,7 @@ Claude の「スケジュール」に、1時間ごとの実行として次の文
 > **1. まず、開いている PR を片づける**
 > - 片づけるのは、このリポジトリのブランチから出ていて、作者が onishi-kohei の PR だけ（Dependabot の PR も対象外。`gh api repos/onishi-kohei/andoon/pulls/番号 --jq '.user.login, .head.repo.full_name'` が `onishi-kohei` と `onishi-kohei/andoon`）。フォークの PR と、ほかの人の PR には触れない: 取り込まない、中のコードを動かさない、CI をやり直さない、実行を承認しない、ラベルを変えない、マージを頼むコメントを書かない。
 > - CI が失敗している: ジョブのログを読み、同じブランチで直して push する。
-> - Mac のジョブがランナーを割り当てられずに cancelled になっている（注記に "not acquired by Runner"）: コードの問題ではない。`gh api -X POST repos/onishi-kohei/andoon/actions/runs/<id>/rerun-failed-jobs` でやり直す。
+> - Mac のジョブがランナーを割り当てられずに cancelled になっている（注記に "not acquired by Runner"）: コードの問題ではない。`gh api -X POST repos/onishi-kohei/andoon/actions/runs/<id>/rerun-failed-jobs` でやり直す。やり直しは2回まで。それでも始まらなければ、待たずに状況を報告する。
 > - 同じ PR を3回直しても通らない: 状況を PR にコメントし、元の Issue に `needs-human` を付ける。
 > - CI は成功しているのに自動マージされていない: 本人にマージを頼むコメントを1回だけ書く。
 > - `hold` ラベルの PR は本人の確認待ち。触れない。
