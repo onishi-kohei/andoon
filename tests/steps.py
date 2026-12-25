@@ -262,6 +262,31 @@ def _(w):
     w.slack.fail = True
 
 
+@step(r"設定で、読ませてよいフォルダ((?:「[^」]+」)+)を登録してある")
+def _(w, names):
+    for name in re.findall(r"「([^」]+)」", names):
+        path = os.path.join(w.dir.name, "work", name)
+        os.makedirs(path)
+        w.conf.setdefault("work_folders", {})[name] = path
+
+
+# 画面に出る権限の名前 → 定義に書く値
+ACCESS = {label: key for key, label in wf.ACCESS.items()}
+
+
+@step(r"Slack の投稿で Claude を呼ぶワークフローが有効")
+def _(w):
+    w.flows.append({"name": "Claude を呼ぶ", "trigger": {"event": "slack.message"}, "steps": []})
+
+
+@step(r"Claude への依頼「([^」]+)」を足す（(?:権限「([^」]+)」)?(?:、フォルダ「([^」]+)」)?(?:、モデル「([^」]+)」)?(?:、コネクタ「([^」]+)」)?(?:指定なし)?）")
+def _(w, prompt, access, folder, model, connectors):
+    # シナリオに書いた欄だけを入れ、残りは定義の検査（normalize）に埋めさせる。「指定なし」の初期値も本物を確かめるため
+    given = {"access": access and ACCESS[access], "folder": folder, "model": model, "connectors": connectors}
+    st = dict({"type": "claude", "prompt": prompt}, **{k: v for k, v in given.items() if v})
+    w.flows[-1] = wf.normalize(dict(w.flows[-1], steps=w.flows[-1]["steps"] + [st]), None, strict=False)
+
+
 @step(r"見本データでアプリを起動している")
 def _(w):
     # 起動は最初の「もし」で行う。行う操作を、起動のときに引数で渡すため
@@ -563,10 +588,37 @@ def _(w, text):
     assert any(text in e for e in errors), "出ているエラーは %r でした" % errors
 
 
+def outside(call):
+    """Claude に渡した文章のうち、資料の囲みの外にあるもの全部。囲みは最初の </data> で閉じるとみなす。"""
+    before, rest = call["prompt"].split("<data>", 1)
+    return "\n".join((call["system"].replace("<data>", ""), before, rest.split("</data>", 1)[1]))
+
+
 @step(r"Claude への依頼文に「(.+)」は含まれない")
 def _(w, text):
-    ask = w.engine.calls[0]["prompt"].split("<data>")[0]
-    assert text not in ask, "依頼文に含まれていました"
+    # 資料より前だけでなく、資料の後ろと、役割の説明（system）も見る
+    assert w.engine.calls, "Claude を呼んでいません"
+    for call in w.engine.calls:
+        assert text not in outside(call), "依頼文に含まれていました: %r" % outside(call)
+
+
+@step(r"Claude への依頼文に「(.+)」が含まれる")
+def _(w, text):
+    assert text in outside(w.engine.calls[0]), "依頼文は %r でした" % outside(w.engine.calls[0])
+
+
+@step(r"Claude を呼んだのは (\d+) 回")
+def _(w, n):
+    assert len(w.engine.calls) == int(n), "呼んだのは %d 回でした" % len(w.engine.calls)
+
+
+@step(r"(\d+) 回目に Claude に渡したのは、権限「([^」]+)」、フォルダ(なし|「[^」]+」)、モデル「([^」]+)」、コネクタ(なし|「[^」]+」)")
+def _(w, n, access, folder, model, connectors):
+    assert len(w.engine.calls) >= int(n), "Claude を呼んだのは %d 回でした" % len(w.engine.calls)
+    got = {k: w.engine.calls[int(n) - 1][k] for k in ("access", "folder", "model", "connectors")}
+    want = {"access": ACCESS[access], "folder": None if folder == "なし" else w.conf["work_folders"][folder[1:-1]],
+            "model": model, "connectors": "" if connectors == "なし" else connectors[1:-1]}
+    assert got == want, "渡したのは %r でした" % got
 
 
 @step(r"Claude に渡した資料に「(.+)」が含まれる")

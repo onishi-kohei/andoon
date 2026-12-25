@@ -23,7 +23,8 @@ class FakeEngine:
         self.text, self.needed, self.calls = text, needed, []
 
     def ask(self, kind, system, prompt, schema, access="text", folder=None, model="haiku", connectors=""):
-        self.calls.append({"prompt": prompt, "access": access, "folder": folder, "model": model, "connectors": connectors})
+        self.calls.append({"system": system, "prompt": prompt, "access": access, "folder": folder, "model": model,
+                           "connectors": connectors})
         return {"text": self.text, "needed": self.needed}
 
 
@@ -576,6 +577,21 @@ class EngineTest(Base):
         con = e.command("s", {}, "haiku", 1, "text", "slack,github")
         self.assertEqual(arg(con, "--allowedTools"), "mcp__slack,mcp__github")
         self.assertFalse({"--safe-mode", "--strict-mcp-config"} & set(con))
+
+    def test_ask_starts_claude_with_the_given_permission(self):
+        # 引数の組み立て（command）だけでなく、実際に起動した claude が受け取った引数と作業場所を見る
+        e = self.claude("print(json.dumps({'is_error':False,'structured_output':{'argv':sys.argv[1:],'cwd':os.getcwd()}}))",
+                        daily_usd=100, monthly_usd=100)
+        folder = os.path.join(self.dir.name, "work")
+        os.mkdir(folder)
+        cap = e.c["budget"]
+        for access, given, model, connectors, usd in (("text", None, "haiku", "", cap["call_usd"]), ("read", folder, "sonnet", "", cap["tool_call_usd"]),
+                                                      ("edit", folder, "opus", "slack", cap["tool_call_usd"]),
+                                                      ("text", folder, "haiku", "", cap["call_usd"])):
+            with self.subTest(access=access, folder=given):
+                got = e.ask("claude", "s", "p", {}, access, given, model, connectors)
+                self.assertEqual(got["argv"], e.command("s", {}, model, usd, access, connectors)[1:])
+                self.assertEqual(os.path.realpath(got["cwd"]), os.path.realpath(e.empty if access == "text" else folder))
 
     def test_call_cost_and_budget(self):
         e = self.claude("print(json.dumps({'is_error':False,'total_cost_usd':0.6,'structured_output':{'in':sys.stdin.read(),'cwd':os.listdir('.')}}))",
