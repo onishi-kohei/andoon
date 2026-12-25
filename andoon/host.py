@@ -3,6 +3,7 @@ import copy
 import fcntl
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
@@ -61,6 +62,11 @@ def from_form(f):
     return config.parse(raw)
 
 
+# 保存は、届いた順に1つずつ行う。並べて動かすと、先に読んだほうの古い中身で、あとの変更を消してしまう。
+# 列はファイルごとに分ける。設定の保存は、キーチェーンや Claude Code の確認を待つことがあり、その間もワークフローは変えられる
+LANES = {"config_save": "config", "wf_save": "flows", "wf_delete": "flows", "wf_toggle": "flows"}
+
+
 class Host:
     def __init__(self, out, demo_mode=False):
         self.out, self.demo = out, demo_mode
@@ -76,6 +82,8 @@ class Host:
         else:
             folder = config.data_dir()
             self.store = Store(folder)
+            for text in config.tidy(folder):
+                self.store.log("error", text)  # 動きには差し支えないので、記録だけに残す
             problems += legacy.take_over(folder, self.store)  # 設定を読む前に。引き継いだものを、この起動から使う
             self.c, more = config.read()
             problems += more
@@ -313,10 +321,24 @@ class Host:
             r.update(ok=False, error="処理できませんでした: %s" % type(e).__name__)
         self.say(r)
 
+    def _lane(self, waiting):
+        while True:
+            try:
+                self.reply(waiting.get())
+            except Exception as e:  # 返事を書けなくても、列は止めない。止まると、あとの保存がどれも終わらなくなる
+                self.store.log("error", "保存の返事を画面に渡せませんでした: %s" % type(e).__name__)
+
     def loop(self, inp):
+        lanes = {name: queue.Queue() for name in set(LANES.values())}
+        for waiting in lanes.values():
+            threading.Thread(target=self._lane, args=(waiting,), daemon=True).start()
         for line in inp:  # アプリが終わると入力が閉じ、ここも終わる
             if line.strip():
-                threading.Thread(target=self.reply, args=(json.loads(line),), daemon=True).start()
+                m = json.loads(line)
+                if m.get("op") in LANES:
+                    lanes[LANES[m["op"]]].put(m)
+                else:
+                    threading.Thread(target=self.reply, args=(m,), daemon=True).start()
 
 
 def main(argv):

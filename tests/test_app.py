@@ -793,6 +793,128 @@ class HostTest(unittest.TestCase):
                 self.assertIn("未サインイン", h.do("claude_test", {})["checks"][0]["text"])
             self.assertNotIn("xoxp", open(config.path()).read())
 
+    def lanes(self):
+        """保存先を差し替えたアプリ。Claude Code の確認とリアルタイム受信は、つながない代役にする。"""
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        p = mock.patch.dict(os.environ, {"ANDOON_HOME": d.name})
+        p.start()
+        self.addCleanup(p.stop)
+        h = host.Host(io.StringIO())
+        self.addCleanup(h.store.db.close)
+        h.ready = h.connect = lambda: None
+        return h
+
+    @staticmethod
+    def replies(h, n):
+        end = time.time() + 10
+        while time.time() < end:
+            got = [json.loads(x)["id"] for x in h.out.getvalue().splitlines()]
+            if len(got) >= n:
+                break
+            time.sleep(0.01)
+        return got
+
+    def test_two_settings_saves_do_not_mix(self):
+        h, did = self.lanes(), []
+        real = config.save
+
+        def token(name, value):
+            did.append(value)
+            time.sleep(0.1)  # キーチェーンの読み書きの間に、次の保存が割り込まないこと
+
+        def save(c):
+            did.append(c["about_me"])
+            real(c)
+        h.connect = lambda: did.append("つなぎ直し " + h.app.c["about_me"])
+        form = h.do("config_get", {})["config"]
+        lines = [json.dumps({"id": n, "op": "config_save", "args": {
+            "config": dict(form, about_me="役割%d" % n), "secrets": {"slack": "値%d" % n}}}) for n in (1, 2)]
+        with mock.patch.object(config, "set_secret", token), mock.patch.object(config, "save", save):
+            h.loop(lines)
+            self.assertEqual(self.replies(h, 2), [1, 2])
+        self.assertEqual(did, ["値1", "役割1", "つなぎ直し 役割1", "値2", "役割2", "つなぎ直し 役割2"])
+        self.assertEqual((h.c["about_me"], h.app.c["about_me"], config.load()["about_me"]), ("役割2",) * 3)
+
+    def test_slow_settings_save_does_not_hold_other_commands(self):
+        h, go = self.lanes(), threading.Event()
+        self.addCleanup(go.set)
+        h.ready = lambda: go.wait(10)
+        form = h.do("config_get", {})["config"]
+        h.loop([json.dumps(m) for m in (
+            {"id": 1, "op": "config_save", "args": {"config": form, "secrets": {}}},
+            {"id": 2, "op": "wf_toggle", "args": {"id": wf.SEED[0], "on": False}})])
+        self.assertEqual(self.replies(h, 1), [2])
+        h.reply({"id": 3, "op": "config_get"})
+        go.set()
+        self.assertEqual(self.replies(h, 3), [2, 3, 1])
+
+    def test_saves_go_on_after_a_reply_could_not_be_sent(self):
+        h = self.lanes()
+        real, broken = h.say, [True]
+
+        def say(obj):
+            if broken:
+                broken.clear()
+                raise UnicodeEncodeError("utf-8", "x", 0, 1, "送れない字")
+            real(obj)
+        h.say = say
+        h.loop([json.dumps({"id": n, "op": "wf_toggle", "args": {"id": wf.SEED[n], "on": False}}) for n in (0, 1)])
+        self.assertEqual(self.replies(h, 1), [1])
+        self.assertIn("保存の返事を画面に渡せませんでした: UnicodeEncodeError", [r["text"] for r in h.store.q("SELECT text FROM log")])
+
+    def test_overlapping_writes_never_leave_a_mixed_file(self):
+        self.lanes()
+        p, bad = config.path(), []
+        bodies = [{"a": "短い"}, {"a": "長い" * 5000}]
+
+        def write(body):
+            for _ in range(60):
+                try:
+                    config.write_json(p, body)
+                    with open(p, encoding="utf-8") as f:
+                        if json.load(f) not in bodies:
+                            bad.append("混ざった")
+                except (OSError, ValueError) as e:
+                    bad.append(type(e).__name__)
+        old = os.umask(0)
+        try:
+            threads = [threading.Thread(target=write, args=(b,)) for b in bodies]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            os.umask(old)
+        self.assertEqual(bad, [])
+        self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600)
+        self.assertEqual([x for x in os.listdir(os.path.dirname(p)) if x.endswith(".tmp")], [])
+
+    def test_failed_replace_leaves_no_unfinished_file(self):
+        self.lanes()
+        config.write_json(config.path(), {"a": 1})
+        with mock.patch.object(config.os, "replace", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                config.write_json(config.path(), {"a": 2})
+        with open(config.path(), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"a": 1})
+        self.assertEqual([x for x in os.listdir(config.data_dir()) if x.endswith(".tmp")], [])
+
+    def test_tidy_removes_only_our_unfinished_files(self):
+        self.lanes()
+        d = config.data_dir()
+        ours = ["config.json.tmp", "workflows.json.tmp", "config.json.bak.tmp", "config.json.ab12_xyz.tmp"]
+        others = ["config.json", "config.json.bak", "メモ.tmp", "config.json.mine.tmp", "my-config.json.tmp"]
+        for name in ours + others:
+            with open(os.path.join(d, name), "w") as f:
+                f.write("{}")
+        with mock.patch.object(config.os, "remove", side_effect=OSError(1, "Operation not permitted")):
+            self.assertEqual(len(config.tidy(d)), len(ours))
+        self.assertEqual(config.tidy(d), [])
+        left = os.listdir(d)
+        self.assertEqual([x for x in ours if x in left], [])
+        self.assertEqual([x for x in others if x not in left], [])
+
     def test_bad_token_rejected(self):
         for name, v in (("slack", "xapp-1234567890"), ("slack", 'xoxp-1234567890"; delete'), ("github", "github_pat_1234567890"), ("other", "xoxp-1234567890")):
             with self.assertRaises(config.ConfigError):
