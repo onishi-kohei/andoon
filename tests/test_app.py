@@ -656,6 +656,17 @@ class EngineTest(Base):
         self.assertEqual(arg(con, "--allowedTools"), "mcp__slack,mcp__github")
         self.assertFalse({"--safe-mode", "--strict-mcp-config"} & set(con))
 
+    def test_error_text_is_masked_before_it_is_cut(self):
+        """Claude Code の失敗の文は、実行と記録に残る。切れ目に秘匿情報があっても、切れ端を残さない。"""
+        for body in ("sys.stderr.write(T); sys.exit(1)", "print(json.dumps({'is_error': True, 'result': T}))"):
+            for secret in ("tanaka@example.com", "xoxb-1234567890-abcdef"):
+                for inside in (4, 9, len(secret)):
+                    text = "あ" * (199 - inside) + " " + secret + " うしろ"
+                    with self.assertRaises(engine.EngineError) as e:
+                        self.claude("T = %r\n%s" % (text, body), daily_usd=100.0).ask("k", "s", "p", {})
+                    self.assertIn("ああああ", str(e.exception))
+                    self.assertNotIn(secret[:4], str(e.exception))
+
     def test_ask_starts_claude_with_the_given_permission(self):
         # 引数の組み立て（command）だけでなく、実際に起動した claude が受け取った引数と作業場所を見る
         e = self.claude("print(json.dumps({'is_error':False,'structured_output':{'argv':sys.argv[1:],'cwd':os.getcwd()}}))",
