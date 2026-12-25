@@ -229,7 +229,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         // 本物のワークフローを消したり足したりしないよう、待ち直しのたびにここでも確かめる
         guard model.demo else { return report(Self.demoOnly) }
         guard ["editor-cancel", "editor-save", "editor-delete", "editor-multiline",
-               "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep",
+               "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep", "editor-words-return", "editor-words-typing",
                "secret-toggle", "secret-timeout", "secret-leave",
                "settings-load-failure", "settings-load-retry"].contains(name) else {
             return report("その名前の自己テストはありません")
@@ -248,6 +248,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         case "editor-kinds-all", "editor-kinds-one":
             var w = catalog.blank
             w.name = "種類の選び方"
+            model.editing = w
+        case "editor-words-return", "editor-words-typing":
+            var w = catalog.blank
+            w.name = "含む言葉"
             model.editing = w
         case "editor-kinds-keep":  // 種類を2つ選んである見本
             guard let kept = model.state.workflows.first(where: { $0.id == "t-slack-mention" }) else {
@@ -271,6 +275,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             switch name {
             case "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep":
                 return self.kindsTest(name, open, report)
+            case "editor-words-return":
+                return self.wordsReturnTest(report)
+            case "editor-words-typing":
+                return self.wordsTypingTest(report)
             case "editor-save":
                 model.saveFlow(open, thenTest: false)
             case "editor-multiline":
@@ -329,6 +337,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 report(saved.trigger.when == open.trigger.when ? nil : "保存された種類が、画面で選んだ種類と違います")
             }
         }
+    }
+
+    /// 「この言葉を含むときだけ」に入れて、保存する前に別の画面へ移って戻り、戻ったときの入力と、保存された言葉を標準エラーに書く。
+    private func wordsReturnTest(_ report: @escaping @MainActor (String?) -> Void) {
+        let model = Model.shared
+        guard let field = wordsField() else { return report("「この言葉を含むときだけ」の欄が見つかりません") }
+        enter("障害、本番", into: field) { problem in
+            if let problem { return report(problem) }
+            model.page = .notices  // 左の一覧で選んだときと同じ
+            self.after(1.5) {
+                guard self.wordsField() == nil else { return report("別の画面へ移っていません") }
+                model.page = .flows
+                self.after(1.5) {
+                    guard model.demo else { return report(Self.demoOnly) }
+                    guard let open = model.editing, let back = self.wordsField() else { return report("編集画面に戻っていません") }
+                    _ = fputs("words-back: \(back.stringValue)\n", stderr)
+                    model.saveFlow(open, thenTest: false)
+                    self.after(3) {
+                        guard model.editing == nil else { return report("編集画面が閉じていません") }
+                        guard let saved = model.state.workflows.first(where: { $0.name == open.name }) else {
+                            return report("保存されたワークフローが見つかりません")
+                        }
+                        _ = fputs("saved-words: \(saved.trigger.contains.joined(separator: "|"))\n", stderr)
+                        report(nil)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 区切り文字と空白を含む言葉を1文字ずつ入れ、先頭にも書き足して、欄の文字とカーソルの位置を標準エラーに書く。
+    private func wordsTypingTest(_ report: @escaping @MainActor (String?) -> Void) {
+        guard let field = wordsField() else { return report("「この言葉を含むときだけ」の欄が見つかりません") }
+        enter("障害、 本番 ,至急", into: field) { problem in
+            if let problem { return report(problem) }
+            field.currentEditor()?.selectedRange = NSRange(location: 0, length: 0)
+            self.enter("緊急、", into: field) { problem in
+                if let problem { return report(problem) }
+                guard let editor = field.currentEditor() else { return report("欄が入力中ではありません") }
+                _ = fputs("words-typed: \(editor.selectedRange.location)|\(editor.string)\n", stderr)
+                report(nil)
+            }
+        }
+    }
+
+    /// キーボードで打つのと同じ道（欄の入力中のエディタ）で、1文字ずつ入れる。1文字ごとに、画面の描き直しを待つ。
+    private func enter(_ text: String, into field: NSTextField, done: @escaping @MainActor (String?) -> Void) {
+        if field.currentEditor() == nil { field.window?.makeFirstResponder(field) }
+        guard let editor = field.currentEditor() as? NSTextView else { return done("欄に入力できません") }
+        guard let c = text.first else { return done(nil) }
+        editor.insertText(String(c), replacementRange: editor.selectedRange())
+        after(0.2) { self.enter(String(text.dropFirst()), into: field, done: done) }
+    }
+
+    /// 編集画面に出ている「この言葉を含むときだけ」の欄。
+    private func wordsField() -> NSTextField? {
+        func find(_ view: NSView) -> NSTextField? {
+            if let f = view as? NSTextField,
+               (f.placeholderString ?? f.placeholderAttributedString?.string) == FlowEditor.wordsLabel { return f }
+            for sub in view.subviews { if let f = find(sub) { return f } }
+            return nil
+        }
+        for window in NSApplication.shared.windows where window.isVisible {
+            if let content = window.contentView, let f = find(content) { return f }
+        }
+        return nil
     }
 
     /// 設定画面の目のボタンの自己テスト。見本データ（作りものの値）でだけ動かす。本物のキーチェーンの値を画面に出さないため。
@@ -1054,6 +1128,8 @@ struct FlowEditor: View {
     @Binding var w: Workflow
     var catalog: Catalog
     @State private var words = ""
+    /// 自動チェックが、画面からこの欄を探すのにも使う
+    static let wordsLabel = "この言葉を含むときだけ（、区切り。空ならすべて）"
 
     private var event: Catalog.EventKind? { catalog.events.first { $0.key == w.trigger.event } }
 
@@ -1092,7 +1168,7 @@ struct FlowEditor: View {
             }
             .padding(14)
         }
-        .onAppear { words = w.trigger.contains.joined(separator: "、") }
+        .onAppear { words = Narrow.text(of: w.trigger.contains) }
     }
 
     private var arrow: some View {
@@ -1100,14 +1176,18 @@ struct FlowEditor: View {
             .frame(maxWidth: .infinity, alignment: .center).accessibilityLabel("次に")
     }
 
-    private var typedWords: [String] {
-        words.components(separatedBy: CharacterSet(charactersIn: ",、\n"))
-            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    /// 「この言葉を含むときだけ」の欄。別の画面へ移ると編集画面は作り直され、words は捨てられるので、入れるたびに下書きへ写す。
+    /// 欄に見せるのは、入れたままの文字（words）。区切り直した下書きから作り直すと、入力の途中の区切りや空白が消えるため
+    private var typedWords: Binding<String> {
+        Binding(get: { words }, set: {
+            words = $0
+            w.trigger.contains = Narrow.words(in: $0)
+        })
     }
 
     private func save(test: Bool) {
         var out = w
-        out.trigger.contains = typedWords
+        out.trigger.contains = Narrow.words(in: words)
         model.saveFlow(out, thenTest: test)
     }
 
@@ -1131,7 +1211,7 @@ struct FlowEditor: View {
                 if let kinds = event?.when, !kinds.isEmpty {
                     choices("種類", all: Narrow.allKinds(w.trigger.event), kinds, \.when)
                 }
-                TextField("この言葉を含むときだけ（、区切り。空ならすべて）", text: $words).textFieldStyle(.roundedBorder)
+                TextField(Self.wordsLabel, text: typedWords).textFieldStyle(.roundedBorder)
             }
         }
     }
@@ -1183,11 +1263,7 @@ struct FlowEditor: View {
             Text("場所")
             HStack {
                 Text(hint).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Button("設定を開く") {
-                    // 編集中の内容は残したまま移る。入力中の「含む言葉」は、戻ったときに消えないよう写しておく
-                    w.trigger.contains = typedWords
-                    model.page = .settings
-                }
+                Button("設定を開く") { model.page = .settings }  // 編集中の内容は残したまま移る
             }
         }
         .onAppear { model.placeHintShown = true }

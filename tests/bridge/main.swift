@@ -16,6 +16,11 @@ guard Narrow.isAll([]), !Narrow.isAll(["mention"]), Narrow.pickAll(["mention", "
       Narrow.pick(["mention"], "mention", on: true) == ["mention"],
       Narrow.isAll(Narrow.pick(["mention"], "mention", on: false))
 else { print("NG: 「すべて」と個別の選択の切り替えが違います"); exit(3) }
+// 「この言葉を含むときだけ」の区切り方。、と , と改行で区切り、言葉の前後の空白と空の言葉は捨て、言葉の中の空白は残す
+guard Narrow.words(in: "障害、 本番 ,至急\n復旧 済み") == ["障害", "本番", "至急", "復旧 済み"],
+      Narrow.words(in: "") == [], Narrow.words(in: " 、,\n　") == [], Narrow.words(in: "障害、") == ["障害"],
+      Narrow.words(in: Narrow.text(of: ["障害", "復旧 済み"])) == ["障害", "復旧 済み"], Narrow.text(of: []) == ""
+else { print("NG: 「この言葉を含むときだけ」の区切り方が違います"); exit(3) }
 // 種類を持つきっかけと、場所を持つきっかけには、それぞれの言葉がある。時刻のきっかけには、場所の案内を出さない
 guard Narrow.allKinds("slack.message") == "すべての投稿", Narrow.allPlaces("slack.message") == "設定したすべてのチャンネル",
       Narrow.placeHint("slack.message")?.contains("「受け取るチャンネル」") == true,
@@ -28,7 +33,7 @@ print("launch-edit ok")
 func refusal(_ args: [String]) -> [String]? { if case .refused(let lines)? = LaunchCheck.read(args) { return lines }; return nil }
 // 最後の1つは、まだない名前。断るかどうかは名前によらないので、あとから足した自己テストも同じ入口で止まる
 let tests = ["editor-cancel", "editor-save", "editor-delete", "editor-multiline",
-             "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep",
+             "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep", "editor-words-return", "editor-words-typing",
              "secret-toggle", "secret-timeout", "secret-leave",
              "settings-load-failure", "settings-load-retry", "not-yet-added"]
 guard tests.allSatisfy({ LaunchCheck.read(["Andoon", "--demo", "--selftest", $0]) == .selfTest($0) }),
