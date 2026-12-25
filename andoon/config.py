@@ -189,7 +189,7 @@ def parse(raw, skipped=None):
     if not all(x is not None and 0 <= x <= 6 for x in days):
         if skipped is None:
             raise ConfigError(BAD_DAYS)
-        # 初期値（月〜金）には戻さない。書いていない曜日にまで動き出すため。読めない曜日には、もともと動いていない
+        # 初期値（月〜金）には戻さない。書いていない曜日にまで動き出すため
         skipped.append("workdays（%s。読めた曜日だけを使います）" % BAD_DAYS)
         days = [x for x in days if x is not None and 0 <= x <= 6]
     c["workdays"] = days
@@ -235,6 +235,20 @@ def load():
     return parse(raw)
 
 
+# 保存日数を読めなかった、という印。「_」で始まるので、ファイルにも画面の設定にも入らず、保存した設定には付かない
+KEEP = "_retention_unread"
+
+
+def _unreadable(raw, key):
+    if key not in raw:
+        return False
+    try:
+        parse({key: raw[key]})
+    except ConfigError:
+        return True
+    return False
+
+
 def read():
     """起動のときの読み方。（設定, 利用者に見せる問題）を返す。
 
@@ -246,14 +260,20 @@ def read():
     skipped = []
     try:
         raw = _raw()
+        unread = _unreadable(raw, "retention_days")
     except ValueError as e:
-        raw = {}
+        raw, unread = {}, True
         skipped.append("全体（書式が正しくありません: %s）" % e)
     c = parse(raw, skipped)
     if not skipped:
         return c, []
-    return c, ["config.json に読めないところがありました: %s。そこだけ%sで動かしています。"
-               "%s" % ("、".join(skipped), "初期値（曜日は読めた分）" if any(BAD_DAYS in x for x in skipped) else "初期値", kept(path()))]
+    text = "config.json に読めないところがありました: %s。そこだけ%sで動かしています。%s" % (
+        "、".join(skipped), "初期値（曜日は読めた分）" if any(BAD_DAYS in x for x in skipped) else "初期値", kept(path()))
+    if unread:
+        # 本人がもっと長い日数を書いていたかもしれない。消した記録は戻せないので、日数を決めて保存するまで消さない
+        c[KEEP] = True
+        text += "。本文を消すまでの日数が分からないので、古い記録は消していません。設定で日数を確かめて保存すると、また消し始めます"
+    return c, [text]
 
 
 def backup(p):

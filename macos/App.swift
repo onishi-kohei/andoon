@@ -59,6 +59,12 @@ final class Model: ObservableObject {
     /// 設定画面にいま出ているものと、「保存」が押せるか。自動チェックが確かめるのに使う
     var settingsShown: SettingsShown?
     var settingsSavable = false
+    /// 設定画面に「古い記録を消すのを止めています」が出ているか。自動チェックが確かめるのに使う
+    var unreadShown = false
+    /// 自動チェック用。見本データのときだけ、保存日数を読めなかったことにする
+    var pretendUnread = false
+    /// 自動チェックが、設定画面のボタンと同じ処理を頼む口。見本データのときだけ効く
+    @Published var settingsPress: SettingsPress?
     var openMain: (() -> Void)?
     private var backend: Backend?
 
@@ -234,10 +240,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep", "editor-words-return", "editor-words-typing",
                "editor-switch-service", "editor-switch-jira",
                "secret-toggle", "secret-timeout", "secret-leave",
-               "settings-load-failure", "settings-load-retry"].contains(name) else {
+               "settings-load-failure", "settings-load-retry",
+               "settings-retention-ask", "settings-retention-save"].contains(name) else {
             return report("その名前の自己テストはありません")
         }
         if name.hasPrefix("secret-") { return secretTest(name, report: report) }
+        if name.hasPrefix("settings-retention-") { return retentionTest(name, report: report) }
         if name.hasPrefix("settings-") { return settingsTest(name, report: report) }
         // 見本データ（選択肢とワークフロー）が届き、ウィンドウが出るまで待つ
         guard let catalog = model.catalog, let saved = model.state.workflows.first, mainWindows > 0 else {
@@ -491,6 +499,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                         self.waitSecret(nil, tries: 300) { hidden in  // 最長 60 秒
                             _ = fputs("secret-hidden-after: \(Int(Date().timeIntervalSince(start).rounded()))\n", stderr)
                             report(hidden ? nil : "時間がたっても隠れません")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 保存日数を読めていないときの「保存」の自己テスト。見本では読めない設定を作れないので、読めなかったという印だけを画面に立てる。
+    /// 見本の裏側は保存を必ず断るので、断りの文が出たかどうかで、保存が送られたかを見分ける。
+    ///   settings-retention-ask: 確かめる画面を出したまま終える（この画面を CI が撮る） ／ settings-retention-save: 「やめる」を押し、もう一度「保存」から進む
+    private func retentionTest(_ name: String, report: @escaping @MainActor (String?) -> Void) {
+        let model = Model.shared
+        func wait(_ what: String, tries: Int = 100, _ met: @escaping @MainActor () -> Bool, _ next: @escaping @MainActor () -> Void) {
+            guard model.demo else { return report(Self.demoOnly) }
+            if met() { return next() }
+            if tries == 0 { return report("\(what)が、時間内に確かめられませんでした") }
+            after(0.2) { wait(what, tries: tries - 1, met, next) }
+        }
+        // 確かめる画面は、ウィンドウに付くシートとして出る。状態だけでなく、実際に出ているかを見る
+        func sheet() -> Bool { NSApplication.shared.windows.contains { $0.attachedSheet != nil } }
+        func ready() -> Bool { model.settingsShown == .ready && model.settingsSavable && mainWindows > 0 }
+        func note(_ line: String) { _ = fputs("retention: \(line)\n", stderr) }
+        model.page = .settings
+        wait("設定が出ること", ready) {
+            model.pretendUnread = true
+            model.reread += 1
+            wait("保存日数を読めなかったと出ること", { ready() && model.unreadShown }) {
+                note("notice")
+                model.settingsPress = SettingsPress(button: .save)
+                wait("確かめる画面が出ること", { sheet() || model.message != nil }) {
+                    guard model.message == nil else { return report("確かめる前に、保存が送られました") }
+                    note("asked")
+                    self.after(2) {
+                        guard sheet(), model.message == nil else { return report("確かめる前に、保存が送られたか、画面が閉じました") }
+                        guard name == "settings-retention-save" else { return report(nil) }
+                        model.settingsPress = SettingsPress(button: .cancel)
+                        wait("確かめる画面が閉じること", { !sheet() }) {
+                            self.after(2) {
+                                guard model.message == nil else { return report("「やめる」のあとに、保存が送られました") }
+                                note("cancelled")
+                                model.settingsPress = SettingsPress(button: .save)
+                                wait("確かめる画面がもう一度出ること", { sheet() }) {
+                                    model.settingsPress = SettingsPress(button: .confirm)
+                                    wait("保存が送られること", { model.message?.contains("見本モード") == true }) {
+                                        note("sent")
+                                        report(nil)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1473,6 +1530,12 @@ struct EyePress: Equatable {
 
 enum SettingsShown: String { case loading, failed, ready }
 
+struct SettingsPress: Equatable {
+    enum Button { case save, confirm, cancel }
+    var button: Button
+    var id = UUID()
+}
+
 @MainActor
 struct SettingsPage: View {
     @EnvironmentObject var model: Model
@@ -1489,6 +1552,8 @@ struct SettingsPage: View {
     @State private var repos = ""
     @State private var checks: [Check] = []
     @State private var working = false
+    /// 保存日数を読めていないときに、消える記録の日数を確かめる画面を出しているか
+    @State private var asking = false
     @State private var login = SMAppService.mainApp.status == .enabled
 
     var body: some View {
@@ -1532,6 +1597,28 @@ struct SettingsPage: View {
         .onChange(of: model.cover) { _ in hide() }
         // 自動チェック用。見本データ（作りものの値）のときだけ受け付ける
         .onChange(of: model.eye) { press in if let press, model.demo { toggle(press.name) } }
+        .onChange(of: model.settingsPress) { press in
+            guard let press, model.demo else { return }
+            switch press.button {
+            case .save: save()
+            case .confirm: confirm()
+            case .cancel: asking = false
+            }
+        }
+        .alert("\(days)日より古い記録を消してよいですか", isPresented: $asking) {
+            Button("保存して、\(days)日より古い記録を消す", role: .destructive) { confirm() }
+            Button("やめる", role: .cancel) {}
+        } message: {
+            Text("設定ファイルの保存日数を読めなかったので、いまは古い記録を消していません。保存すると、\(days)日より古い記録（出来事の本文、知らせ、確認待ちを含む実行の記録）が消え、元に戻せません。残したいときは「やめる」を押し、「動く時間」の「本文を\(days)日で消す」で日数を変えてください。")
+        }
+    }
+
+    private var days: Int { loaded.config?.retentionDays ?? 0 }
+
+    /// 確かめる画面の「保存して…消す」。画面に出ていた日数を、確かめた日数として渡す
+    private func confirm() {
+        asking = false
+        save(told: days)
     }
 
     /// 下のボタン（保存、接続の確認）を押せるか。設定を読めていない間は押せない
@@ -1557,6 +1644,14 @@ struct SettingsPage: View {
                             .foregroundStyle(x.ok ? Color.primary : Color.red)
                     }
                 }
+            }
+            if loaded.retentionUnread {
+                Section("古い記録を消すのを止めています") {
+                    Label("設定ファイルの保存日数を読めませんでした", systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                    Text("書いてあった日数が分からないので、いまは古い記録を消していません。設定を保存すると、\(c.wrappedValue.retentionDays)日より古い記録が消え、元に戻せません。日数は「動く時間」の「本文を\(c.wrappedValue.retentionDays)日で消す」で変えられます。")
+                }
+                .onAppear { model.unreadShown = true }
+                .onDisappear { model.unreadShown = false }
             }
             slackSection(c)
             githubSection(c)
@@ -1715,11 +1810,14 @@ struct SettingsPage: View {
 
     private func load() {
         checks = []
+        asking = false
         saved = [:]
         secrets = [:]
         hide()
         let mine = loaded.begin()
         model.send("config_get", NoArgs()) { r in
+            var r = r
+            if model.demo, model.pretendUnread { r.retentionUnread = true }
             guard loaded.finish(mine, r), let c = loaded.config else {
                 if loaded.error != nil { model.message = nil }  // 同じ理由を、画面の中に出している
                 return
@@ -1731,13 +1829,14 @@ struct SettingsPage: View {
         }
     }
 
-    private func save() {
+    private func save(told: Int? = nil) {
         guard var c = loaded.config else { return }
+        // 赤を見るため、まだ確かめずに送る。次のコミットで直す
         c.atlassian.jiraProjects = split(projects)
         c.atlassian.confluenceSpaces = split(spaces)
         c.github.repos = split(repos)
         working = true
-        model.send("config_save", SaveArgs(config: c, secrets: secrets, demo: loaded.demo)) { r in
+        model.send("config_save", SaveArgs(config: c, secrets: secrets, demo: loaded.demo, retentionOk: told)) { r in
             working = false
             if r.ok {
                 load()
