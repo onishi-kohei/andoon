@@ -131,6 +131,11 @@ final class Model: ObservableObject {
         }
     }
 
+    /// 一覧の「実行」。入れられる字数は選択肢（catalog）と一緒に届くので、届くまでは開かない
+    func openStart(_ id: String) {
+        if let max = catalog?.startMax { starting = ManualStart(id: id, max: max) }
+    }
+
     /// 一覧の「始める」。始められたら実行の記録へ移り、断られたら文章を残す（理由は message に出る）
     func pressStart() {
         guard let args = starting?.press() else { return }
@@ -249,7 +254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         guard model.demo else { return report(Self.demoOnly) }
         guard ["editor-cancel", "editor-save", "editor-delete", "editor-multiline",
                "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep", "editor-words-return", "editor-words-typing",
-               "editor-switch-service", "editor-switch-jira", "manual-start", "manual-start-open",
+               "editor-switch-service", "editor-switch-jira", "manual-start", "manual-start-open", "manual-start-over",
                "secret-toggle", "secret-timeout", "secret-leave",
                "settings-load-failure", "settings-load-retry"].contains(name) else {
             return report("その名前の自己テストはありません")
@@ -277,7 +282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             }
             w.trigger.places = [place.key]
             model.editing = w
-        case "manual-start", "manual-start-open":
+        case "manual-start", "manual-start-open", "manual-start-over":
             var w = catalog.blank
             w.name = "自分で頼む"
             model.editing = w
@@ -309,8 +314,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 return self.kindsTest(name, open, report)
             case "editor-switch-service", "editor-switch-jira":
                 return self.switchTest(name == "editor-switch-jira" ? "jira.due" : "github.notification", report)
-            case "manual-start", "manual-start-open":
-                return self.manualTest(press: name == "manual-start", report)
+            case "manual-start", "manual-start-open", "manual-start-over":
+                return self.manualTest(name, report)
             case "editor-words-return":
                 return self.wordsReturnTest(report)
             case "editor-words-typing":
@@ -398,8 +403,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     /// きっかけを「自分で始める」にして保存し、一覧の「実行」を開いて、欄に実際に文章を入れる。
-    /// press なら「始める」を続けて2回押し、動いた回数と知らせを標準エラーに書く。押さなければ、開いたまま終える（この画面を CI が撮る）。
-    private func manualTest(press: Bool, _ report: @escaping @MainActor (String?) -> Void) {
+    ///   manual-start: 「始める」を続けて2回押し、動いた回数と知らせを標準エラーに書く ／ manual-start-open: 押さずに開いたまま終える（CI が撮る）
+    ///   manual-start-over: 上限より12字多く入れて押し、動いた回数と欄の下の字数を書いて、開いたまま終える（CI が撮る）
+    private func manualTest(_ name: String, _ report: @escaping @MainActor (String?) -> Void) {
         let model = Model.shared
         pickEvent("manual") { problem in
             if let problem { return report(problem) }
@@ -411,17 +417,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 guard let saved = model.state.workflows.first(where: { $0.name == open.name }) else {
                     return report("保存されたワークフローが見つかりません")
                 }
-                model.starting = ManualStart(id: saved.id)
+                model.openStart(saved.id)
                 self.after(1.5) {
                     guard model.demo else { return report(Self.demoOnly) }
                     guard let area = self.textArea() else { return report("始めるときの文章の欄が見つかりません") }
                     area.window?.makeFirstResponder(area)
-                    area.insertText("来週の会議の案内を作る", replacementRange: area.selectedRange())
+                    let over = name == "manual-start-over"
+                    let text = over ? String(repeating: "あ", count: (model.starting?.max ?? 0) + 12) : "来週の会議の案内を作る"
+                    area.insertText(text, replacementRange: area.selectedRange())
                     if let box = area.enclosingScrollView {
                         // 一覧のいちばん下にあるので、撮った画像に入るよう、上のボタンと下の流れ図ごと見える所まで送る
                         box.scrollToVisible(box.bounds.insetBy(dx: 0, dy: -160))
                     }
-                    guard press else { return self.after(1) { report(model.starting?.ready == true ? nil : "入れた文章が届いていません") } }
+                    if over {
+                        return self.after(1) {
+                            guard model.demo else { return report(Self.demoOnly) }
+                            guard let start = model.starting, start.text == text else { return report("入れた文章が届いていません") }
+                            model.pressStart()
+                            self.after(3) {
+                                _ = fputs("manual-runs: \(model.state.runs.filter { $0.wfName == open.name }.count)\n", stderr)
+                                _ = fputs("manual-count: \(start.countNote)\n", stderr)
+                                report(model.starting == start ? nil : "上限を超えているのに、「始める」が効きました")
+                            }
+                        }
+                    }
+                    guard name == "manual-start" else { return self.after(1) { report(model.starting?.ready == true ? nil : "入れた文章が届いていません") } }
                     self.after(1) {
                         guard model.demo else { return report(Self.demoOnly) }
                         model.pressStart()
@@ -1227,13 +1247,16 @@ struct FlowsPage: View {
 
     private var startPanel: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("始めるときの文章（1,500字まで。文面の {{body}} に入ります）")
+            Text("始めるときの文章（文面の {{body}} に入ります）")
             MessageArea(label: "始めるときの文章", text: Binding(
                 get: { model.starting?.text ?? "" }, set: { model.starting?.text = $0 }))
             HStack {
                 Button("始める") { model.pressStart() }.buttonStyle(.borderedProminent)
                     .disabled(model.starting?.ready != true)
                 Button("やめる") { model.starting = nil }.disabled(model.starting?.sending == true)
+                if let start = model.starting {
+                    Text(start.countNote).monospacedDigit().foregroundStyle(start.over > 0 ? Color.red : Color.secondary)
+                }
             }
         }
     }
@@ -1255,8 +1278,8 @@ struct FlowsPage: View {
                         if !w.enabled { Text("停止中").foregroundStyle(.secondary) }
                         Spacer()
                         if w.trigger.event == "manual" {
-                            Button("実行") { model.starting = ManualStart(id: w.id) }
-                                .disabled(!w.enabled || startOpen)  // 書きかけの文章を、別の「実行」で消さない
+                            Button("実行") { model.openStart(w.id) }
+                                .disabled(!w.enabled || startOpen || model.catalog == nil)  // 書きかけの文章を、別の「実行」で消さない
                         }
                         Button("試す") {
                             model.send("wf_test", FlowIdArgs(id: w.id, on: nil))

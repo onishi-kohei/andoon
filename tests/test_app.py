@@ -4,6 +4,7 @@ import io
 import json
 import os
 import socket
+import sqlite3
 import stat
 import tempfile
 import threading
@@ -126,6 +127,39 @@ class WorkflowRunTest(Base):
         self.drain(a)
         n = a.state()["notices"][0]
         self.assertEqual((n["title"], n["text"][:10], n["url"], n["place"]), ("1行目", "1行目\n\n  2行目", "", ""))
+
+    def test_started_by_hand_can_be_pressed_again_wherever_saving_failed(self):
+        class Breaks:
+            """n 回目に文を実行する所で、空きがなくなった保存先。"""
+            def __init__(self, db, n):
+                self.db, self.left = db, n
+
+            def __getattr__(self, name):
+                return getattr(self.db, name)
+
+            def execute(self, sql, *a):
+                if sql.startswith(("SELECT", "ROLLBACK")):
+                    return self.db.execute(sql, *a)
+                self.left -= 1
+                if self.left == 0:
+                    raise sqlite3.OperationalError("database or disk is full")
+                return self.db.execute(sql, *a)
+        w = flow([step("slack_post", channel="C1", text="{{body}}", confirm=False)], event="manual", max_per_hour=100)
+        a, real, failed = self.app([w]), self.store.db, 0
+        for n in range(1, 20):
+            self.store.db = Breaks(real, n)
+            try:
+                a.begin(w, "文章%d" % n, "k%d" % n)
+            except sqlite3.OperationalError:
+                failed += 1
+                self.store.db = real
+                self.assertEqual(self.store.q("SELECT id FROM items WHERE uid=?", "manual:k%d" % n), [], n)
+                a.begin(w, "文章%d" % n, "k%d" % n)
+            self.store.db = real
+            a.begin(w, "文章%d" % n, "k%d" % n)  # 成功したあとの押し直しは、何度でも動かない
+            self.drain(a)
+            self.assertEqual([t for _c, t in self.slack.sent], ["文章%d" % (m + 1) for m in range(n)])
+        self.assertGreaterEqual(failed, 4)  # 始まり、出来事、実行待ち、終わりのどこで失敗しても
 
     def test_started_by_hand_does_not_make_the_app_poll_outside_work_hours(self):
         a = self.app([flow([step("notify", title="x")], event="manual", always=True)], work_hours=["00:00", "00:01"], workdays=[])
@@ -373,6 +407,10 @@ class DefinitionTest(unittest.TestCase):
         self.bad([step("notify", title="{{secret}}")])
         self.bad([step("reply", text="x")], event="schedule")
         self.bad([step("reply", text="x")], event="confluence.mention")
+        for v in set(wf.VARS) - {"title", "body", "claude", "date"}:  # どの欄に入れても断る
+            for st in (step("claude", prompt="{{%s}} を直す" % v), step("notify", title="{{%s}}" % v), step("notify", title="x", text="{{%s}}" % v),
+                       step("slack_post", channel="C1", text="{{%s}}" % v)):
+                self.bad([st], event="manual")
         self.bad([step("jira_transition", status="完了")])
         self.bad([step("slack_post", channel="C9", text="x")])
         self.bad([step("claude", prompt="p", access="edit", folder="other")])
@@ -979,12 +1017,14 @@ class HostTest(unittest.TestCase):
             ran.setdefault(op, []).append(threading.current_thread())
             return real(op, args)
         h.do = do
+        h.app.flows = h.app.flows + [flow([step("notify", title="x")], event="manual", wid="m")]
         new = dict(wf.TEMPLATES[0], id="")
         ops = [("wf_toggle", {"id": wf.SEED[0], "on": False}), ("wf_save", {"workflow": new}), ("wf_delete", {"id": wf.SEED[1]}),
+               ("wf_start", {"id": "m", "text": "x", "key": "k"}),
                ("config_save", {"config": real("config_get", {})["config"], "secrets": {}}), ("config_get", {})]
         h.loop([json.dumps({"id": n, "op": op, "args": args}) for n, (op, args) in enumerate(ops * 2)])
         self.assertEqual(len(self.replies(h, len(ops) * 2)), len(ops) * 2)
-        flows = {t for op in ("wf_toggle", "wf_save", "wf_delete") for t in ran[op]}
+        flows = {t for op in ("wf_toggle", "wf_save", "wf_delete", "wf_start") for t in ran[op]}
         self.assertEqual((len(flows), len(set(ran["config_save"])), len(set(ran["config_get"]))), (1, 1, 2))
         self.assertEqual(flows & set(ran["config_save"]), set())
 

@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -418,6 +419,11 @@ def _(w):
     w.mac_selftest("manual-start")
 
 
+@step(r"自分で始めるワークフローを編集画面で作り、一覧の「実行」に上限より 12 字多い文章を入れて、「始める」を押す")
+def _(w):
+    w.mac_selftest("manual-start-over")
+
+
 @step(r"ワークフローを新しく作り、「この言葉を含むときだけ」に入力し、別の画面へ移って戻ってから、「保存」を押す")
 def _(w):
     w.mac_selftest("editor-words-return")
@@ -492,6 +498,29 @@ def _(w, text):
 def _(w, text):
     begin(w, text, "key-same")
     begin(w, text, "key-same")
+
+
+@step(r"「([^」]+)」と入れて「始める」を押すが、保存先の空きがなくて途中で失敗する")
+def _(w, text):
+    insert = w.app.store.insert
+
+    def full(sql, *a):
+        if "INTO runs" in sql:  # 出来事は書けて、実行待ちに入れる所で空きがなくなる
+            raise sqlite3.OperationalError("database or disk is full")
+        return insert(sql, *a)
+    with mock.patch.object(w.app.store, "insert", full):
+        try:
+            begin(w, text, "key-same")
+        except sqlite3.OperationalError:
+            w.typed = text
+            return
+    raise AssertionError("始める途中で失敗しませんでした")
+
+
+@step(r"空きを作ってから、同じ画面で「始める」を続けて2回押す")
+def _(w):
+    begin(w, w.typed, "key-same")
+    begin(w, w.typed, "key-same")
 
 
 @step(r"空白だけを入れて、そのワークフローを始める")
@@ -815,6 +844,12 @@ def _(w):
 def _(w, n, text):
     got = mac_line(w, "manual-runs"), mac_line(w, "manual-notices")
     assert got == (n, text), "動いた回数と知らせの本文は %r でした" % (got,)
+
+
+@step(r"そのワークフローは動かず、「(.+)」と出ている")
+def _(w, note):
+    got = mac_line(w, "manual-runs"), mac_line(w, "manual-count")
+    assert got == ("0", note), "動いた回数と、画面に出た字数は %r でした" % (got,)
 
 
 def mac_line(w, name):

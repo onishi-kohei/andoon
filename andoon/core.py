@@ -138,12 +138,14 @@ class App:
         full = self.full(w)
         if full:
             raise ValueError(full)
-        item_id = self.store.add_item({
-            "uid": uid, "version": "1", "source": "manual", "kind": "manual", "place": "", "sender": "",
-            "title": clip(body.split("\n")[0], 80), "body": body, "url": "", "meta": {}})
-        if item_id:
+        # 出来事だけが残ると、同じ番号の押し直しを「もう始めた」と取り違え、何も動かないまま文章が消える
+        with self.store.together():
+            item_id = self.store.add_item({
+                "uid": uid, "version": "1", "source": "manual", "kind": "manual", "place": "", "sender": "",
+                "title": clip(body.split("\n")[0], 80), "body": body, "url": "", "meta": {}})
             self.store.log("event", "自分で始めました: %s" % w["name"])
-            self.queue(w, self.store.item(item_id))
+            if not self.queue(w, self.store.item(item_id)):
+                raise ValueError("始められませんでした。もう一度押してください")
 
     def queue(self, w, item=None, test=False):
         now = time.time()

@@ -50,6 +50,7 @@ LABELS = {
     "editor-slack-places": "編集画面（Slack のきっかけ、場所を選ぶ）", "editor-slack-reply": "編集画面（返信の文面）",
     "editor-manual": "編集画面（「自分で始める」を選んだところ）",
     "manual-start": "ワークフロー（「実行」を開いて文章を入れたところ）",
+    "manual-start-over": "ワークフロー（「実行」の文章が長すぎるとき）",
     "settings-secret-shown": "設定（トークンを1つ表示。見本用の値）",
     "settings-load-failed": "設定（読み込めなかったとき）",
 }

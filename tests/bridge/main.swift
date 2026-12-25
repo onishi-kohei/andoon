@@ -60,7 +60,7 @@ guard Narrow.allKinds("slack.message") == "すべての投稿", Narrow.allPlaces
       Narrow.placeHint("schedule") == nil
 else { print("NG: 「すべて」の言葉か、場所の案内が違います"); exit(3) }
 // 「始める」は、返事を待つ間に押しても1回しか送らない。断られたら文章を残し、同じ番号で押し直せる。開き直すと別の番号になる
-var hand = ManualStart(id: "w1")
+var hand = ManualStart(id: "w1", max: 1500)
 guard !hand.ready, hand.press() == nil else { print("NG: 文章がないのに始められます"); exit(3) }
 hand.text = " \n　"
 guard hand.press() == nil else { print("NG: 空白だけで始められます"); exit(3) }
@@ -68,8 +68,16 @@ hand.text = "案内を作る"
 guard let once = hand.press(), once == StartArgs(id: "w1", text: "案内を作る", key: hand.key), hand.sending, hand.press() == nil
 else { print("NG: 「始める」を続けて押すと、2回送られます"); exit(3) }
 hand.refused()
-guard hand.text == "案内を作る", hand.press() == once, ManualStart(id: "w1").key != hand.key
+guard hand.text == "案内を作る", hand.press() == once, ManualStart(id: "w1", max: 1500).key != hand.key
 else { print("NG: 断られたあとに、同じ番号で押し直せません"); exit(3) }
+// 字数は、裏側と同じく前後の空白を除いて数える。上限ちょうどは始められ、1字でも超えると、押す前に分かって、送らない
+var long = ManualStart(id: "w1", max: 1500); long.text = " \n" + String(repeating: "あ", count: 1500) + "\n"
+guard long.ready, long.countNote == "1,500 / 1,500字" else { print("NG: 上限ちょうどの字数の扱いが違います: \(long.countNote)"); exit(3) }
+long.text += "い"
+guard !long.ready, long.press() == nil, long.over == 2, long.countNote == "1,502 / 1,500字　あと2字減らすと始められます"
+else { print("NG: 上限を超えた字数の扱いが違います: \(long.countNote)"); exit(3) }
+long.text = "👨‍👩‍👧"  // 見た目は1文字でも、裏側は5字と数える
+guard long.count == 5 else { print("NG: 字数の数え方が、裏側と違います: \(long.count)"); exit(3) }
 print("launch-edit ok")
 // 自己テストの起動引数も、見本データのときだけ効く。本物のデータで動くと、保存してあるワークフローを消す・足す。
 // 断るときは、理由を1行書くだけにする。--edit と並べたときは、同じ編集画面を取り合うので、どちらも動かさない
@@ -77,7 +85,7 @@ func refusal(_ args: [String]) -> [String]? { if case .refused(let lines)? = Lau
 // 最後の1つは、まだない名前。断るかどうかは名前によらないので、あとから足した自己テストも同じ入口で止まる
 let tests = ["editor-cancel", "editor-save", "editor-delete", "editor-multiline",
              "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep", "editor-words-return", "editor-words-typing",
-             "editor-switch-service", "editor-switch-jira", "manual-start", "manual-start-open",
+             "editor-switch-service", "editor-switch-jira", "manual-start", "manual-start-open", "manual-start-over",
              "secret-toggle", "secret-timeout", "secret-leave",
              "settings-load-failure", "settings-load-retry", "not-yet-added"]
 guard tests.allSatisfy({ LaunchCheck.read(["Andoon", "--demo", "--selftest", $0]) == .selfTest($0) }),

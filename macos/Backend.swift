@@ -153,14 +153,28 @@ enum Narrow {
 /// 「自分で始める」のワークフローの「実行」を開いて、文章を入れている状態。
 struct ManualStart: Equatable {
     var id: String
+    /// 入れられる字数。裏側が決めた値（Catalog の startMax）を受け取る
+    let max: Int
     var text = ""
     /// 開くたびに作る番号。返事が来ずに押し直しても、裏側が同じものと見分けて、2回は動かさない
     let key = UUID().uuidString
     private(set) var sending = false
 
-    init(id: String) { self.id = id }
+    init(id: String, max: Int) { (self.id, self.max) = (id, max) }
 
-    var ready: Bool { !sending && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    /// 前後の空白と改行を除いた字数。裏側（Python）と同じ数え方にする（絵文字などを、見た目の1文字で数えない）
+    var count: Int { text.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.count }
+    var over: Int { Swift.max(0, count - max) }
+    var ready: Bool { !sending && count > 0 && over == 0 }
+
+    /// 欄の下に出す字数
+    var countNote: String {
+        "\(Self.comma(count)) / \(Self.comma(max))字" + (over > 0 ? "　あと\(Self.comma(over))字減らすと始められます" : "")
+    }
+
+    private static func comma(_ n: Int) -> String {
+        String(String(n).reversed().enumerated().flatMap { i, c in i > 0 && i % 3 == 0 ? [",", c] : [c] }.reversed())
+    }
 
     /// 「始める」を押したとき。返事を待つ間にもう一度押しても、何も送らない
     mutating func press() -> StartArgs? {
@@ -251,6 +265,8 @@ struct Catalog: Decodable, Equatable {
     var vars: [Pair]
     var folders: [String]
     var channels: [Pair]
+    /// 「自分で始める」で入れられる字数
+    var startMax: Int
     var blank: Workflow
 }
 
@@ -344,8 +360,8 @@ struct NoticeArgs: Encodable { var id: Int }
 struct RunArgs: Encodable { var id: Int; var act: String; var text: String? }
 struct FlowArgs: Encodable { var workflow: Workflow }
 struct FlowIdArgs: Encodable { var id: String; var on: Bool? }
-/// demo は、この設定を読んだときの返事にあった印。見本の設定が本当の設定に書かれるのを、裏側でも断るために渡す
 struct StartArgs: Encodable, Equatable { var id: String; var text: String; var key: String }
+/// demo は、この設定を読んだときの返事にあった印。見本の設定が本当の設定に書かれるのを、裏側でも断るために渡す
 struct SaveArgs: Encodable { var config: Config; var secrets: [String: String]; var demo: Bool }
 struct SecretArgs: Encodable { var name: String }
 

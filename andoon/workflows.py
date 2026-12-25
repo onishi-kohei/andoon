@@ -6,6 +6,7 @@ import re
 import uuid
 
 from . import config
+from .sources import BODY_MAX
 
 FILE = "workflows.json"
 
@@ -241,5 +242,6 @@ def catalog(conf):
         "steps": [{"key": k, "label": v, "blank": _s(k)} for k, v in STEPS.items()],
         "access": pairs(ACCESS), "vars": pairs(VARS), "folders": list(conf["work_folders"]),
         "channels": pairs(conf["slack"]["channels"]),
+        "start_max": BODY_MAX,  # 「自分で始める」で入れられる字数
         "blank": dict(WORKFLOW, name="新しいワークフロー", trigger=dict(TRIGGER, when=["mention"]), steps=[_s("notify", title="{{title}}", text="{{body}}")]),
     }

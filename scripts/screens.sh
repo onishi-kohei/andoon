@@ -131,5 +131,25 @@ else
   screencapture -x "build/screens/$name.png" 2>/dev/null || echo "（$name は撮れませんでした）"
   kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
 fi
+# 「実行」の文章が上限の字数を超えた状態（自己テスト manual-start-over が、上限より多く入れて押し、動かないことを見て、そのまま終える）
+name=manual-start-over; log="build/screens/$name.log"
+"$APP" --demo --page flows --selftest manual-start-over >"$log" 2>&1 &
+pid=$!
+for _ in $(seq 60); do
+  kill -0 "$pid" 2>/dev/null || break
+  grep -q "^selftest: " "$log" && grep -q "^windows: " "$log" && break
+  sleep 1
+done
+if ! kill -0 "$pid" 2>/dev/null; then
+  echo "NG: $name の画面で終了しました"; tail -20 "$log"; status=1
+else
+  if ! grep -q "^selftest: ok manual-start-over" "$log"; then
+    echo "NG: $name で、上限を超えたことが出ていないか、始まってしまいました"; cat "$log"; status=1
+  fi
+  osascript -e 'tell application "System Events" to set frontmost of (first process whose unix id is '"$pid"') to true' 2>/dev/null || true
+  sleep 1
+  screencapture -x "build/screens/$name.png" 2>/dev/null || echo "（$name は撮れませんでした）"
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+fi
 ls -la build/screens
 exit $status

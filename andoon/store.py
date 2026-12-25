@@ -1,4 +1,5 @@
 """SQLite。状態はすべてこの Mac の中だけに置く。"""
+import contextlib
 import json
 import os
 import sqlite3
@@ -65,6 +66,19 @@ class Store:
     def insert(self, sql, *a):
         with self.lock:
             return self.db.execute(sql, a).lastrowid
+
+    @contextlib.contextmanager
+    def together(self):
+        """中の書き込みを、まとめて成功か失敗にする。途中で失敗したら、どれも残さない。"""
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self.db.execute("COMMIT")
+            except BaseException:
+                if self.db.in_transaction:  # 空きがないときなどは、SQLite が先に取り消していることがある
+                    self.db.execute("ROLLBACK")
+                raise
 
     def get(self, k, default=None):
         r = self.one("SELECT v FROM kv WHERE k=?", k)
