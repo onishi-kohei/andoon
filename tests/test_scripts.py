@@ -79,6 +79,74 @@ def _load_sync_docs():
 sync_docs = _load_sync_docs()
 
 
+class CiWorkflowTest(unittest.TestCase):
+    """Mac のジョブを節約しても、「マージされるコミットは Mac で確かめてある」を崩さない。"""
+
+    def setUp(self):
+        with open(os.path.join(HERE, "..", ".github", "workflows", "ci.yml"), encoding="utf-8") as f:
+            self.text = f.read()
+
+    def job(self, name):
+        """jobs の下の1つのジョブの文を、次のジョブの手前まで取り出す。"""
+        lines = self.text.split("\n")
+        start = lines.index("  %s:" % name)
+        end = next((i for i in range(start + 1, len(lines))
+                    if lines[i].startswith("  ") and not lines[i].startswith("   ") and lines[i].strip()),
+                   len(lines))
+        return "\n".join(lines[start:end])
+
+    def condition(self, name):
+        """ジョブの if を、コメントと改行を除いた1行にする。"""
+        body = [x for x in self.job(name).split("\n") if not x.strip().startswith("#")]
+        start = next(i for i, x in enumerate(body) if x.startswith("    if:"))
+        out = [body[start].split("if:", 1)[1].replace(">-", "").strip()]
+        for x in body[start + 1:]:
+            if not x.startswith("      "):
+                break
+            out.append(x.strip())
+        return " ".join(x for x in out if x)
+
+    def test_Macのジョブは_holdのないPRとmainでは必ず動く(self):
+        self.assertEqual(
+            self.condition("mac"),
+            "github.event_name == 'push' || "
+            "!contains(github.event.pull_request.labels.*.name, 'hold') || "
+            "contains(github.event.pull_request.labels.*.name, 'mac')")
+
+    def test_自動マージは_PythonとMacのジョブの成功を待つ(self):
+        auto = self.job("automerge")
+        self.assertIn("    needs: [python, mac]", auto.split("\n"))
+        # always() や !cancelled() を足すと、飛ばした・落ちたジョブのあとでも動いてしまう
+        self.assertNotIn("always()", auto)
+        self.assertNotIn("cancelled()", auto)
+        self.assertNotIn("continue-on-error", self.job("mac"))
+        self.assertNotIn("continue-on-error", self.job("python"))
+
+    def test_自動マージは_holdと下書きでは動かない(self):
+        self.assertEqual(
+            self.condition("automerge"),
+            "github.event_name == 'pull_request' && !github.event.pull_request.draft && "
+            "!contains(github.event.pull_request.labels.*.name, 'hold')")
+
+    def test_ランナーは_標準のものだけを使う(self):
+        # 大きいランナーは public でも課金され、セルフホストは外の人の PR のコードを本人の機械で動かす
+        allowed = {"ubuntu-latest", "macos-15"}
+        folder = os.path.join(HERE, "..", ".github", "workflows")
+        found = []
+        for name in sorted(os.listdir(folder)):
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                for line in f:
+                    if line.split("#", 1)[0].strip().startswith("runs-on:"):
+                        found.append(line.split("#", 1)[0].split("runs-on:", 1)[1].strip())
+        self.assertTrue(found)
+        self.assertEqual(set(found) - allowed, set(), "標準でないランナーがあります（.claude/rules/issues.md）")
+
+    def test_holdを外したときに_CIが動く(self):
+        # hold を外す（unlabeled）と実行が始まり、そこで Mac のジョブが動いてからマージされる
+        types = next(x for x in self.text.split("\n") if x.strip().startswith("types:"))
+        self.assertIn("unlabeled", types)
+
+
 class SyncDocsTest(unittest.TestCase):
     """README の生成部分。リポジトリの README がずれていても、自動マージが直すので、ここでは失敗にしない。"""
 

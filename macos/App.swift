@@ -39,6 +39,15 @@ final class Model: ObservableObject {
     @Published var message: String?
     @Published var dead: String?
     @Published var demo = false
+    /// 最後に画面に出た編集画面のワークフローの ID。自動チェックが、編集画面が本当に出たかを確かめるのに使う
+    var editorShown: String?
+    /// 設定画面で値を表示している項目の名前（値そのものは Model に置かない。設定画面の中だけで持つ）。
+    /// 自動チェックが、表示されたことと隠れたことを確かめるのに使う
+    var secretShown: String?
+    /// 表示中のトークンを隠す合図。アプリが後ろに回った、ウィンドウを閉じた、Mac や画面が眠った、のときに進める
+    @Published var cover = 0
+    /// 自動チェックが、設定画面の目のボタンと同じ処理を頼む口。項目の名前だけを運ぶ。見本データのときだけ効く
+    @Published var eye: EyePress?
     var openMain: (() -> Void)?
     private var backend: Backend?
 
@@ -51,6 +60,7 @@ final class Model: ObservableObject {
         backend?.onNotify = nil
         backend?.stop()
         self.demo = demo
+        cover += 1  // 裏側を入れ替えるので、前の裏側から取った値は見せたままにしない
         state = AppState()
         drafts = [:]
         catalog = nil
@@ -75,6 +85,8 @@ final class Model: ObservableObject {
     }
 
     func stop() { backend?.stop() }
+
+    func pressEye(_ name: String) { eye = EyePress(name: name, n: (eye?.n ?? 0) + 1) }
 
     func send<A: Encodable>(_ op: String, _ args: A, done: @escaping @MainActor (Reply) -> Void = { _ in }) {
         message = nil
@@ -137,6 +149,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { Model.shared.send("wake", NoArgs()) }
         }
+        // 表示中のトークンを隠すきっかけ。画面を見ていない間に、値が出たままにならないようにする
+        coverSecrets(on: NotificationCenter.default, [NSApplication.didResignActiveNotification])
+        coverSecrets(on: NSWorkspace.shared.notificationCenter, [
+            NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification])
+        _ = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { _ in
+            // 閉じ終わってから数える。道具のパネルなどが閉じただけなら、メインのウィンドウは残っている
+            MainActor.assumeIsolated { self.after(0.1) { if self.mainWindows == 0 { Model.shared.cover += 1 } } }
+        }
         // --demo と --page は、自動チェックで画面を撮るために使う
         let args = CommandLine.arguments
         Model.shared.start(demo: args.contains("--demo"))
@@ -154,10 +175,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if let i = args.firstIndex(of: "--selftest"), i + 1 < args.count {
             selfTest(args[i + 1])
         }
+        if let edit = LaunchEdit(args) {
+            openEditor(edit)
+        }
         if args.contains("--demo") {
             // 自動チェックが、ウィンドウが出たかを記録から確かめる
             DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
                 MainActor.assumeIsolated { _ = fputs("windows: \(self.mainWindows)\n", stderr) }
+            }
+        }
+    }
+
+    private func coverSecrets(on center: NotificationCenter, _ names: [Notification.Name]) {
+        for name in names {
+            _ = center.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { Model.shared.cover += 1 }
             }
         }
     }
@@ -173,9 +205,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         func report(_ problem: String?) {
             _ = fputs("selftest: \(problem == nil ? "ok" : "ng") \(name)\(problem.map { " " + $0 } ?? "")\n", stderr)
         }
-        guard ["editor-cancel", "editor-save", "editor-delete", "editor-multiline"].contains(name) else {
+        guard ["editor-cancel", "editor-save", "editor-delete", "editor-multiline",
+               "secret-toggle", "secret-timeout", "secret-leave"].contains(name) else {
             return report("その名前の自己テストはありません")
         }
+        if name.hasPrefix("secret-") { return secretTest(name, report: report) }
         // 見本データ（選択肢とワークフロー）が届き、ウィンドウが出るまで待つ
         guard let catalog = model.catalog, let saved = model.state.workflows.first, mainWindows > 0 else {
             if tries == 0 { return report("見本データかウィンドウの用意ができませんでした") }
@@ -208,6 +242,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
     }
 
+    /// 設定画面の目のボタンの自己テスト。見本データ（作りものの値）でだけ動かす。本物のキーチェーンの値を画面に出さないため。
+    /// ここでは項目の名前だけを扱う。値は見ないし、どこにも書かない。
+    ///   secret-toggle: 押して表示し、もう一度押して隠す ／ secret-timeout: 表示したまま待ち、時間で隠れる ／ secret-leave: 表示したまま別の画面へ移る
+    private func secretTest(_ name: String, tries: Int = 150, report: @escaping @MainActor (String?) -> Void) {
+        let model = Model.shared
+        guard model.demo else { return report("見本データのときだけ使えます") }
+        guard model.catalog != nil, mainWindows > 0 else {
+            if tries == 0 { return report("見本データかウィンドウの用意ができませんでした") }
+            return after(0.2) { self.secretTest(name, tries: tries - 1, report: report) }
+        }
+        model.page = .settings
+        after(2) {
+            model.pressEye("atlassian")  // 見本では未登録の項目。押せないボタンと同じく、何も出ない
+            self.after(1.5) {
+                guard model.secretShown == nil else { return report("未登録の項目が表示されました") }
+                model.pressEye("slack")
+                self.waitSecret("slack", tries: 50) { shown in
+                    guard shown else { return report("表示されませんでした") }
+                    let start = Date()
+                    _ = fputs("secret-shown: slack\n", stderr)
+                    switch name {
+                    case "secret-toggle":
+                        model.pressEye("slack")
+                        self.after(1) { report(model.secretShown == nil ? nil : "もう一度押しても隠れません") }
+                    case "secret-leave":
+                        model.page = .notices
+                        self.after(1) { report(model.secretShown == nil ? nil : "設定画面を離れても隠れません") }
+                    default:
+                        self.waitSecret(nil, tries: 300) { hidden in  // 最長 60 秒
+                            _ = fputs("secret-hidden-after: \(Int(Date().timeIntervalSince(start).rounded()))\n", stderr)
+                            report(hidden ? nil : "時間がたっても隠れません")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func waitSecret(_ want: String?, tries: Int, done: @escaping @MainActor (Bool) -> Void) {
+        if Model.shared.secretShown == want { return done(true) }
+        if tries == 0 { return done(false) }
+        after(0.2) { self.waitSecret(want, tries: tries - 1, done: done) }
+    }
+
     /// 改行のある文面を入れた「元の場所に返信する」と「Slack のチャンネルに投稿する」を並べた、新しいワークフロー。
     private func multiline(_ catalog: Catalog) -> Workflow {
         var w = catalog.blank
@@ -219,6 +297,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             return st
         }
         return w
+    }
+
+    /// 自動チェック用（--demo --edit ID）。保存してあるワークフローの編集画面を開いたままにし、出たことを標準エラーに1行書く。
+    /// 画面を撮るための起動なので、開くだけにする。裏側には何も送らない（保存も削除もしない）。
+    private func openEditor(_ edit: LaunchEdit, tries: Int = 150) {
+        let model = Model.shared
+        func report(_ ok: Bool, _ note: String) {
+            _ = fputs("editor: \(ok ? "ok" : "ng") \(edit.id) \(note)\n", stderr)
+        }
+        // LaunchEdit が --demo を見ているが、呼び出し方が変わっても本物のデータでは動かないよう、ここでも確かめる
+        guard model.demo else { return report(false, "見本データのときだけ使えます") }
+        guard let catalog = model.catalog, !model.state.workflows.isEmpty, mainWindows > 0 else {
+            if tries == 0 { return report(false, "見本データかウィンドウの用意ができませんでした") }
+            return after(0.2) { self.openEditor(edit, tries: tries - 1) }
+        }
+        let before = model.state.workflows
+        guard var w = before.first(where: { $0.id == edit.id }) else { return report(false, "その ID のワークフローはありません") }
+        let places = catalog.events.first { $0.key == w.trigger.event }?.places ?? []
+        if let place = edit.place {
+            guard places.contains(where: { $0.key == place }) else { return report(false, "その場所は選択肢にありません") }
+            // 選んだボタンと選んでいないボタンの違いを撮るため。編集中の写しを変えるだけで、保存はしない
+            w.trigger.places = [place]
+        }
+        model.page = .flows
+        model.editing = w
+        waitEditor(edit.id, tries: 50) { shown in
+            guard shown else { return report(false, "編集画面が出ていません") }
+            // もし保存や削除が起きていれば、裏側から新しい状態が届く。それを待ってから見比べる
+            self.after(3) {
+                guard let open = model.editing else { return report(false, "編集画面が閉じました") }
+                report(true, "places=\(places.count) chosen=\(open.trigger.places.count) steps=\(open.steps.count) "
+                    + "workflows=\(model.state.workflows.count) unchanged=\(model.state.workflows == before)")
+            }
+        }
+    }
+
+    private func waitEditor(_ id: String, tries: Int, done: @escaping @MainActor (Bool) -> Void) {
+        if Model.shared.editorShown == id && mainWindows > 0 { return done(true) }
+        if tries == 0 { return done(false) }
+        after(0.2) { self.waitEditor(id, tries: tries - 1, done: done) }
     }
 
     private var mainWindows: Int {
@@ -526,7 +644,7 @@ struct ReviewPage: View {
     }
 }
 
-/// 外へ送る文面を書く、複数行の欄。最初から数行分の高さがあり、長くなったら欄の中でスクロールする。
+/// 外へ送る文面や Claude への依頼を書く、複数行の欄。最初から数行分の高さがあり、長くなったら欄の中でスクロールする。
 /// 確認待ちと編集画面で同じ見た目にするため、1か所にまとめる。
 @MainActor
 struct MessageArea: View {
@@ -538,9 +656,13 @@ struct MessageArea: View {
             .font(.body)
             .frame(minHeight: 90, maxHeight: 300)
             .fixedSize(horizontal: false, vertical: true)
-            .padding(6)
+            // 右は詰める。スクロールバーが枠の内側に沿って出るようにするため
+            .padding(.vertical, 6).padding(.leading, 6).padding(.trailing, 1)
             .background(Color(nsColor: .textBackgroundColor))
             .clipShape(RoundedRectangle(cornerRadius: 6))
+            // カードも欄も白いので、枠がないとどこまでが欄か分からない。1行の欄（roundedBorder）に近い濃さの線で囲む。
+            // システムの色なので、ダークでも見える
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color(nsColor: .tertiaryLabelColor), lineWidth: 1))
             .accessibilityLabel(label)
     }
 }
@@ -741,6 +863,7 @@ struct FlowsPage: View {
     var body: some View {
         if let editing = model.editing, let catalog = model.catalog {
             FlowEditor(w: present($model.editing, or: editing), catalog: catalog)
+                .onAppear { model.editorShown = editing.id }
         } else {
             list
         }
@@ -937,9 +1060,13 @@ struct FlowEditor: View {
 
     // 複数行の欄には入力例を出せないので、何を書く欄かを上に書く
     private func messageField(_ i: Int) -> some View {
+        areaField("送る文面", f(i, \.text, ""))
+    }
+
+    private func areaField(_ title: String, _ text: Binding<String>) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("送る文面（改行できます）")
-            MessageArea(label: "送る文面", text: f(i, \.text, ""))
+            Text("\(title)（改行できます）")
+            MessageArea(label: title, text: text)
         }
     }
 
@@ -948,7 +1075,8 @@ struct FlowEditor: View {
         let chosen = f(i, \.model, "haiku")
         let models = ["haiku", "sonnet", "opus"] + (["haiku", "sonnet", "opus"].contains(chosen.wrappedValue) ? [] : [chosen.wrappedValue])
         return Group {
-            TextField("Claude への依頼", text: f(i, \.prompt, ""), axis: .vertical).textFieldStyle(.roundedBorder)
+            // 1行の欄では長い依頼文が右端で切れて読めないので、文面と同じ複数行の欄にする
+            areaField("Claude への依頼", f(i, \.prompt, ""))
             Picker("モデル", selection: chosen) {
                 ForEach(models, id: \.self) { Text($0).tag($0) }
             }
@@ -990,12 +1118,28 @@ struct FlowEditor: View {
 
 // MARK: - 設定
 
+/// 設定画面で一時的に表示しているトークン。
+private struct Peek: Equatable {
+    var name: String
+    var value: String
+}
+
+struct EyePress: Equatable {
+    var name: String
+    var n: Int
+}
+
 @MainActor
 struct SettingsPage: View {
     @EnvironmentObject var model: Model
     @State private var config: Config?
     @State private var saved: [String: Bool] = [:]
     @State private var secrets: [String: String] = [:]
+    /// 目のボタンで表示している値。この画面の中だけで持ち、隠すときに捨てる。Model にも、裏側の状態にも置かない
+    @State private var peek: Peek?
+    /// 表示と隠すたびに進める番号。遅れて届いた返事や、前の表示のための時間切れを見分ける
+    @State private var turn = 0
+    @State private var onScreen = false
     @State private var projects = ""
     @State private var spaces = ""
     @State private var repos = ""
@@ -1022,8 +1166,18 @@ struct SettingsPage: View {
             .disabled(working || config == nil)
             .padding(14)
         }
-        .onAppear { load() }
+        .onAppear {
+            onScreen = true
+            load()
+        }
+        .onDisappear {
+            onScreen = false
+            hide()
+        }
         .onChange(of: model.demo) { _ in load() }
+        .onChange(of: model.cover) { _ in hide() }
+        // 自動チェック用。見本データ（作りものの値）のときだけ受け付ける
+        .onChange(of: model.eye) { press in if let press, model.demo { toggle(press.name) } }
     }
 
     private func form(_ c: Binding<Config>) -> some View {
@@ -1116,9 +1270,55 @@ struct SettingsPage: View {
         }
     }
 
+    /// 入力欄は、従来どおり「変えるときだけ入力」。表示した値は入力欄には入れない（表示しただけで保存し直されないように）。
+    @ViewBuilder
     private func secret(_ label: String, _ name: String) -> some View {
-        SecureField(label, text: Binding(get: { secrets[name] ?? "" }, set: { secrets[name] = $0 }),
-                    prompt: Text(saved[name] == true ? "登録済み（変えるときだけ入力）" : "未登録"))
+        let open = peek?.name == name
+        let known = saved[name] == true
+        let tip: String = open ? "隠す" : known ? "登録済みの値を、\(Self.peekSeconds)秒だけ表示する" : "未登録なので、表示するものがありません"
+        let spoken: String = open ? "\(label)を隠す" : "\(label)を表示する"
+        HStack {
+            SecureField(label, text: Binding(get: { secrets[name] ?? "" }, set: { secrets[name] = $0 }),
+                        prompt: Text(known ? "登録済み（変えるときだけ入力）" : "未登録"))
+            Button { toggle(name) } label: { Image(systemName: open ? "eye.slash" : "eye") }
+                .buttonStyle(.borderless)
+                .disabled(!known)
+                .help(tip)
+                .accessibilityLabel(spoken)
+        }
+        if open, let shown = peek?.value {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: shown).font(.system(.body, design: .monospaced))
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("\(Self.peekSeconds)秒たつか、この画面を離れると隠れます。画面を共有・収録している間は、相手にも写ります。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private static let peekSeconds = 30
+
+    /// 目のボタン。表示中の項目なら隠し、そうでなければ、その項目だけを表示する（同時に見せるのは1つ）。
+    private func toggle(_ name: String) {
+        let wasOpen = peek?.name == name
+        hide()
+        guard !wasOpen, saved[name] == true else { return }
+        let mine = turn
+        model.send("secret_show", SecretArgs(name: name)) { r in
+            // 待っている間に隠す操作があった（番号が進んだ）か、画面を離れていたら、届いた値は使わずに捨てる
+            guard r.ok, let value = r.value, !value.isEmpty, mine == turn, onScreen else { return }
+            peek = Peek(name: name, value: value)
+            model.secretShown = name
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(Self.peekSeconds)) {
+                MainActor.assumeIsolated { if mine == turn { hide() } }
+            }
+        }
+    }
+
+    private func hide() {
+        turn += 1
+        peek = nil
+        model.secretShown = nil
     }
 
     private func pairs(_ rows: Binding<[Pair]>, key: String, value: String) -> some View {
@@ -1152,6 +1352,7 @@ struct SettingsPage: View {
             config = c
             saved = r.saved ?? [:]
             secrets = [:]
+            hide()
             projects = c.atlassian.jiraProjects.joined(separator: "、")
             spaces = c.atlassian.confluenceSpaces.joined(separator: "、")
             repos = c.github.repos.joined(separator: "、")

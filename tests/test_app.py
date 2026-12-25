@@ -654,11 +654,149 @@ class KeepSettingsTest(unittest.TestCase):
             self.assertEqual(self.start().c["github"]["repos"], [])
             self.assertTrue(os.path.exists(os.path.join(old, "config.json")))
 
+    def both_old(self, config_text=None, flows_text=None):
+        """以前の保存先に、設定とワークフローの両方を置く。文字列を渡すと、その中身のまま（壊れたファイル）にする。"""
+        old = self.legacy({}, ANDOON_LEGACY_HOME="x")
+        os.environ["ANDOON_LEGACY_HOME"] = old  # home() の差し替えが、片づけのときに元へ戻す
+        with open(os.path.join(old, wf.FILE), "w", encoding="utf-8") as f:
+            f.write(flows_text or json.dumps([dict(flow([step("notify", title="x")], wid="w-old"), name="昔の知らせ")], ensure_ascii=False))
+        if config_text:
+            with open(os.path.join(old, "config.json"), "w", encoding="utf-8") as f:
+                f.write(config_text)
+        os.makedirs(config.data_dir(), exist_ok=True)
+        return old
+
+    def test_legacy_copies_nothing_when_only_one_current_file_exists(self):
+        # 片方だけ写すと、いまの設定と以前のワークフロー（またはその逆）が混ざる
+        mine = {"config.json": json.dumps({"github": {"repos": ["me/now"]}}),
+                wf.FILE: json.dumps([dict(flow([step("notify", title="x")], wid="w-now"), name="いまの知らせ")], ensure_ascii=False)}
+        for have, other in (("config.json", wf.FILE), (wf.FILE, "config.json")):
+            with self.subTest(have=have):
+                self.both_old()
+                with open(os.path.join(config.data_dir(), have), "w", encoding="utf-8") as f:
+                    f.write(mine[have])
+                h = self.start()
+                with open(os.path.join(config.data_dir(), have), encoding="utf-8") as f:
+                    self.assertEqual(f.read(), mine[have])
+                self.assertFalse(os.path.exists(os.path.join(config.data_dir(), other)))
+                self.assertEqual(h.c["github"]["repos"], ["me/now"] if have == "config.json" else [])
+                names = [w["name"] for w in h.app.flows]  # ワークフローのファイルがないときは、最初のひな形が並ぶ
+                self.assertNotIn("昔の知らせ", names)
+                self.assertEqual("いまの知らせ" in names, have == wf.FILE)
+                self.assertEqual(h.app.state()["errors"], [])
+                self.assertNotIn("引き継ぎました", " ".join(r["text"] for r in h.store.q("SELECT text FROM log")))
+
+    def test_broken_legacy_file_does_not_stop_startup_and_is_reported(self):
+        cut = '{"github": {"repos": ["acme/'
+        for name, texts in (("config.json", {"config_text": cut}), (wf.FILE, {"flows_text": '[{"id": "w-old", "na'})):
+            with self.subTest(broken=name):
+                old = self.both_old(**texts)
+                h = self.start()
+                errors = h.app.state()["errors"]
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(name, errors[0])
+                if name == "config.json":
+                    # 読めなかった設定は初期値で動かし、読めたワークフローはそのまま引き継ぐ
+                    self.assertEqual(h.c["github"]["repos"], [])
+                    self.assertEqual([w["name"] for w in h.app.flows], ["昔の知らせ"])
+                else:
+                    self.assertEqual(h.c["github"]["repos"], ["acme/api"])
+                    self.assertEqual(h.app.flows, [])
+                with open(os.path.join(old, name), encoding="utf-8") as f:
+                    self.assertEqual(f.read(), list(texts.values())[0])  # 元のデータには手を付けない
+
     def test_legacy_is_not_touched_when_only_the_data_folder_is_redirected(self):
         self.legacy({("mimawari", "slack"): "xoxp-old-000000"})
         self.assertIsNone(config.old_dir())
         h = self.start()
         self.assertEqual(h.do("config_get", {})["saved"]["slack"], False)
+
+    def show(self, h, name):
+        """画面と同じ道で表示を頼み、（返事, 裏側が画面へ書いた全部の行）を返す。"""
+        # 裏側が print したものは、本番では error.log に入る（標準出力を標準エラーに付け替えている）。ここで集めて、あとで探す
+        printed = io.StringIO()
+        with mock.patch.object(host.sys, "stdout", printed):
+            h.reply({"id": 7, "op": "secret_show", "args": {"name": name}})
+        self.printed = getattr(self, "printed", "") + printed.getvalue()
+        lines = h.out.getvalue().splitlines()
+        return json.loads(lines[-1]), "\n".join(lines)
+
+    def test_secret_show_reads_the_keychain_without_leaving_the_token_anywhere(self):
+        token = "xoxp-mejirushi-0123456789"
+        self.home()
+        h, err = self.start(), io.StringIO()
+        done = mock.Mock(returncode=0, stdout=token + "\n", stderr="")
+        with mock.patch.object(config.sys, "platform", "darwin"), mock.patch.object(config.sys, "stderr", err), \
+                mock.patch.object(config.subprocess, "run", return_value=done) as run:
+            r, wrote = self.show(h, "slack")
+            self.assertEqual((r["ok"], r["value"]), (True, token))
+            self.assertEqual(run.call_args[0][0][:2], ["/usr/bin/security", "find-generic-password"])
+            self.assertEqual(run.call_args[0][0][3:6], ["andoon", "-a", "slack"])
+            # 読めない（未登録ではない失敗）ときは、値のない文で断り、理由は error.log に残る
+            done.returncode, done.stdout, done.stderr = 36, "", "User interaction is not allowed."
+            r, _ = self.show(h, "slack")
+            self.assertEqual((r["ok"], "value" in r), (False, False))
+            self.assertIn("読めませんでした", r["error"])
+            self.assertIn("User interaction", err.getvalue())
+            # キーチェーンの呼び出しそのものが例外になっても、例外の中身（値が混ざりうる）を返事にも記録にも出さない
+            run.side_effect = config.subprocess.CalledProcessError(1, ["security"], output=token, stderr=token)
+            r, wrote = self.show(h, "slack")
+            self.assertEqual(r, {"id": 7, "ok": False, "error": "キーチェーンから読めませんでした（CalledProcessError）"})
+            run.side_effect = RuntimeError(token)
+            r, wrote = self.show(h, "slack")
+            self.assertEqual(r["error"], "キーチェーンから読めませんでした（RuntimeError）")
+        self.assertEqual(wrote.count(token), 1)  # はじめの、表示用の返事だけ
+        self.assertNotIn(token, err.getvalue())
+        self.assertNotIn(token, self.printed)
+        self.assertNotIn(token, json.dumps(h.app.state(), ensure_ascii=False))
+        self.assertNotIn(token, json.dumps(h.store.q("SELECT * FROM log"), ensure_ascii=False))
+        h.store.db.close()
+        for folder, _dirs, names in os.walk(os.environ["ANDOON_HOME"]):
+            for name in names:
+                with open(os.path.join(folder, name), "rb") as f:
+                    self.assertNotIn(token.encode(), f.read(), name)
+
+    def test_secret_show_takes_only_the_names_on_the_settings_screen(self):
+        self.home()
+        h = self.start()
+        with mock.patch.object(config, "secret", side_effect=AssertionError("読みに行ってはいけない")) as secret:
+            for name in ("", None, "SLACK", "slack ", "mimawari", "andoon", "../config.json", "slack -s mimawari",
+                         ["slack"], {"slack": 1}, 0, True):
+                r, _ = self.show(h, name)
+                self.assertEqual(r, {"id": 7, "ok": False, "error": "表示できるのは、設定画面にあるトークンだけです"}, name)
+            h.reply({"id": 7, "op": "secret_show"})  # 名前なし
+            self.assertFalse(json.loads(h.out.getvalue().splitlines()[-1])["ok"])
+            secret.assert_not_called()
+        with mock.patch.object(config, "secret", return_value="x" * 12) as secret:
+            for name in config.SECRETS:
+                self.assertEqual(self.show(h, name)[0]["value"], "x" * 12)
+            self.assertEqual([c[0] for c in secret.call_args_list], [(k,) for k in config.SECRETS])  # いまの名前（andoon）の分だけ
+        # 以前の名前（mimawari）の項目にしかない値は、見せない
+        with mock.patch.object(config, "secret", lambda name, service="andoon": "y" * 12 if service == "mimawari" else ""):
+            r, wrote = self.show(h, "slack")
+            self.assertEqual((r["ok"], "value" in r, "y" * 12 in wrote), (False, False, False))
+
+    def test_demo_shows_made_up_secrets_and_never_reads_the_keychain(self):
+        # 「読んだら例外」だけでは足りない（例外は返事の ok: false に変わり、未登録の項目では見分けがつかない）。呼び出しの回数で確かめる
+        with mock.patch.object(config, "secret", return_value="") as secret, \
+                mock.patch.object(config.sys, "platform", "darwin"), \
+                mock.patch.object(config.subprocess, "run", return_value=mock.Mock(returncode=44, stdout="", stderr="")) as run:
+            h = host.Host(io.StringIO(), demo_mode=True)
+            self.addCleanup(h.tmp.cleanup)
+            self.addCleanup(h.store.db.close)
+            saved = h.do("config_get", {})["saved"]
+            self.assertEqual(saved, {"slack": True, "slack_app": True, "atlassian": False, "github": True})
+            for name, on in saved.items():
+                r, _ = self.show(h, name)
+                self.assertEqual(r["ok"], on, name)
+                if on:
+                    # 作りものと分かる形で、本物の書き出し（xoxp- など）を持たない
+                    self.assertTrue(r["value"].startswith("見本の値-"), name)
+                    self.assertFalse(any(p and p in r["value"] for p in config.SECRETS.values()), name)
+                else:
+                    self.assertNotIn("value", r)
+            secret.assert_not_called()
+            run.assert_not_called()
 
     def test_keychain_failure_is_logged_without_the_token(self):
         self.home()

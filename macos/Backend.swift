@@ -55,6 +55,19 @@ struct Pair: Codable, Equatable {
     var value = ""
 }
 
+/// 起動引数「--edit ワークフローのID [--edit-place 場所のID]」。自動チェックが編集画面を撮るために使う。
+/// 見本データ（--demo）のときだけ読む。本物のデータでは、引数ひとつで画面や定義が動くことがないようにする。
+struct LaunchEdit: Equatable {
+    var id: String
+    var place: String?
+
+    init?(_ args: [String]) {
+        guard args.contains("--demo"), let i = args.firstIndex(of: "--edit"), i + 1 < args.count else { return nil }
+        id = args[i + 1]
+        if let j = args.firstIndex(of: "--edit-place"), j + 1 < args.count { place = args[j + 1] }
+    }
+}
+
 struct Workflow: Codable, Equatable, Identifiable {
     var id: String
     var name: String
@@ -180,6 +193,8 @@ struct Reply: Decodable {
     var error: String?
     var config: Config?
     var saved: [String: Bool]?
+    /// 設定画面の目のボタン（secret_show）の返事にだけ入る、トークンの値。受け取った画面が隠すときに捨てる。ほかへ写さない、記録しない
+    var value: String?
     var checks: [Check]?
     var catalog: Catalog?
     var templates: [Workflow]?
@@ -199,6 +214,7 @@ struct RunArgs: Encodable { var id: Int; var act: String; var text: String? }
 struct FlowArgs: Encodable { var workflow: Workflow }
 struct FlowIdArgs: Encodable { var id: String; var on: Bool? }
 struct SaveArgs: Encodable { var config: Config; var secrets: [String: String] }
+struct SecretArgs: Encodable { var name: String }
 
 /// Python を子プロセスとして動かし、1行1件の JSON で会話する。呼び出しも通知もメインスレッドで行う。
 final class Backend {
