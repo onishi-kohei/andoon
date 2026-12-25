@@ -279,11 +279,12 @@ class WorkflowRunTest(Base):
         self.drain(a)
         # 期限だけが待つ。ほかの出来事の「勤務時間外も動かす」は変えない
         self.assertEqual([(r["wf_id"], r["state"]) for r in self.runs()], [("w1", "queued"), ("w2", "done")])
-        a.c.update(workdays=list(range(7)), _start=0, _end=24 * 60)
+        self.later(600)
+        self.morning(a)
         self.drain(a)
-        r = self.runs()[0]
-        # 朝まで待った分を「古い出来事」にも、上限の数え直しにもしない
-        self.assertEqual((r["state"], r["late"]), ("done", 0))
+        # 一晩待っても、知らせるだけなら止めずに出す（古さで確認待ちにするのは、外への書き込みだけ）
+        self.assertEqual(self.runs()[0]["state"], "done")
+        self.assertIn("期限", [n["title"] for n in a.state()["notices"]])
 
     def test_test_run_forces_confirm_and_sample(self):
         a = self.app([])

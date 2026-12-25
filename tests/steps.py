@@ -27,6 +27,7 @@ class World:
     def __init__(self):
         self.dir = tempfile.TemporaryDirectory()
         self.flows, self.conf, self.engine, self.slack = [], dict(ALL_DAY), FakeEngine(), FakeSource()
+        self.jira = FakeSource("atlassian")
         self.notified, self.refused, self._app, self.n = [], None, None, 0
         self.mac, self.mac_log, self.mac_result = None, None, None
         # 表示名 → ID。ids は設定にないチャンネルも含む（定義にだけ書かれた場所を表すため）
@@ -56,7 +57,7 @@ class World:
         if not self._app:
             c = config.parse(dict(self.conf, slack={"channels": dict(self.channels)}))
             self.store = Store(self.dir.name)
-            self._app = core.App(c, self.store, self.engine, [self.slack], self.flows,
+            self._app = core.App(c, self.store, self.engine, [self.slack, self.jira], self.flows,
                                  notify=lambda *a: self.notified.append(a))
         return self._app
 
@@ -174,6 +175,11 @@ def _(w, n):
 @step(r"そのワークフローは勤務時間外も動かす")
 def _(w):
     w.flows[-1]["always"] = True
+
+
+@step(r"そのワークフローは、知らせたあとに確認なしで「(.+)」と返信する")
+def _(w, text):
+    w.flows[-1]["steps"].append(dict(wf.STEP, type="reply", text=text, confirm=False))
 
 
 @step(r"いまは勤務時間外")
@@ -302,13 +308,6 @@ def _(w, key, summary):
     w.drain()
 
 
-@step(r"勤務時間になる")
-def _(w):
-    # 設定を読み直すのではなく、動いているアプリの時計の側（勤務時間の判定）だけを進める
-    w.app.c.update(workdays=list(range(7)), _start=0, _end=24 * 60)
-    w.drain()
-
-
 @step(r"ワークフローの編集画面を開く")
 def _(w):
     w.catalog = wf.catalog(w.app.c)
@@ -391,6 +390,11 @@ def _(w, n):
 def _(w, text):
     got = w.runs("state='waiting'")[0]["pending"]
     assert got == text, "内容は「%s」でした" % got
+
+
+@step(r"Jira への送信は (\d+) 回")
+def _(w, n):
+    assert len(w.jira.sent) == int(n), "送信は %d 回でした: %r" % (len(w.jira.sent), w.jira.sent)
 
 
 @step(r"Slack への送信は (\d+) 回")
