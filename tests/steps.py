@@ -371,6 +371,27 @@ def _(w, name, place):
     w.mac_launch(["--edit", w.mac_name, "--edit-place", cid], "editor:")
 
 
+@step(r"ワークフロー「([^」]+)」の編集画面を、場所の選択肢が1つもない状態で開いて起動する")
+def _(w, name):
+    w.mac_name = next(f["id"] for f in demo.flows() if f["name"] == name)
+    w.mac_launch(["--edit", w.mac_name, "--edit-no-places"], "editor:")
+
+
+@step(r"ワークフローを新しく作り、種類で「自分宛て」のあとに「すべての投稿」を選んで、「保存」を押す")
+def _(w):
+    w.mac_selftest("editor-kinds-all")
+
+
+@step(r"ワークフローを新しく作り、種類で「すべての投稿」のあとに「自分が参加中のスレッド」を選んで、「保存」を押す")
+def _(w):
+    w.mac_selftest("editor-kinds-one")
+
+
+@step(r"ワークフロー「Slack で自分宛て → 返信案を用意」を編集画面で開き、何も変えずに「保存」を押す")
+def _(w):
+    w.mac_selftest("editor-kinds-keep")
+
+
 @step(r"「([^」]+)」に (\S+) から自分宛ての投稿「(.+)」が届く")
 def _(w, channel, sender, text):
     w.arrive(sender, text, tags=("mention",), channel=channel)
@@ -589,6 +610,31 @@ def _(w, n):
     # アプリが、裏側から届いた保存後の定義の文面の行数を1行に書く（App.swift の selfTest）
     got = [x for x in w.mac_output().splitlines() if x.startswith("saved-lines:")]
     assert got == ["saved-lines: %s %s" % (n, n)], "保存された文面の行数の記録は %r でした" % got
+
+
+def saved_kinds(w):
+    # アプリが、裏側から届いた保存後の定義の種類を1行に書く（App.swift の selfTest）
+    got = [x for x in w.mac_output().splitlines() if x.startswith("saved-kinds:")]
+    assert len(got) == 1, "保存された種類の記録は %r でした" % got
+    return got[0].split()[1:]
+
+
+@step(r"保存された定義の種類は、何も選んでいない状態")
+def _(w):
+    assert saved_kinds(w) == [], "保存された種類: %r" % saved_kinds(w)
+
+
+@step(r"保存された定義の種類は((?:「[^」]+」)+)")
+def _(w, labels):
+    keys = {v: k for k, v in wf.EVENTS["slack.message"][1].items()}
+    want = [keys[x] for x in re.findall(r"「([^」]+)」", labels)]
+    assert saved_kinds(w) == want, "保存された種類は %r、期待は %r" % (saved_kinds(w), want)
+
+
+@step(r"編集画面が開いていて、場所の選択肢はなく、設定の案内が出ている")
+def _(w):
+    got = w.mac_editor()
+    assert (got.get("places"), got.get("hint")) == ("0", "true"), "アプリの報告: %s" % w.mac_result
 
 
 @step(r"表示は (\d+) 秒ほどで隠れている")
