@@ -186,6 +186,7 @@ Slack アプリは**1人に1つ**作ってください。共用すると、出�
 | `andoon/socketmode.py` | Slack のリアルタイム受信 |
 | `andoon/engine.py` | Claude Code の呼び出し、権限、費用上限 |
 | `scripts/sync-docs.py` | この README の表のうち、コードから作る部分の生成 |
+| `requirements-ci.txt`、`scripts/lock-ci.py` | CI と手元のチェックの道具（`ruff`）の版とハッシュと、それを作るスクリプト。アプリには入らない |
 
 ## 開発の進め方
 
@@ -196,6 +197,7 @@ Slack アプリは**1人に1つ**作ってください。共用すると、出�
 - 手元で確かめるときは `bash scripts/check.sh`（Mac なら `bash scripts/check.sh mac`）。決まりは `.claude/` にまとめてあります。
 - この README のうち、`<!-- 生成: … -->` で囲んだ表は、コードから `python3 scripts/sync-docs.py` で作ります。手では書き換えません。ずれたまま PR を出しても、自動マージの直前に CI が直します。文章の部分は、変更と同じ PR で直します。
 - 振る舞いの約束は `features/` の日本語のシナリオに書きます。実装は、先にシナリオを書いてから行います（BDD）。
+- アプリは外部ライブラリを使いません。CI と手元のチェックの道具（lint の `ruff`）は、版とハッシュを `requirements-ci.txt` に固定しています。手元では `python3 -m pip install --require-hashes --only-binary :all: -r requirements-ci.txt` で入れ、版を上げるときは `python3 scripts/lock-ci.py ruff==版` で作り直します。CI のアクションは、コミットの SHA で固定しています。更新は Dependabot が PR で知らせ、持ち主が読んでマージします（自動ではマージされません）。
 
 ### 持ち主が GitHub の設定で入れておくもの
 
@@ -205,5 +207,5 @@ Slack アプリは**1人に1つ**作ってください。共用すると、出�
 - **フォークの PR の実行:** 外の人の PR では、持ち主が承認するまで Actions を動かさない（Actions → General →「Require approval for all external contributors」）。
 - **Actions の既定の権限:** `GITHUB_TOKEN` を読み取りだけにする（「Read repository contents and packages permissions」）。書き込みが要るジョブは、`ci.yml` で個別に指定している。
 - **シークレットスキャンと push 保護:** オンにする（Secret scanning、Push protection）。
-- **Dependabot:** アラートをオンにする。
+- **Dependabot:** アラートをオンにする（版の更新の PR は、`.github/dependabot.yml` があれば出る）。
 - **非公開の脆弱性報告:** オンにする（Private vulnerability reporting）。

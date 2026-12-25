@@ -1,0 +1,9 @@
+# CI と手元のチェックで使う道具の、版とハッシュ。アプリには入らない（アプリは外部ライブラリを使わない）。
+# 手で書き換えない。python3 scripts/lock-ci.py 名前==版 で作り直す（.claude/rules/python.md）。
+# 入れ方: python3 -m pip install --require-hashes --only-binary :all: -r requirements-ci.txt
+
+#   c868910abb64  ruff-0.17.8-py3-none-macosx_11_0_arm64.whl
+#   c7bd5ecaa7d7  ruff-0.17.8-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+ruff==0.17.8 \
+    --hash=sha256:c868910abb6414d441e2fd2107c26ab535f54989c9801db3779b15a4a35f92df \
+    --hash=sha256:c7bd5ecaa7d7546b337e0219be60a935b1bb9ef390fa337c7879b691bc022824

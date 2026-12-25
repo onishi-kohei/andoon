@@ -7,6 +7,11 @@ cd "$(dirname "$0")/.."
 PY="${PYTHON:-python3}"
 
 echo "== lint"
+# 手元の ruff の版が CI（requirements-ci.txt）と違うと、手元で通って CI で落ちる・その逆が起きる。
+# 版が違うだけでは止めない（lint はそのまま動かす）。ここと最後で知らせる。ロックファイルが読めない（2）ときは止める
+tools=0
+"$PY" scripts/lock-ci.py --installed || tools=$?
+[ "$tools" -le 1 ] || exit "$tools"
 "$PY" -m ruff check .
 
 echo "== シナリオ（features/）"
@@ -32,3 +37,6 @@ if [ "${1:-}" = mac ]; then
   ANDOON_APP="$PWD/build/Andoon.app/Contents/MacOS/Andoon" "$PY" -W error::SyntaxWarning -m unittest tests/test_features.py -v
 fi
 echo "すべて通りました"
+if [ "$tools" = 1 ]; then
+  echo "ただし、道具の版が CI と違います（上の「== lint」の表示）。lint の結果が CI と違うことがあります"
+fi

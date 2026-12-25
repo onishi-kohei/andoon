@@ -23,15 +23,17 @@ jobs:
         python: ["3.10", "3.13"]  # 3.9 は Mac のジョブで、利用者と同じ /usr/bin/python3 を使って確かめる
     steps:
       # ここから先は PR のコード（テスト、チェック）を動かすので、取り出しのあとに .git/config へトークンを残さない
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: ${{ matrix.python }}
-      # 版は固定する（新しい版の規則で、関係のない PR が急に落ちないように）。上げ方は .claude/rules/python.md
-      - run: python -m pip install --quiet ruff==0.17.8
+      # 道具は、版とハッシュを決めたロックファイルからだけ入れる（差し替えられた配布物や、新しい版が黙って入らないように）。
+      # 上げ方・足し方は .claude/rules/python.md
+      - run: |
+          python -m pip install --quiet --require-hashes --only-binary :all: -r requirements-ci.txt
       - run: bash scripts/check.sh
       - name: 振る舞いを変える PR に、シナリオの変更があるか
         if: github.event_name == 'pull_request'
@@ -58,27 +60,28 @@ jobs:
     steps:
       # PR のコード（テスト、ビルド）を動かすので、取り出しのあとに .git/config へトークンを残さない。
       # 画面の push は、下のステップが URL にトークンを付けて行う
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           persist-credentials: false
       - name: 利用者の Mac と同じ Python でテスト
         run: /usr/bin/python3 --version && /usr/bin/python3 -m unittest discover -s tests
       - name: ビルドと、画面と裏側の会話
         run: |
-          python3 -m pip install --quiet --break-system-packages ruff==0.17.8 || python3 -m pip install --quiet ruff==0.17.8
+          python3 -m pip install --quiet --break-system-packages --require-hashes --only-binary :all: -r requirements-ci.txt ||
+            python3 -m pip install --quiet --require-hashes --only-binary :all: -r requirements-ci.txt
           bash scripts/check.sh mac
       - name: 起動して落ちないことを確かめ、画面を撮る
         run: bash scripts/screens.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         if: always()
         with:
           name: screens
           path: build/screens
           if-no-files-found: warn
       # フォークの PR のトークンは読み取りだけで、push すると必ず失敗する。同じリポジトリの PR と main のときだけ置く
-      # （フォークの PR の画面は、上の成果物 screens から見られる）
+      # （フォークの PR の画面は、上の成果物 screens から見られる）。Dependabot が起こした実行も、トークンが読み取りだけになりうるので置かない
       - name: 画面を screens/ ブランチにも置く（git だけで見られるようにする）
-        if: always() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: always() && (github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'))
         run: |
           name="screens/${PR:+pr-}${PR:-main}"
           cd build/screens && rm -rf .git && git init -q -b "$name"
@@ -90,11 +93,13 @@ jobs:
   automerge:
     name: 自動マージ
     needs: [python, mac]
-    # 自動マージするのは、このリポジトリのブランチから出た PR だけ。フォークの PR は対象にしない
-    # （本人が中身を読んでからマージする。トークンも読み取りだけなので、動かしても失敗する）
+    # 自動マージするのは、このリポジトリのブランチから出た、作者が持ち主の PR だけ。フォークの PR は対象にしない
+    # （本人が中身を読んでからマージする。トークンも読み取りだけなので、動かしても失敗する）。
+    # Dependabot の PR（CI の道具やアクションを差し替える）も、作者が持ち主でないので対象にならない。本人が読んでマージする
     if: >-
       github.event_name == 'pull_request' && !github.event.pull_request.draft &&
       github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == github.repository_owner &&
       !contains(github.event.pull_request.labels.*.name, 'hold')
     runs-on: ubuntu-latest
     permissions:
@@ -104,11 +109,11 @@ jobs:
     steps:
       # gh pr merge が手元のブランチを触らないよう、作業フォルダの直下ではなく src/ に取り出す。
       # このジョブの取り出しはトークンを残す（persist-credentials は既定のまま）。ドキュメントの直しを PR のブランチに push するため
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           path: src
       # ドキュメントの直しを PR のブランチに積むため、CI が確かめた PR の先頭のコミットも pr/ に取り出す
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           path: pr
           ref: ${{ github.event.pull_request.head.sha }}
