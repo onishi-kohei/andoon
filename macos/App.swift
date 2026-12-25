@@ -36,6 +36,8 @@ final class Model: ObservableObject {
     @Published var catalog: Catalog?
     @Published var templates: [Workflow] = []
     @Published var editing: Workflow?
+    /// 一覧で「実行」を開いて、文章を入れているワークフロー
+    @Published var starting: ManualStart?
     @Published var message: String?
     @Published var dead: String?
     @Published var demo = false
@@ -77,6 +79,7 @@ final class Model: ObservableObject {
         drafts = [:]
         catalog = nil
         editing = nil
+        starting = nil
         dead = nil
         message = nil
         let b = Backend()
@@ -125,6 +128,20 @@ final class Model: ObservableObject {
         send("wf_meta", NoArgs()) { [weak self] r in
             if let c = r.catalog { self?.catalog = c }
             if let t = r.templates { self?.templates = t }
+        }
+    }
+
+    /// 一覧の「始める」。始められたら実行の記録へ移り、断られたら文章を残す（理由は message に出る）
+    func pressStart() {
+        guard let args = starting?.press() else { return }
+        send("wf_start", args) { [weak self] r in
+            guard let self, self.starting?.key == args.key else { return }
+            if r.ok {
+                self.starting = nil
+                if self.page == .flows { self.page = .runs }
+            } else {
+                self.starting?.refused()
+            }
         }
     }
 
@@ -232,7 +249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         guard model.demo else { return report(Self.demoOnly) }
         guard ["editor-cancel", "editor-save", "editor-delete", "editor-multiline",
                "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep", "editor-words-return", "editor-words-typing",
-               "editor-switch-service", "editor-switch-jira",
+               "editor-switch-service", "editor-switch-jira", "manual-start", "manual-start-open",
                "secret-toggle", "secret-timeout", "secret-leave",
                "settings-load-failure", "settings-load-retry"].contains(name) else {
             return report("その名前の自己テストはありません")
@@ -259,6 +276,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 return report("見本のワークフローか、場所の選択肢がありません")
             }
             w.trigger.places = [place.key]
+            model.editing = w
+        case "manual-start", "manual-start-open":
+            var w = catalog.blank
+            w.name = "自分で頼む"
             model.editing = w
         case "editor-words-return", "editor-words-typing":
             var w = catalog.blank
@@ -288,6 +309,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 return self.kindsTest(name, open, report)
             case "editor-switch-service", "editor-switch-jira":
                 return self.switchTest(name == "editor-switch-jira" ? "jira.due" : "github.notification", report)
+            case "manual-start", "manual-start-open":
+                return self.manualTest(press: name == "manual-start", report)
             case "editor-words-return":
                 return self.wordsReturnTest(report)
             case "editor-words-typing":
@@ -372,6 +395,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 report(nil)
             }
         }
+    }
+
+    /// きっかけを「自分で始める」にして保存し、一覧の「実行」を開いて、欄に実際に文章を入れる。
+    /// press なら「始める」を続けて2回押し、動いた回数と知らせを標準エラーに書く。押さなければ、開いたまま終える（この画面を CI が撮る）。
+    private func manualTest(press: Bool, _ report: @escaping @MainActor (String?) -> Void) {
+        let model = Model.shared
+        pickEvent("manual") { problem in
+            if let problem { return report(problem) }
+            guard model.demo else { return report(Self.demoOnly) }
+            guard let open = model.editing else { return report("編集画面が開いていません") }
+            model.saveFlow(open, thenTest: false)
+            self.after(3) {
+                guard model.editing == nil else { return report("保存できません: \(model.message ?? "")") }
+                guard let saved = model.state.workflows.first(where: { $0.name == open.name }) else {
+                    return report("保存されたワークフローが見つかりません")
+                }
+                model.starting = ManualStart(id: saved.id)
+                self.after(1.5) {
+                    guard model.demo else { return report(Self.demoOnly) }
+                    guard let area = self.textArea() else { return report("始めるときの文章の欄が見つかりません") }
+                    area.window?.makeFirstResponder(area)
+                    area.scrollToVisible(area.bounds)
+                    area.insertText("来週の会議の案内を作る", replacementRange: area.selectedRange())
+                    guard press else { return self.after(1) { report(model.starting?.ready == true ? nil : "入れた文章が届いていません") } }
+                    self.after(1) {
+                        guard model.demo else { return report(Self.demoOnly) }
+                        model.pressStart()
+                        model.pressStart()
+                        self.after(5) {
+                            let runs = model.state.runs.filter { $0.wfName == open.name && !$0.test }
+                            let notices = model.state.notices.filter { $0.wfName == open.name }
+                            _ = fputs("manual-runs: \(runs.count)\n", stderr)
+                            _ = fputs("manual-notices: \(notices.map(\.text).joined(separator: "|"))\n", stderr)
+                            report(model.starting == nil ? nil : "始まっていません: \(model.message ?? "")")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 画面に出ている複数行の欄（1行の欄が入力中に使うエディタは除く）。
+    private func textArea() -> NSTextView? {
+        func find(_ view: NSView) -> NSTextView? {
+            if let t = view as? NSTextView, t.isEditable, !t.isFieldEditor { return t }
+            for sub in view.subviews { if let t = find(sub) { return t } }
+            return nil
+        }
+        for window in NSApplication.shared.windows where window.isVisible {
+            if let content = window.contentView, let t = find(content) { return t }
+        }
+        return nil
     }
 
     /// 編集画面の「何が起きたら」のメニューで、利用者が選ぶのと同じ項目を選ぶ。切り替わったことを確かめてから続ける。
@@ -1038,6 +1113,7 @@ func eventSymbol(_ key: String) -> String {
     case "jira.updated": return "checklist"
     case "jira.due": return "calendar.badge.clock"
     case "confluence.mention": return "doc.text"
+    case "manual": return "hand.tap"
     default: return "clock"
     }
 }
@@ -1062,6 +1138,7 @@ struct FlowWords {
 
     func condition(_ t: Trigger) -> String {
         if t.event == "schedule" { return "勤務日の \(t.time)" }
+        if t.event == "manual" { return "「実行」を押して、文章を入れたとき" }
         let kind = catalog?.events.first { $0.key == t.event }
         let name: ([Pair]?, String) -> String = { list, key in list?.first { $0.key == key }?.value ?? key }
         var parts: [String] = []
@@ -1140,6 +1217,24 @@ struct FlowsPage: View {
         }
     }
 
+    /// 開いたあとにワークフローが消えた・きっかけが変わったときは、入力欄が出ないので、開いていないものとして扱う
+    private var startOpen: Bool {
+        model.state.workflows.contains { $0.id == model.starting?.id && $0.trigger.event == "manual" }
+    }
+
+    private var startPanel: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("始めるときの文章（1,500字まで。文面の {{body}} に入ります）")
+            MessageArea(label: "始めるときの文章", text: Binding(
+                get: { model.starting?.text ?? "" }, set: { model.starting?.text = $0 }))
+            HStack {
+                Button("始める") { model.pressStart() }.buttonStyle(.borderedProminent)
+                    .disabled(model.starting?.ready != true)
+                Button("やめる") { model.starting = nil }.disabled(model.starting?.sending == true)
+            }
+        }
+    }
+
     private var list: some View {
         let words = FlowWords(catalog: model.catalog)
         return Scroller {
@@ -1213,10 +1308,11 @@ struct FlowEditor: View {
                 addCard
                 Card {
                     Text("動き方").font(.headline)
-                    Toggle("勤務時間外も動かす", isOn: $w.always)
+                    // 自分で始めるものは、いつでもすぐ動くので、選ぶことがない
+                    if w.trigger.event != "manual" { Toggle("勤務時間外も動かす", isOn: $w.always) }
                     Stepper("1時間に\(w.maxPerHour)回まで（暴走を防ぐ上限）", value: $w.maxPerHour, in: 1...120)
                 }
-                Text(verbatim: "文面に差し込める言葉:　" + catalog.vars.map { "{{\($0.key)}} \($0.value)" }.joined(separator: "　"))
+                Text(verbatim: "文面に差し込める言葉:　" + catalog.vars.filter { event?.vars.contains($0.key) ?? true }.map { "{{\($0.key)}} \($0.value)" }.joined(separator: "　"))
                     .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
             }
             Divider()
@@ -1268,6 +1364,10 @@ struct FlowEditor: View {
             }
             if w.trigger.event == "schedule" {
                 TextField("時刻（勤務日のみ）", text: $w.trigger.time, prompt: Text("09:00")).textFieldStyle(.roundedBorder)
+            } else if w.trigger.event == "manual" {
+                Text("保存すると、一覧に「実行」が出ます。押して文章を入れると、すぐ始まります。"
+                     + "文章は資料として渡すので、Claude に何をさせるかは「Claude への依頼」に書いてください。")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
                 if let places = event?.places, !places.isEmpty {
                     choices("場所", all: Narrow.allPlaces(w.trigger.event), places, \.places, \.places)

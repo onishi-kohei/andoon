@@ -21,7 +21,7 @@ guard Narrow.isAll([]), !Narrow.isAll(["mention"]), Narrow.pickAll(["mention", "
 else { print("NG: 「すべて」と個別の選択の切り替えが違います"); exit(3) }
 // きっかけを切り替えると、新しい選択肢にない場所と種類だけが外れる。含む言葉と時刻は変わらない
 func kind(_ key: String, when: [String], places: [String]) -> Catalog.EventKind {
-  .init(key: key, label: key, when: when.map { Pair(key: $0, value: $0) }, places: places.map { Pair(key: $0, value: $0) }, steps: []) }
+  .init(key: key, label: key, when: when.map { Pair(key: $0, value: $0) }, places: places.map { Pair(key: $0, value: $0) }, steps: [], vars: []) }
 let slack = Trigger(event: "slack.message", places: ["C1"], when: ["mention", "thread"], contains: ["障害"], time: "08:30")
 let github = kind("github.notification", when: ["review_requested", "mention"], places: ["acme/api"])
 let due = kind("jira.due", when: ["soon", "due"], places: ["PAY", "OPS"]), clock = kind("schedule", when: [], places: [])
@@ -59,6 +59,17 @@ guard Narrow.allKinds("slack.message") == "すべての投稿", Narrow.allPlaces
       Narrow.placeHint("github.notification")?.contains("「受け取るリポジトリ」") == true,
       Narrow.placeHint("schedule") == nil
 else { print("NG: 「すべて」の言葉か、場所の案内が違います"); exit(3) }
+// 「始める」は、返事を待つ間に押しても1回しか送らない。断られたら文章を残し、同じ番号で押し直せる。開き直すと別の番号になる
+var hand = ManualStart(id: "w1")
+guard !hand.ready, hand.press() == nil else { print("NG: 文章がないのに始められます"); exit(3) }
+hand.text = " \n　"
+guard hand.press() == nil else { print("NG: 空白だけで始められます"); exit(3) }
+hand.text = "案内を作る"
+guard let once = hand.press(), once == StartArgs(id: "w1", text: "案内を作る", key: hand.key), hand.sending, hand.press() == nil
+else { print("NG: 「始める」を続けて押すと、2回送られます"); exit(3) }
+hand.refused()
+guard hand.text == "案内を作る", hand.press() == once, ManualStart(id: "w1").key != hand.key
+else { print("NG: 断られたあとに、同じ番号で押し直せません"); exit(3) }
 print("launch-edit ok")
 // 自己テストの起動引数も、見本データのときだけ効く。本物のデータで動くと、保存してあるワークフローを消す・足す。
 // 断るときは、理由を1行書くだけにする。--edit と並べたときは、同じ編集画面を取り合うので、どちらも動かさない
@@ -66,7 +77,7 @@ func refusal(_ args: [String]) -> [String]? { if case .refused(let lines)? = Lau
 // 最後の1つは、まだない名前。断るかどうかは名前によらないので、あとから足した自己テストも同じ入口で止まる
 let tests = ["editor-cancel", "editor-save", "editor-delete", "editor-multiline",
              "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep", "editor-words-return", "editor-words-typing",
-             "editor-switch-service", "editor-switch-jira",
+             "editor-switch-service", "editor-switch-jira", "manual-start", "manual-start-open",
              "secret-toggle", "secret-timeout", "secret-leave",
              "settings-load-failure", "settings-load-retry", "not-yet-added"]
 guard tests.allSatisfy({ LaunchCheck.read(["Andoon", "--demo", "--selftest", $0]) == .selfTest($0) }),

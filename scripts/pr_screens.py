@@ -48,6 +48,7 @@ UI_PATHS = ("macos/",)  # ここを変えた PR を「画面を変えた PR」�
 LABELS = {
     "notices": "知らせ", "review": "確認待ち", "flows": "ワークフロー", "runs": "実行の記録", "settings": "設定",
     "editor-slack-places": "編集画面（Slack のきっかけ、場所を選ぶ）", "editor-slack-reply": "編集画面（返信の文面）",
+    "manual-start": "ワークフロー（「実行」を開いて文章を入れたところ）",
     "settings-secret-shown": "設定（トークンを1つ表示。見本用の値）",
     "settings-load-failed": "設定（読み込めなかったとき）",
 }

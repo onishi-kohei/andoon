@@ -115,6 +115,24 @@ class WorkflowRunTest(Base):
         a.take([], [("slack:C1:1", time.time(), "あなたが返信しました")])  # 自分の自動返信が届いた
         self.assertEqual(len(a.state()["notices"]), 1)
 
+    def test_started_by_hand_checks_its_input_before_storing(self):
+        w = flow([step("notify", title="{{title}}", text="{{body}}")], event="manual")
+        a = self.app([w])
+        for text, key in (("x" * 100_001, "k1"), (None, "k2"), ("x", ""), ("x", "a b"), ("x", None), ("x", "k" * 65)):
+            with self.assertRaises(ValueError):
+                a.begin(w, text, key)
+        self.assertEqual((self.store.q("SELECT * FROM items"), self.runs()), ([], []))
+        a.begin(w, "  1行目\n\n  2行目 " + "い" * 100, "k4")
+        self.drain(a)
+        n = a.state()["notices"][0]
+        self.assertEqual((n["title"], n["text"][:10], n["url"], n["place"]), ("1行目", "1行目\n\n  2行目", "", ""))
+
+    def test_started_by_hand_does_not_make_the_app_poll_outside_work_hours(self):
+        a = self.app([flow([step("notify", title="x")], event="manual", always=True)], work_hours=["00:00", "00:01"], workdays=[])
+        with mock.patch.object(a, "collect") as collect:
+            a.tick()
+        collect.assert_not_called()
+
     def test_unmatched_event_is_not_stored(self):
         a = self.app([flow([step("notify", title="x")], contains=["障害"])])
         self.assertEqual(a.take([item(body="雑談"), item(uid="slack:C9:1", place_id="C9", body="障害")], []), 1)
@@ -866,6 +884,22 @@ class HostTest(unittest.TestCase):
         flows = {t for op in ("wf_toggle", "wf_save", "wf_delete") for t in ran[op]}
         self.assertEqual((len(flows), len(set(ran["config_save"])), len(set(ran["config_get"]))), (1, 1, 2))
         self.assertEqual(flows & set(ran["config_save"]), set())
+
+    def test_starts_that_overlap_never_exceed_the_hourly_limit(self):
+        h = self.lanes()
+        w = h.do("wf_save", {"workflow": flow([step("notify", title="{{body}}")], event="manual", wid="m", max_per_hour=1)})["workflow"]
+        full = h.app.full
+
+        def slow(w):
+            got = full(w)
+            time.sleep(0.1)  # 上限を見てから動かすまでの間に、次の「始める」が割り込まないこと
+            return got
+        h.app.full = slow
+        h.loop([json.dumps({"id": n, "op": "wf_start", "args": {"id": w["id"], "text": "文章%d" % n, "key": "k%d" % n}}) for n in (1, 2)]
+               + [json.dumps({"id": 3, "op": "wf_start", "args": {"id": "ない", "text": "x", "key": "k3"}})])
+        self.assertEqual(self.replies(h, 3), [1, 2, 3])
+        self.assertEqual([json.loads(x)["ok"] for x in h.out.getvalue().splitlines()], [True, False, False])
+        self.assertEqual([r["title"] for r in h.store.q("SELECT title FROM runs")], ["文章1"])
 
     def test_saves_go_on_after_a_reply_could_not_be_sent(self):
         h = self.lanes()

@@ -150,6 +150,29 @@ enum Narrow {
     }
 }
 
+/// 「自分で始める」のワークフローの「実行」を開いて、文章を入れている状態。
+struct ManualStart: Equatable {
+    var id: String
+    var text = ""
+    /// 開くたびに作る番号。返事が来ずに押し直しても、裏側が同じものと見分けて、2回は動かさない
+    let key = UUID().uuidString
+    private(set) var sending = false
+
+    init(id: String) { self.id = id }
+
+    var ready: Bool { !sending && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    /// 「始める」を押したとき。返事を待つ間にもう一度押しても、何も送らない
+    mutating func press() -> StartArgs? {
+        guard ready else { return nil }
+        sending = true
+        return StartArgs(id: id, text: text, key: key)
+    }
+
+    /// 断られたとき。入れた文章は残し、また押せるようにする
+    mutating func refused() { sending = false }
+}
+
 /// 自動チェック用の起動引数（--selftest 名前、--edit ID）を読んだ結果。
 /// どちらも見本データ（--demo）のときだけ動かす。本物のデータで動くと、自己テストは保存してあるワークフローを
 /// 本当に消したり足したりする。2つを並べたときは、同じ編集画面を取り合うので、どちらも動かさない。
@@ -214,6 +237,8 @@ struct Catalog: Decodable, Equatable {
         var when: [Pair]
         var places: [Pair]
         var steps: [String]
+        /// このきっかけで、文面に差し込める言葉
+        var vars: [String]
     }
     struct StepKind: Decodable, Equatable {
         var key: String
@@ -320,6 +345,7 @@ struct RunArgs: Encodable { var id: Int; var act: String; var text: String? }
 struct FlowArgs: Encodable { var workflow: Workflow }
 struct FlowIdArgs: Encodable { var id: String; var on: Bool? }
 /// demo は、この設定を読んだときの返事にあった印。見本の設定が本当の設定に書かれるのを、裏側でも断るために渡す
+struct StartArgs: Encodable, Equatable { var id: String; var text: String; var key: String }
 struct SaveArgs: Encodable { var config: Config; var secrets: [String: String]; var demo: Bool }
 struct SecretArgs: Encodable { var name: String }
 

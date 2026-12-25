@@ -13,7 +13,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from andoon import config, engine  # noqa: E402
+from andoon import config, engine, sources  # noqa: E402
 from andoon import workflows as wf  # noqa: E402
 
 DAYS = "月火水木金土日"
@@ -77,6 +77,11 @@ def access():
 
 def variables():
     return list(wf.VARS.items())
+
+
+def wf_body_max():
+    """「自分で始める」で入れられる文章の長さ（出来事の本文と同じ上限）。"""
+    return sources.BODY_MAX
 
 
 def default(path):
