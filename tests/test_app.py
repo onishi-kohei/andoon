@@ -23,7 +23,8 @@ class FakeEngine:
         self.text, self.needed, self.calls = text, needed, []
 
     def ask(self, kind, system, prompt, schema, access="text", folder=None, model="haiku", connectors=""):
-        self.calls.append({"prompt": prompt, "access": access, "folder": folder, "model": model, "connectors": connectors})
+        self.calls.append({"system": system, "prompt": prompt, "access": access, "folder": folder, "model": model,
+                           "connectors": connectors})
         return {"text": self.text, "needed": self.needed}
 
 
@@ -293,6 +294,7 @@ class WorkflowRunTest(Base):
         self.drain(a)
         r = self.runs()[0]
         self.assertEqual((r["state"], r["test"]), ("waiting", 1))
+        self.assertIn("試し実行のため", r["note"])  # 見本には送り先がないので、理由まで見ないと送信の失敗と区別できない
         with self.assertRaises(ValueError):
             a.approve(r["id"], "定型")
         self.assertEqual(self.slack.sent, [])
@@ -552,6 +554,84 @@ class GitHubAtlassianTest(Base):
                 s.transition({"issue": "HR-1"}, "進行中")
 
 
+
+class AtlassianSiteTest(unittest.TestCase):
+    """Atlassian のサイトは、メールアドレスと API トークンを付けて送る先。atlassian.net の直下の名前だけを通す。"""
+    GOOD = {"https://acme.atlassian.net": "https://acme.atlassian.net",
+            "https://acme.atlassian.net/": "https://acme.atlassian.net",
+            "HTTPS://Acme-Dev2.ATLASSIAN.NET/": "https://acme-dev2.atlassian.net",
+            "https://a.atlassian.net": "https://a.atlassian.net",
+            "https://" + "a" * 63 + ".atlassian.net": "https://" + "a" * 63 + ".atlassian.net",
+            "": ""}  # 空は「まだ入れていない」。この場合は Atlassian を読みに行かない（build_sources）
+    BAD = ["https://example.com/x.atlassian.net", "https://example.com/.atlassian.net",
+           "https://example.com#.atlassian.net", "https://example.com?.atlassian.net",
+           "https://example.com?x=.atlassian.net", "https://example.com\\.atlassian.net",
+           "https://user:pw@example.com/.atlassian.net", "https://acme.atlassian.net@example.com",
+           "https://example.com@acme.atlassian.net", "https://user:pw@acme.atlassian.net",
+           "https://acme.atlassian.net:443", "https://acme.atlassian.net:8443", "https://example.com:443/.atlassian.net",
+           "http://acme.atlassian.net", "ftp://acme.atlassian.net", "//acme.atlassian.net", "acme.atlassian.net",
+           "https:/acme.atlassian.net", "https:acme.atlassian.net", "https:///acme.atlassian.net",
+           "https://acme.atlassian.net.example.com", "https://atlassian.net.example.com",
+           "https://acme.atlassian.net.", "https://acme.atlassian.net./", "https://acme.atlassian.net//",
+           "https://atlassian.net", "https://.atlassian.net", "https://evilatlassian.net", "https://acme.evilatlassian.net",
+           "https://acme-atlassian.net", "https://acme.atlassianxnet", "https://acme.atlassian-net",
+           "https://a.b.atlassian.net", "https://acme.atlassian.net/wiki", "https://acme.atlassian.net/?x",
+           "https://acme.atlassian.net?x", "https://acme.atlassian.net#x", "https://acme.atlassian.net/#",
+           "https://-acme.atlassian.net", "https://acme-.atlassian.net", "https://ac_me.atlassian.net",
+           "https://" + "a" * 64 + ".atlassian.net", "https://ac%2eme.atlassian.net", "https://ac%me.atlassian.net",
+           " https://acme.atlassian.net", "https://acme.atlassian.net ", "https://ac me.atlassian.net",
+           "https://acme.atlassian.net\n", "\nhttps://acme.atlassian.net", "https://acme.atlassian.net\r\n",
+           "https://acme.atlassian.net\t", "https://acme.atlassian.net\x00", "https://ac\x00me.atlassian.net",
+           "https://example.com/\nhttps://acme.atlassian.net", "https://acme.atlassian.net\u3000",
+           "https://日本.atlassian.net", "https://ａｃｍｅ.atlassian.net", "https://acme.ａｔｌａｓｓｉａｎ.net",
+           "https://acme。atlassian.net", "https://acme.atlassian。net", "https://acme．atlassian．net",
+           "ｈｔｔｐｓ://acme.atlassian.net", "https：//acme.atlassian.net", "https:／／acme.atlassian.net",
+           "https://\u212Aacme.atlassian.net", "https://acme.atlass\u0131an.net", "https://acme.atla\u017fsian.net",
+           "https://acme.atlassian.net\u200b", "https://acmé.atlassian.net", "https://xn--acm-dma.example.com/.atlassian.net",
+           "https://[::1]/.atlassian.net", "https://127.0.0.1/.atlassian.net", "/", "https://"]
+
+    def site(self, v, **kw):
+        return config.parse({"atlassian": {"site": v}}, **kw)["atlassian"]["site"]
+
+    def test_good_sites_are_tidied(self):
+        for v, want in self.GOOD.items():
+            self.assertEqual(self.site(v), want, v)
+
+    def test_everything_else_is_refused(self):
+        for v in self.BAD:
+            with self.assertRaisesRegex(config.ConfigError, "https://会社名.atlassian.net", msg=repr(v)):
+                self.site(v)
+
+    def test_accepted_site_points_only_at_its_own_host(self):
+        """通した値で組み立てた宛先を、標準ライブラリに読ませても、ホストは 名前.atlassian.net で、余計なものが付かない。"""
+        for v in self.GOOD:
+            if v:
+                u = urllib.parse.urlsplit(self.site(v) + "/rest/api/3/myself")
+                self.assertEqual((u.scheme, u.port, u.username, u.password, u.path, u.query, u.fragment),
+                                 ("https", None, None, None, "/rest/api/3/myself", "", ""), v)
+                self.assertEqual(u.netloc, u.hostname)
+                self.assertRegex(u.hostname, r"\A[a-z0-9-]+\.atlassian\.net\Z")
+
+    def test_loose_site_in_file_is_dropped_and_atlassian_is_not_built(self):
+        for v in self.BAD:
+            skipped = []
+            c = config.parse({"atlassian": {"site": v, "email": "e", "jira_projects": ["PAY"]}}, skipped=skipped)
+            self.assertEqual((c["atlassian"]["site"], c["atlassian"]["enabled"], c["atlassian"]["jira_projects"]),
+                             ("", True, ["PAY"]), repr(v))
+            self.assertEqual(len(skipped), 1, repr(v))
+            self.assertIn("atlassian.site", skipped[0])
+            # 「有効」のままでも、サイトが空なら Atlassian の受信側を作らない。空の宛先へは送らない
+            self.assertEqual([s.name for s in host.build_sources(c, None)], [], repr(v))
+
+    def test_site_of_another_type_is_dropped_too(self):
+        for v in (None, 3, ["https://acme.atlassian.net"], {"a": 1}, True):
+            with self.assertRaises(config.ConfigError):
+                self.site(v)
+            skipped = []
+            self.assertEqual(self.site(v, skipped=skipped), "")
+            self.assertIn("atlassian.site", skipped[0])
+
+
 class EngineTest(Base):
     def claude(self, body, **budget):
         p = os.path.join(self.dir.name, "claude")
@@ -575,6 +655,21 @@ class EngineTest(Base):
         con = e.command("s", {}, "haiku", 1, "text", "slack,github")
         self.assertEqual(arg(con, "--allowedTools"), "mcp__slack,mcp__github")
         self.assertFalse({"--safe-mode", "--strict-mcp-config"} & set(con))
+
+    def test_ask_starts_claude_with_the_given_permission(self):
+        # 引数の組み立て（command）だけでなく、実際に起動した claude が受け取った引数と作業場所を見る
+        e = self.claude("print(json.dumps({'is_error':False,'structured_output':{'argv':sys.argv[1:],'cwd':os.getcwd()}}))",
+                        daily_usd=100, monthly_usd=100)
+        folder = os.path.join(self.dir.name, "work")
+        os.mkdir(folder)
+        cap = e.c["budget"]
+        for access, given, model, connectors, usd in (("text", None, "haiku", "", cap["call_usd"]), ("read", folder, "sonnet", "", cap["tool_call_usd"]),
+                                                      ("edit", folder, "opus", "slack", cap["tool_call_usd"]),
+                                                      ("text", folder, "haiku", "", cap["call_usd"])):
+            with self.subTest(access=access, folder=given):
+                got = e.ask("claude", "s", "p", {}, access, given, model, connectors)
+                self.assertEqual(got["argv"], e.command("s", {}, model, usd, access, connectors)[1:])
+                self.assertEqual(os.path.realpath(got["cwd"]), os.path.realpath(e.empty if access == "text" else folder))
 
     def test_call_cost_and_budget(self):
         e = self.claude("print(json.dumps({'is_error':False,'total_cost_usd':0.6,'structured_output':{'in':sys.stdin.read(),'cwd':os.listdir('.')}}))",

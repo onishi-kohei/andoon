@@ -169,6 +169,39 @@ def _(w, name, state):
     w.flows.append(dict(template(name), enabled=state == "有効"))
 
 
+# ひな形にない組み合わせは、空のワークフローに「やること」を1つずつ、行う順に足して作る
+
+@step(r"(Slack の投稿で|決まった時刻に)動くワークフローが(有効|停止中)")
+def _(w, trigger, state):
+    event = {"Slack の投稿で": "slack.message", "決まった時刻に": "schedule"}[trigger]
+    w.flows.append(dict(wf.WORKFLOW, id="w%d" % len(w.flows), name=trigger + "動くワークフロー", enabled=state == "有効",
+                        trigger=dict(wf.TRIGGER, event=event), steps=[]))
+
+
+def add_step(w, kind, **fields):
+    w.flows[-1]["steps"].append(dict(wf.STEP, type=kind, **fields))
+
+
+@step(r"そのワークフローは「([^」]+)」と知らせる")
+def _(w, title):
+    add_step(w, "notify", title=title)
+
+
+@step(r"そのワークフローは Claude に「([^」]+)」と依頼する")
+def _(w, prompt):
+    add_step(w, "claude", prompt=prompt)
+
+
+@step(r"そのワークフローは「([^」]+)」と返信する（確認(あり|なし)）")
+def _(w, text, confirm):
+    add_step(w, "reply", text=text, confirm=confirm == "あり")
+
+
+@step(r"そのワークフローは「([^」]+)」に「([^」]+)」と投稿する（確認(あり|なし)）")
+def _(w, channel, text, confirm):
+    add_step(w, "slack_post", channel=w.cid(channel), text=text, confirm=confirm == "あり")
+
+
 @step(r"Slack のチャンネル「([^」]+)」も設定してある")
 def _(w, name):
     w.channels[w.cid(name)] = name
@@ -209,6 +242,16 @@ def _(w, text):
     w.engine.text = text
 
 
+@step(r"Claude の返事には (\d+) 分かかる")
+def _(w, minutes):
+    ask = w.engine.ask
+
+    def slow(*args, **kwargs):
+        w.later(int(minutes))
+        return ask(*args, **kwargs)
+    w.engine.ask = slow
+
+
 @step(r"Claude は対応不要と判断する")
 def _(w):
     w.engine.needed = False
@@ -217,6 +260,31 @@ def _(w):
 @step(r"Slack への送信は失敗する")
 def _(w):
     w.slack.fail = True
+
+
+@step(r"設定で、読ませてよいフォルダ((?:「[^」]+」)+)を登録してある")
+def _(w, names):
+    for name in re.findall(r"「([^」]+)」", names):
+        path = os.path.join(w.dir.name, "work", name)
+        os.makedirs(path)
+        w.conf.setdefault("work_folders", {})[name] = path
+
+
+# 画面に出る権限の名前 → 定義に書く値
+ACCESS = {label: key for key, label in wf.ACCESS.items()}
+
+
+@step(r"Slack の投稿で Claude を呼ぶワークフローが有効")
+def _(w):
+    w.flows.append({"name": "Claude を呼ぶ", "trigger": {"event": "slack.message"}, "steps": []})
+
+
+@step(r"Claude への依頼「([^」]+)」を足す（(?:権限「([^」]+)」)?(?:、フォルダ「([^」]+)」)?(?:、モデル「([^」]+)」)?(?:、コネクタ「([^」]+)」)?(?:指定なし)?）")
+def _(w, prompt, access, folder, model, connectors):
+    # シナリオに書いた欄だけを入れ、残りは定義の検査（normalize）に埋めさせる。「指定なし」の初期値も本物を確かめるため
+    given = {"access": access and ACCESS[access], "folder": folder, "model": model, "connectors": connectors}
+    st = dict({"type": "claude", "prompt": prompt}, **{k: v for k, v in given.items() if v})
+    w.flows[-1] = wf.normalize(dict(w.flows[-1], steps=w.flows[-1]["steps"] + [st]), None, strict=False)
 
 
 @step(r"見本データでアプリを起動している")
@@ -505,6 +573,13 @@ def _(w, text):
     assert got == text, "内容は「%s」でした" % got
 
 
+@step(r"確認待ちの理由は「(.+)」")
+def _(w, why):
+    # 送信に失敗しても確認待ちになる。止めた理由まで見ないと、守りが働いたのか、たまたま送れなかったのか分からない
+    got = [(r["note"], r["error"]) for r in w.app.state()["runs"] if r["state"] == "waiting"]
+    assert got == [(why + "、実行前に止めています", None)], "確認待ちの理由とエラーは %r でした" % got
+
+
 @step(r"Jira への送信は (\d+) 回")
 def _(w, n):
     assert len(w.jira.sent) == int(n), "送信は %d 回でした: %r" % (len(w.jira.sent), w.jira.sent)
@@ -559,10 +634,37 @@ def _(w, text):
     assert any(text in e for e in errors), "出ているエラーは %r でした" % errors
 
 
+def outside(call):
+    """Claude に渡した文章のうち、資料の囲みの外にあるもの全部。囲みは最初の </data> で閉じるとみなす。"""
+    before, rest = call["prompt"].split("<data>", 1)
+    return "\n".join((call["system"].replace("<data>", ""), before, rest.split("</data>", 1)[1]))
+
+
 @step(r"Claude への依頼文に「(.+)」は含まれない")
 def _(w, text):
-    ask = w.engine.calls[0]["prompt"].split("<data>")[0]
-    assert text not in ask, "依頼文に含まれていました"
+    # 資料より前だけでなく、資料の後ろと、役割の説明（system）も見る
+    assert w.engine.calls, "Claude を呼んでいません"
+    for call in w.engine.calls:
+        assert text not in outside(call), "依頼文に含まれていました: %r" % outside(call)
+
+
+@step(r"Claude への依頼文に「(.+)」が含まれる")
+def _(w, text):
+    assert text in outside(w.engine.calls[0]), "依頼文は %r でした" % outside(w.engine.calls[0])
+
+
+@step(r"Claude を呼んだのは (\d+) 回")
+def _(w, n):
+    assert len(w.engine.calls) == int(n), "呼んだのは %d 回でした" % len(w.engine.calls)
+
+
+@step(r"(\d+) 回目に Claude に渡したのは、権限「([^」]+)」、フォルダ(なし|「[^」]+」)、モデル「([^」]+)」、コネクタ(なし|「[^」]+」)")
+def _(w, n, access, folder, model, connectors):
+    assert len(w.engine.calls) >= int(n), "Claude を呼んだのは %d 回でした" % len(w.engine.calls)
+    got = {k: w.engine.calls[int(n) - 1][k] for k in ("access", "folder", "model", "connectors")}
+    want = {"access": ACCESS[access], "folder": None if folder == "なし" else w.conf["work_folders"][folder[1:-1]],
+            "model": model, "connectors": "" if connectors == "なし" else connectors[1:-1]}
+    assert got == want, "渡したのは %r でした" % got
 
 
 @step(r"Claude に渡した資料に「(.+)」が含まれる")
@@ -1090,6 +1192,60 @@ def _(w):
         ask(w, "secret_show", {"name": name})
     ask(w, "config_get", {})
     assert w.key_reads == [], "読み出しは %r でした" % w.key_reads
+
+
+# ---- 送り先は決まったサービスだけ（features/destinations.feature）----
+# 通信の出口（sources._opener）だけを、記録して断る代役にする。宛先の組み立てと認証ヘッダーは本物のまま動かす。
+
+@step(r"設定画面で Atlassian のサイトを「(.*)」にして保存する")
+def _(w, site):
+    f = form(w)
+    f["atlassian"].update(site=site, email="me@example.org", jira_projects=["PAY"])
+    w.answer = ask(w, "config_save", {"config": f, "secrets": {}})
+    stand_in(w)
+
+
+@step(r"保存は断られ、断りの文に「(.+)」とある")
+def _(w, text):
+    assert not w.answer["ok"] and text in w.answer["error"], "保存の返事は %r でした" % w.answer
+
+
+@step(r"設定ファイルのどこにも「(.+)」は書かれていない")
+def _(w, text):
+    for name in os.listdir(home(w)):
+        if name.startswith("config.json"):
+            with open(os.path.join(home(w), name), encoding="utf-8") as f:
+                assert text not in f.read(), "%s に書かれていました" % name
+
+
+@step(r"設定ファイルに、Atlassian のサイト「(.+)」と Jira のプロジェクト「(.+)」が書かれている")
+def _(w, site, project):
+    put(w, "config.json", {"atlassian": {"site": site, "email": "me@example.org", "jira_projects": [project]}})
+
+
+@step(r"設定どおりの相手に、新着を見に行き、接続も確認する")
+def _(w):
+    w.sent = []
+
+    def refuse(req, timeout=None):
+        w.sent.append((req.full_url, dict(req.header_items())))
+        raise OSError("シナリオでは外へ出ません")
+    w.host.app.sources = host.build_sources(w.host.c, w.store)
+    with mock.patch.object(sources._opener, "open", refuse), mock.patch.object(w.host, "ready"):
+        w.host.app.collect(None)
+        ask(w, "check", {})
+    stand_in(w)
+
+
+@step(r"外への通信は (\d+) 回")
+def _(w, n):
+    assert len(w.sent) == int(n), "通信の宛先は %r でした" % [u for u, _ in w.sent]
+
+
+@step(r"設定画面の Atlassian のサイトは「(.*)」")
+def _(w, site):
+    got = w.host.do("config_get", {})["config"]["atlassian"]["site"]
+    assert got == site, "サイトは %r でした" % got
 
 
 # ---- 送る文面の改行（features/message.feature）----

@@ -57,6 +57,8 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+    outputs:
+      screens: ${{ steps.screens.outputs.sha }}  # 撮った画像のコミット。PR の説明に貼るときに使う
     steps:
       # PR のコード（テスト、ビルド）を動かすので、取り出しのあとに .git/config へトークンを残さない。
       # 画面の push は、下のステップが URL にトークンを付けて行う
@@ -81,18 +83,66 @@ jobs:
       # フォークの PR のトークンは読み取りだけで、push すると必ず失敗する。同じリポジトリの PR と main のときだけ置く
       # （フォークの PR の画面は、上の成果物 screens から見られる）。Dependabot が起こした実行も、トークンが読み取りだけになりうるので置かない
       - name: 画面を screens/ ブランチにも置く（git だけで見られるようにする）
+        id: screens
         if: always() && (github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'))
         run: |
           name="screens/${PR:+pr-}${PR:-main}"
+          url="https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}"
           cd build/screens && rm -rf .git && git init -q -b "$name"
-          git add -A . && git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -q -m "画面: ${{ github.sha }}"
-          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" "$name"
+          git add -A .
+          # PR の説明に貼った画像は、コミットを指している。main の画像は、前のコミットを親にして積み、
+          # 前の画像（どこかの PR の before）がどのブランチからも届かなくなって消えることがないようにする
+          parent=()
+          if [ "$name" = screens/main ] && git fetch -q --depth=1 "$url" screens/main; then
+            parent=(-p FETCH_HEAD)
+          fi
+          sha=$(git -c user.name=ci -c user.email=ci@users.noreply.github.com commit-tree "$(git write-tree)" "${parent[@]}" -m "画面: ${{ github.sha }}")
+          if [ "$name" = screens/main ]; then
+            git push "$url" "$sha:refs/heads/$name"
+          else
+            git push -f "$url" "$sha:refs/heads/$name"
+          fi
+          # 画像が1枚もなければ、説明に貼るコミットは渡さない（「撮れませんでした」と書かせる）
+          if ls ./*.png >/dev/null 2>&1; then echo "sha=$sha" >> "$GITHUB_OUTPUT"; fi
         env:
           PR: ${{ github.event.pull_request.number }}
 
+  screens-note:
+    name: PR の説明に画面の before / after を入れる
+    needs: mac
+    # フォークの PR と Dependabot が起こした実行では動かさない（トークンが読み取りだけになり、画面も screens/ に置かれない。
+    # 上の「画面を置く」ステップと同じ条件）。どちらの PR も、自動マージは作者の条件で動かない。
+    # Mac のジョブが飛ばされたとき（`hold` が付いていて `mac` がない）は、撮った画面がないので一緒に飛ばす。
+    # 自動マージも needs で飛ばされるが、`hold` の間はもともとマージしない。`hold` を外した実行で、全部動く。
+    # Mac のジョブが途中で落ちたときは動かし、撮れた分だけを貼る（撮れていなければ、そう書く）
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' &&
+      needs.mac.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write  # PR の説明を書き換えるため。ほかの書き込みは持たせない
+    steps:
+      # スクリプトにはトークンを GH_TOKEN で渡すので、.git/config には残さない
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      # 説明の書き換えで起きる pull_request の edited は、上の on: の types に入れていないので、CI はやり直しにならない
+      - name: 目印の間だけを書き換える
+        shell: bash
+        run: |
+          # GitHub とのやりとりも、失敗の扱いも、テストのあるスクリプトの中に置く。ここには書き足さない
+          python3 scripts/pr_screens.py --repo "$GITHUB_REPOSITORY" --number "$NUMBER" --after "$AFTER"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          AFTER: ${{ needs.mac.outputs.screens }}
+
   automerge:
     name: 自動マージ
-    needs: [python, mac]
+    # screens-note も待つ。画面の before / after が説明に入っていない PR を、マージしないため
+    needs: [python, mac, screens-note]
     # 自動マージするのは、このリポジトリのブランチから出た、作者が持ち主の PR だけ。フォークの PR は対象にしない
     # （本人が中身を読んでからマージする。トークンも読み取りだけなので、動かしても失敗する）。
     # Dependabot の PR（CI の道具やアクションを差し替える）も、作者が持ち主でないので対象にならない。本人が読んでマージする
@@ -155,15 +205,19 @@ jobs:
             if [ "$try" = 6 ]; then echo "::error::マージできませんでした"; exit 1; fi
             sleep 10
           done
-          # マージした PR の画面を、main の画面として残す（GITHUB_TOKEN でのマージでは main の CI が動かないため）
-          repo="repos/${{ github.repository }}"; pr="screens/pr-${{ github.event.pull_request.number }}"
-          sha=$(gh api "$repo/git/ref/heads/$pr" --jq .object.sha) || exit 0
-          gh api -X PATCH "$repo/git/refs/heads/screens/main" -f sha="$sha" -F force=true --silent ||
-            gh api -X POST "$repo/git/refs" -f ref=refs/heads/screens/main -f sha="$sha" --silent || true
-          gh api -X DELETE "$repo/git/refs/heads/$pr" --silent || true
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.html_url }}
+      # GITHUB_TOKEN でのマージでは main の CI が動かないため、PR で撮った画面を screens/main に積む（中身はスクリプトの説明）。
+      # 失敗しても、次の「Issue を閉じる」まで進める。そのとき screens/pr-番号 は消さずに残るので、貼った画像は切れない
+      - name: マージした PR の画面を、main の画面として残す
+        shell: bash
+        run: |
+          python3 src/scripts/pr_screens.py --repo "$GITHUB_REPOSITORY" --number "$NUMBER" --keep ||
+            echo "::warning::画面を screens/main に移せませんでした。screens/pr-$NUMBER は残してあります"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
       # GITHUB_TOKEN でのマージでは、GitHub は本文の「Closes #番号」の Issue を閉じないので、ここで閉じる
       - name: PR が閉じると書いた Issue を閉じる
         shell: bash
