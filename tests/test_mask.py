@@ -337,8 +337,8 @@ class ClipTest(unittest.TestCase):
         self.assertTrue(sources.clip(text + "x い", 10 ** 7).endswith(self.TAIL))
 
 
-class CutAfterMaskTest(unittest.TestCase):
-    """本文に載せる前に短くする所（それまでの会話、コメント、説明など）でも、伏せてから切る。"""
+class Received(unittest.TestCase):
+    """本物の受信側に、代役の応答を読ませて、出来事を1つ作る。"""
 
     def slack(self, text):
         def fake(method, url, headers, data=None):
@@ -365,6 +365,10 @@ class CutAfterMaskTest(unittest.TestCase):
         with mock.patch.object(sources, "http_json", fake):
             return sources.GitHub({"repos": ["o/r"]}, "t", None)._thread("o/r", {
                 "id": "1", "reason": "comment", "subject": {"title": "x", "url": api + "issues/1", "latest_comment_url": api + "issues/comments/2"}})
+
+
+class CutAfterMaskTest(Received):
+    """本文に載せる前に短くする所（それまでの会話、コメント、説明など）でも、伏せてから切る。"""
 
     def places(self):
         return {"Slack の前の会話": (sources.CONTEXT_MAX, self.slack),
@@ -404,6 +408,95 @@ class CutAfterMaskTest(unittest.TestCase):
             allowed = {id(x) for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef) and fn.name == "clip" for x in ast.walk(fn)}
             cuts = [x.lineno for x in ast.walk(tree) if isinstance(x, ast.Slice) and x.upper and not x.lower and id(x) not in allowed]
             self.assertEqual(cuts, [], "%s: x[:n] ではなく clip(x, n) を使ってください（伏せてから切るため）" % module.__name__)
+
+
+class PersonTest(Received):
+    """人の名前も、出来事にする前に伏せる（受信側ごと）。"""
+    NAMES = {"tanaka@example.com": "[メール]", "田中 tanaka@example.com": "田中 [メール]", "090-1234-5678": "[電話]",
+             "xoxb-1234567890-abcdef": "[認証情報]"}
+    PLAIN = ["佐藤", "Hana Sato", "佐藤 Hana（PdM）/ 決済_2 😀", "sato-h.2", "@sato", "O'Neil, J.", " 前後に空白 ", "token 係", "田中＠大阪"]
+
+    def slack_item(self, name, text="はい", me="自分"):
+        def fake(method, url, headers, data=None):
+            return {"ok": True, "user_id": "ME", "user": {"profile": {"display_name": me if "user=ME" in url else name}}}
+        s = sources.Slack({"channels": {"C1": "dev"}}, "t", None)
+        with mock.patch.object(sources, "http_json", fake):
+            return s.build("C1", {"ts": "2.0", "thread_ts": "1.0", "user": "U", "text": text}, [{"ts": "1.0", "user": "U", "text": "前"}], [])
+
+    def items(self, name):
+        who = {"accountId": "A", "displayName": name}
+
+        def confluence(method, url, headers, data=None):
+            return {"accountId": "ME"} if "myself" in url else {"results": [{"id": 1, "title": "x", "version": {"by": who}, "space": {"key": "DEV", "name": name}}]}
+
+        def github(method, url, headers, data=None):
+            return {"login": "me"} if url.endswith("/user") else {"number": 1, "body": "x", "user": {"login": name}}
+        api = "https://api.github.com/repos/o/r/issues/"
+        conf = {"site": "https://a.atlassian.net", "email": "e", "jira_projects": [], "confluence_spaces": ["DEV"]}
+        out = {"slack": self.slack_item(name), "jira": self.jira(assignee=who, comment={"comments": [{"author": who, "body": "x"}]})}
+        with mock.patch.object(sources, "http_json", confluence):
+            (found, _, _), = sources.Atlassian(conf, "t", mock.Mock(get=lambda k, d: d)).fetch()
+        out["confluence"] = found[0]
+        with mock.patch.object(sources, "http_json", github):
+            out["github"] = sources.GitHub({"repos": ["o/r"]}, "t", None)._thread("o/r", {
+                "id": "1", "reason": "comment", "subject": {"title": "x", "url": api + "1", "latest_comment_url": api + "comments/2"}})
+        return out
+
+    def test_names_are_masked_everywhere_in_the_item(self):
+        for name, want in self.NAMES.items():
+            for service, it in self.items(name).items():
+                self.assertEqual(it["sender"], want, service)
+                for piece in ("tanaka", "example.com", "1234"):
+                    self.assertNotIn(piece, repr(it), (service, name))
+
+    def test_plain_names_do_not_change(self):
+        for name in self.PLAIN:
+            for service, it in self.items(name).items():
+                self.assertEqual(it["sender"], name, service)
+            self.assertIn("佐藤" if name == "佐藤" else name.strip(), self.items(name)["jira"]["body"])
+
+    def test_missing_names_have_the_same_words_as_before(self):
+        got = self.items(None)
+        self.assertEqual([got[k]["sender"] for k in ("jira", "confluence")], ["", ""])
+        self.assertEqual(got["confluence"]["place"], "Confluence")
+        self.assertIn("担当: なし", got["jira"]["body"])
+        self.assertIn("コメント ?: x", got["jira"]["body"])
+        self.assertEqual(got["slack"]["sender"], "U")
+
+    def test_mention_joined_to_other_letters_does_not_leave_a_piece(self):
+        self.assertNotIn("example", self.slack_item("tanaka.t@example.com", "x.y<@U>")["body"])
+        node = {"type": "paragraph", "content": [{"type": "text", "text": "x.y"}, {"type": "mention", "attrs": {"text": "@tanaka.t@example.com"}}]}
+        self.assertNotIn("example", self.jira(description=node)["body"])
+
+    def test_name_does_not_change_who_acted_or_where_to_reply(self):
+        """自分と相手の名前が、伏せると同じになっても、ID で見分ける。返信の宛先も名前によらない。"""
+        def fake(method, url, headers, data=None):
+            return {"ok": True, "user_id": "ME", "messages": [],
+                    "user": {"profile": {"display_name": "me@example.com" if "user=ME" in url else "you@example.com"}}}
+        s = sources.Slack({"channels": {"C1": "dev"}}, "t", None)
+        with mock.patch.object(sources, "http_json", fake):
+            mine, theirs = (s.on_message({"type": "message", "channel": "C1", "user": u, "text": "x", "ts": "2.0"})[0] for u in ("ME", "U"))
+        self.assertEqual((mine, [i["sender"] for i in theirs]), ([], ["[メール]"]))
+        for service, it in self.items("tanaka@example.com").items():
+            plain = self.items("佐藤")[service]
+            self.assertEqual([it[k] for k in ("uid", "version", "place_id", "tags", "url", "meta")],
+                             [plain[k] for k in ("uid", "version", "place_id", "tags", "url", "meta")], service)
+
+    def test_names_are_read_only_through_person(self):
+        """受信側で人の名前を読む所と、sender に入れる所は、どれも person を通す。サービスを足したときの漏れに気づくため。"""
+        with open(sources.__file__, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        ok = {id(x) for c in ast.walk(tree) if isinstance(c, ast.Call) and getattr(c.func, "id", "") == "person" for x in ast.walk(c)}
+        keys = ("displayName", "display_name", "real_name")
+        raw = [x.lineno for x in ast.walk(tree) if isinstance(x, ast.Constant) and x.value in keys and id(x) not in ok]
+        self.assertEqual(raw, [], "人の名前は person(…) を通して読んでください")
+        sent = [v for d in ast.walk(tree) if isinstance(d, ast.Dict) for k, v in zip(d.keys, d.values) if getattr(k, "value", "") == "sender"]
+        sent += [a.value for a in ast.walk(tree) if isinstance(a, ast.Assign) for t in a.targets
+                 if isinstance(t, ast.Subscript) and getattr(t.slice, "value", "") == "sender"]
+        self.assertGreaterEqual(len(sent), 4)
+        # 変数で渡す2つ（Slack の who、GitHub の actor）は、名前を決めてある。上の2つのテストが中身を確かめている
+        self.assertEqual([v.lineno for v in sent if id(v) not in ok and getattr(v, "id", "") not in ("who", "actor")], [],
+                         "sender には person(…) を入れてください")
 
 
 if __name__ == "__main__":
