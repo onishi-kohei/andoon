@@ -38,7 +38,7 @@ Claude の「スケジュール」に、1時間ごとの実行として次の文
 > - CI は成功しているのに自動マージされていない: 本人にマージを頼むコメントを1回だけ書く。
 > - `hold` ラベルの PR は本人の確認待ち。触れない。
 > - `hold` の付いた PR では Mac のジョブは動かない。Mac で確かめる必要があるときだけ `mac` ラベルを付ける（`.claude/rules/issues.md`）。
-> - マージの順番は `.claude/rules/issues.md` の「マージの順番の決まり」に従う（main が進んでいたら、取り込んで push してから `hold` を外す。画面を変えた PR がマージされるまで、ほかの PR はマージしない）。
+> - マージの順番は `.claude/rules/issues.md` の「マージの順番の決まり」に従う（main が進んでいたら、取り込んで push してから `hold` を外す。画面を変えた PR が、取り込んで push してからマージされるまでの間は、ほかの PR をマージしない）。
 >
 > **2. 次に、Issue を進める**
 > - `needs-info` の Issue に本人（onishi-kohei。`author_association` が `OWNER`）の返事が付いていたら、`needs-info` を外して対象に戻す。
