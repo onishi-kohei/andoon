@@ -25,10 +25,11 @@ done
 # アプリが「editor: ok ID …」を書くのは、編集画面が実際に出たあと。待つだけにせず、その行で確かめる。
 #   名前:ワークフローのID:選んでおく場所（なければ空）:場所の選択肢をなくすなら none:開いたあとに選ぶ別のきっかけ（なければ空）
 #   editor-github-kinds は種類の多いきっかけ（ボタンが1行に収まるか）、editor-no-places は設定に受け取る場所が1つもないときの案内、
-#   editor-switched はきっかけを切り替えて場所の選択が外れたときの表示
+#   editor-switched はきっかけを切り替えて場所の選択が外れたときの表示、editor-manual は「自分で始める」を選んだところ
 for shot in "editor-slack-places:t-slack-mention:C1:" "editor-slack-reply:t-slack-canned::" \
             "editor-github-kinds:t-github-review::" "editor-no-places:t-slack-mention::none" \
-            "editor-switched:t-slack-mention:C1::github.notification"; do
+            "editor-switched:t-slack-mention:C1::github.notification" \
+            "editor-manual:t-slack-mention:::manual"; do
   IFS=: read -r name id place none switch <<<"$shot"
   log="build/screens/$name.log"
   "$APP" --demo --edit "$id" ${place:+--edit-place "$place"} ${none:+--edit-no-places} ${switch:+--edit-switch "$switch"} >"$log" 2>&1 &
@@ -50,7 +51,10 @@ for shot in "editor-slack-places:t-slack-mention:C1:" "editor-slack-reply:t-slac
   if [ -n "$none" ] && ! grep -q "^editor: ok $id places=0 .*hint=true" "$log"; then
     echo "NG: $name で、場所の選択肢が残っているか、設定の案内が出ていません"; cat "$log"; status=1
   fi
-  if [ -n "$switch" ] && ! grep -q "^editor: ok $id .*chosen=0 .*widened=true" "$log"; then
+  if [ "$switch" = manual ]; then  # 場所も種類もないきっかけなので、「すべて」になったことは出ない
+    grep -q "^editor: ok $id places=0 chosen=0 hint=false widened=false" "$log" || {
+      echo "NG: $name で、場所が残っているか、場所の案内が出ています"; cat "$log"; status=1; }
+  elif [ -n "$switch" ] && ! grep -q "^editor: ok $id .*chosen=0 .*widened=true" "$log"; then
     echo "NG: $name で、前の場所が残っているか、「すべて」になったことが出ていません"; cat "$log"; status=1
   fi
   grep "^editor: " "$log" || true

@@ -416,8 +416,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                     guard model.demo else { return report(Self.demoOnly) }
                     guard let area = self.textArea() else { return report("始めるときの文章の欄が見つかりません") }
                     area.window?.makeFirstResponder(area)
-                    area.scrollToVisible(area.bounds)
                     area.insertText("来週の会議の案内を作る", replacementRange: area.selectedRange())
+                    if let box = area.enclosingScrollView {
+                        // 一覧のいちばん下にあるので、撮った画像に入るよう、上のボタンと下の流れ図ごと見える所まで送る
+                        box.scrollToVisible(box.bounds.insetBy(dx: 0, dy: -160))
+                    }
                     guard press else { return self.after(1) { report(model.starting?.ready == true ? nil : "入れた文章が届いていません") } }
                     self.after(1) {
                         guard model.demo else { return report(Self.demoOnly) }
