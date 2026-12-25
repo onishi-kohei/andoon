@@ -85,6 +85,15 @@ enum Narrow {
         chosen.filter { $0 != key } + (on ? [key] : [])
     }
 
+    /// 「この言葉を含むときだけ」の欄の文字を、言葉に区切る。言葉の前後の空白と、空の言葉は捨てる
+    static func words(in text: String) -> [String] {
+        text.components(separatedBy: CharacterSet(charactersIn: ",、\n"))
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    /// 区切った言葉を、欄に見せる文字に戻す
+    static func text(of words: [String]) -> String { words.joined(separator: "、") }
+
     /// きっかけごとの、場所の呼び名と、設定画面での入れ先
     private static func place(_ event: String) -> (name: String, section: String, field: String)? {
         switch event {
