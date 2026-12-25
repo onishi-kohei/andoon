@@ -2,7 +2,7 @@
 
 1. 気づいたことを Issue に書く。Claude に進めさせるものには、本人（持ち主）が `claude` ラベルを手で付ける（テンプレートでは付かない）。
 2. 1時間ごとの定期実行で、Claude が、持ち主が立てた `claude` の Issue を古い順に拾い、実装して PR を出す。
-3. CI（lint、テスト、Mac でのビルドと起動、画面の撮影）が通ると、自動でマージされる（このリポジトリのブランチから出た PR だけ。フォークの PR は、本人が読んでマージする）。マージの直前に、README のうちコードから作る部分（`scripts/sync-docs.py`）がずれていれば、CI が直して PR に積む。
+3. CI（lint、テスト、Mac でのビルドと起動、画面の撮影）が通ると、自動でマージされる（このリポジトリのブランチから出た、作者が持ち主の PR だけ。フォークの PR と、Dependabot の更新の PR は、本人が読んでマージする）。マージの直前に、README のうちコードから作る部分（`scripts/sync-docs.py`）がずれていれば、CI が直して PR に積む。
    - 直しを積んだあとは、実行の一覧に、`github-actions[bot]` が起こしたジョブ 0 本の failure の実行が1本残ることがある。CI が落ちたのではないので、気にしなくてよい。
    - 直しを積んだ直後は、マージの1回目が失敗してやり直すことがある。自動でやり直すので、待てばよい。
 4. 画面は `screens/main` ブランチ（PR 中は `screens/pr-番号`）で見られる。フォークの PR の画面は、CI の成果物 `screens` で見る。
@@ -22,7 +22,7 @@ Claude の「スケジュール」に、1時間ごとの実行として次の文
 > 4. GitHub の操作は REST API だけを使う（例: `gh api repos/onishi-kohei/andoon/issues`）。`gh issue`、`gh pr`、`gh label` はこの環境では動かない。`gh run list --repo onishi-kohei/andoon` は使える。
 >
 > **1. まず、開いている PR を片づける**
-> - 片づけるのは、このリポジトリのブランチから出ていて、作者が onishi-kohei の PR だけ（`gh api repos/onishi-kohei/andoon/pulls/番号 --jq '.user.login, .head.repo.full_name'` が `onishi-kohei` と `onishi-kohei/andoon`）。フォークの PR と、ほかの人の PR には触れない: 取り込まない、中のコードを動かさない、CI をやり直さない、実行を承認しない、ラベルを変えない、マージを頼むコメントを書かない。
+> - 片づけるのは、このリポジトリのブランチから出ていて、作者が onishi-kohei の PR だけ（Dependabot の PR も対象外。`gh api repos/onishi-kohei/andoon/pulls/番号 --jq '.user.login, .head.repo.full_name'` が `onishi-kohei` と `onishi-kohei/andoon`）。フォークの PR と、ほかの人の PR には触れない: 取り込まない、中のコードを動かさない、CI をやり直さない、実行を承認しない、ラベルを変えない、マージを頼むコメントを書かない。
 > - CI が失敗している: ジョブのログを読み、同じブランチで直して push する。
 > - Mac のジョブがランナーを割り当てられずに cancelled になっている（注記に "not acquired by Runner"）: コードの問題ではない。`gh api -X POST repos/onishi-kohei/andoon/actions/runs/<id>/rerun-failed-jobs` でやり直す。
 > - 同じ PR を3回直しても通らない: 状況を PR にコメントし、元の Issue に `needs-human` を付ける。
