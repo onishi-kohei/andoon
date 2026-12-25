@@ -25,7 +25,10 @@ Slack・GitHub・Jira・Confluence の出来事を受け取り、利用者が組
 | `tests/bridge/main.swift` | 画面と裏側の会話を、見本データで端から端まで通すテスト |
 | `scripts/check.sh` | チェック一式。CI も同じものを使う |
 | `scripts/sync-docs.py` | README の生成部分（目印で囲んだ表）を、コードから作り直す |
+| `scripts/pr_screens.py` | PR の説明の「画面の変更（before / after）」に、CI が撮った画像を入れる |
 | `scripts/docdata.py` | README と仕様書に載せる一覧を、コードから取り出す |
+| `scripts/lock-ci.py` | CI と手元のチェックの道具のロックファイル（`requirements-ci.txt`）を作る |
+| `requirements-ci.txt` | CI の道具（`ruff`）の版とハッシュ。アプリには入らない |
 
 ## よく使うコマンド
 
@@ -48,4 +51,4 @@ Slack・GitHub・Jira・Confluence の出来事を受け取り、利用者が組
 - 画面の言葉、コメント、コミット、PR、シナリオは日本語。利用者に見える言葉は平易に。
 - コメントは「なぜそうしているか」だけを書く。
 - 例外を握りつぶさない。失敗は画面か記録に出す。
-- 外部ライブラリは足さない（Python は標準ライブラリのみ、Swift は Apple のフレームワークのみ）。
+- 外部ライブラリは足さない（Python は標準ライブラリのみ、Swift は Apple のフレームワークのみ）。CI の道具は `requirements-ci.txt` にだけ足す（`.claude/rules/python.md`）。

@@ -122,9 +122,23 @@ def _days(v):
         raise ConfigError("保存日数は1以上にしてください")
 
 
+# ここへメールアドレスと API トークンを付けて送るので、形をすべて決めておく。「https:// で始まり .atlassian.net で終わる」
+# だけを見ると、パス・?・#・@ の後ろに .atlassian.net を置いた、ほかのホストを指す値が通ってしまう
+_SITE = re.compile(r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.atlassian\.net")
+
+
+def _tidy_site(v):
+    """大文字と、末尾の / 1つだけをそろえる。ほかは直さず、検査（_site）で断る。"""
+    if not v.isascii():
+        return v  # lower() で ASCII の字に化ける字（K など）を、通る形に直してしまわない
+    v = v.lower()
+    return v[:-1] if v.endswith("/") and v != "/" else v  # 「/」だけの値を、空（未設定）に化けさせない
+
+
 def _site(v):
-    if v and not (v.startswith("https://") and v.endswith(".atlassian.net")):
-        raise ConfigError("Atlassian のサイトは https://会社名.atlassian.net の形です")
+    if v and not _SITE.fullmatch(v):
+        raise ConfigError("Atlassian のサイトは https://会社名.atlassian.net の形で入れてください"
+                          "（会社名は英数字とハイフン。後ろにパスなどは付けません）")
 
 
 def _repos(v):
@@ -142,7 +156,7 @@ CHECKS = [(("work_hours",), _hours), (("watch_seconds",), _watch), (("gather_sec
 def parse(raw, skipped=None):
     """skipped を渡すと、読めない項目だけ初期値にして、その名前と理由を控える（ファイルを読むとき用）。"""
     c = _merge(copy.deepcopy(DEFAULTS), raw, skipped=skipped)
-    c["atlassian"]["site"] = c["atlassian"]["site"].rstrip("/")
+    c["atlassian"]["site"] = _tidy_site(c["atlassian"]["site"])
     for keys, check in CHECKS:
         at, default = c, DEFAULTS
         for k in keys[:-1]:

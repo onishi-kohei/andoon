@@ -30,7 +30,7 @@ class World:
         self.flows, self.conf, self.engine, self.slack = [], dict(ALL_DAY), FakeEngine(), FakeSource()
         self.jira = FakeSource("atlassian")
         self.notified, self.refused, self._app, self.n = [], None, None, 0
-        self.mac, self.mac_log, self.mac_result = None, None, None
+        self.mac, self.mac_log, self.mac_result, self.mac_home = None, None, None, None
         # 表示名 → ID。ids は設定にないチャンネルも含む（定義にだけ書かれた場所を表すため）
         self.channels, self.ids = {"C1": "dev"}, {"dev": "C1"}
         self.host, self.undo, self.keychain = None, [], {}
@@ -80,22 +80,34 @@ class World:
         self.app.take([self.last], [])
         self.drain()
 
-    def mac_selftest(self, name, timeout=60):
+    def mac_selftest(self, name, timeout=60, **how):
         """ビルド済みのアプリを見本データで起動し、画面の操作（自己テスト）の結果の行が出るか、終了するまで待つ。"""
         self.mac_name = name
-        self.mac_launch(["--selftest", name], "selftest:", timeout)
+        self.mac_launch(["--selftest", name], "selftest:", timeout, **how)
 
-    def mac_launch(self, args, prefix, timeout=60):
-        """見本データで起動し、標準エラーに prefix で始まる行が出るか、終了するまで待つ。"""
+    def mac_launch(self, args, prefix, timeout=60, demo=True, settle=3):
+        """起動し、標準エラーに prefix で始まる行が出るか、終了するまで待つ。
+
+        見本データ（demo）でないときは、保存先を一時フォルダ（mac_home）に差し替える。
+        差し替えずに起動すると、動かしている Mac の本物の保存先を読み書きしてしまう。
+        """
         assert os.path.isfile(self.mac_app), "ANDOON_APP の場所にアプリがありません: %s" % self.mac_app
+        env = dict(os.environ)
+        if not demo:
+            assert self.mac_home and os.path.isdir(self.mac_home), "見本でないアプリは、保存先を差し替えてから起動します"
+            # 以前の名前の保存先やトークンを、環境から拾わせない
+            env = {k: v for k, v in env.items() if not k.startswith("ANDOON_")}
+            env["ANDOON_HOME"] = self.mac_home
         self.mac_log = open(os.path.join(self.dir.name, "mac.log"), "w+b")
-        self.mac = subprocess.Popen([self.mac_app, "--demo"] + args, stdout=subprocess.DEVNULL, stderr=self.mac_log)
+        self.mac = subprocess.Popen([self.mac_app] + (["--demo"] if demo else []) + args,
+                                    stdout=subprocess.DEVNULL, stderr=self.mac_log, env=env)
         end = time.time() + timeout
         while time.time() < end and self.mac.poll() is None and not self.mac_result:
             time.sleep(0.3)
             self.mac_result = next((x for x in self.mac_output().splitlines() if x.startswith(prefix)), None)
         if self.mac_result:
-            time.sleep(1)  # 結果を書いた直後に落ちる場合も拾う
+            # 結果を書いたあとに落ちる場合も拾う。断られたはずの操作が、遅れて動いていないかを見るときは長めに待つ
+            time.sleep(settle)
 
     def mac_editor(self):
         """「editor: ok ID 名前=値 …」の行を読む。編集画面が出ていなければ、ここで失敗にする。"""
@@ -158,6 +170,39 @@ def _(w, name, state):
     w.flows.append(dict(template(name), enabled=state == "有効"))
 
 
+# ひな形にない組み合わせは、空のワークフローに「やること」を1つずつ、行う順に足して作る
+
+@step(r"(Slack の投稿で|決まった時刻に)動くワークフローが(有効|停止中)")
+def _(w, trigger, state):
+    event = {"Slack の投稿で": "slack.message", "決まった時刻に": "schedule"}[trigger]
+    w.flows.append(dict(wf.WORKFLOW, id="w%d" % len(w.flows), name=trigger + "動くワークフロー", enabled=state == "有効",
+                        trigger=dict(wf.TRIGGER, event=event), steps=[]))
+
+
+def add_step(w, kind, **fields):
+    w.flows[-1]["steps"].append(dict(wf.STEP, type=kind, **fields))
+
+
+@step(r"そのワークフローは「([^」]+)」と知らせる")
+def _(w, title):
+    add_step(w, "notify", title=title)
+
+
+@step(r"そのワークフローは Claude に「([^」]+)」と依頼する")
+def _(w, prompt):
+    add_step(w, "claude", prompt=prompt)
+
+
+@step(r"そのワークフローは「([^」]+)」と返信する（確認(あり|なし)）")
+def _(w, text, confirm):
+    add_step(w, "reply", text=text, confirm=confirm == "あり")
+
+
+@step(r"そのワークフローは「([^」]+)」に「([^」]+)」と投稿する（確認(あり|なし)）")
+def _(w, channel, text, confirm):
+    add_step(w, "slack_post", channel=w.cid(channel), text=text, confirm=confirm == "あり")
+
+
 @step(r"Slack のチャンネル「([^」]+)」も設定してある")
 def _(w, name):
     w.channels[w.cid(name)] = name
@@ -198,6 +243,16 @@ def _(w, text):
     w.engine.text = text
 
 
+@step(r"Claude の返事には (\d+) 分かかる")
+def _(w, minutes):
+    ask = w.engine.ask
+
+    def slow(*args, **kwargs):
+        w.later(int(minutes))
+        return ask(*args, **kwargs)
+    w.engine.ask = slow
+
+
 @step(r"Claude は対応不要と判断する")
 def _(w):
     w.engine.needed = False
@@ -208,10 +263,54 @@ def _(w):
     w.slack.fail = True
 
 
+@step(r"設定で、読ませてよいフォルダ((?:「[^」]+」)+)を登録してある")
+def _(w, names):
+    for name in re.findall(r"「([^」]+)」", names):
+        path = os.path.join(w.dir.name, "work", name)
+        os.makedirs(path)
+        w.conf.setdefault("work_folders", {})[name] = path
+
+
+# 画面に出る権限の名前 → 定義に書く値
+ACCESS = {label: key for key, label in wf.ACCESS.items()}
+
+
+@step(r"Slack の投稿で Claude を呼ぶワークフローが有効")
+def _(w):
+    w.flows.append({"name": "Claude を呼ぶ", "trigger": {"event": "slack.message"}, "steps": []})
+
+
+@step(r"Claude への依頼「([^」]+)」を足す（(?:権限「([^」]+)」)?(?:、フォルダ「([^」]+)」)?(?:、モデル「([^」]+)」)?(?:、コネクタ「([^」]+)」)?(?:指定なし)?）")
+def _(w, prompt, access, folder, model, connectors):
+    # シナリオに書いた欄だけを入れ、残りは定義の検査（normalize）に埋めさせる。「指定なし」の初期値も本物を確かめるため
+    given = {"access": access and ACCESS[access], "folder": folder, "model": model, "connectors": connectors}
+    st = dict({"type": "claude", "prompt": prompt}, **{k: v for k, v in given.items() if v})
+    w.flows[-1] = wf.normalize(dict(w.flows[-1], steps=w.flows[-1]["steps"] + [st]), None, strict=False)
+
+
 @step(r"見本データでアプリを起動している")
 def _(w):
     # 起動は最初の「もし」で行う。行う操作を、起動のときに引数で渡すため
     w.mac_app = os.environ["ANDOON_APP"]
+
+
+@step(r"ワークフローを (\d+) つ保存してある、見本でないアプリを用意している")
+def _(w, n):
+    # 本物の保存先の代わりの一時フォルダ。ここに書かれたかどうかを、アプリの外からファイルで確かめる
+    w.mac_app = os.environ["ANDOON_APP"]
+    w.mac_home = os.path.join(w.dir.name, "home")
+    os.makedirs(w.mac_home)
+    # オフにしておく。起動しただけで動き出すと、何を確かめているのか分からなくなる
+    flows = [dict(copy.deepcopy(t), enabled=False) for t in wf.TEMPLATES[:int(n)]]
+    assert len(flows) == int(n)
+    with open(os.path.join(w.mac_home, wf.FILE), "w", encoding="utf-8") as f:
+        json.dump(flows, f, ensure_ascii=False, indent=1)
+    w.mac_before = mac_saved(w)
+
+
+def mac_saved(w):
+    with open(os.path.join(w.mac_home, wf.FILE), "rb") as f:
+        return f.read()
 
 
 # ---- もし ----
@@ -229,6 +328,22 @@ def _(w):
 @step(r"改行のある文面の返信と投稿を入れたワークフローを編集画面で開き、「保存」を押す")
 def _(w):
     w.mac_selftest("editor-multiline")
+
+
+# 断られたあとに遅れて操作が動いていないかを見るので、自己テストが終わるはずの時間（起動、2秒の待ち、操作）より長く待つ
+REFUSED_SETTLE = 10
+
+
+@step(r"見本データを使わずに、自己テスト「([\w-]+)」を付けて起動する")
+def _(w, name):
+    w.mac_selftest(name, demo=False, settle=REFUSED_SETTLE)
+
+
+@step(r"自己テスト「([\w-]+)」と、ワークフロー「([^」]+)」の編集画面を開く引数を並べて起動する")
+def _(w, name, flow):
+    wid = next(f["id"] for f in demo.flows() if f["name"] == flow)
+    w.mac_name = name
+    w.mac_launch(["--selftest", name, "--edit", wid], "selftest:", settle=REFUSED_SETTLE)
 
 
 @step(r"設定画面で、登録済みのトークンの目のボタンを押して表示し、(もう一度押す|そのまま待つ|別の画面へ移る)")
@@ -431,6 +546,26 @@ def _(w):
     assert w.mac_result == want, "「%s」が出るはずが、%r でした。出力の終わり:\n%s" % (want, w.mac_result, tail)
 
 
+@step(r"自己テストは「([^」]+)」を理由に断られ、アプリは動き続けている")
+def _(w, reason):
+    tail = "\n".join(w.mac_output().splitlines()[-15:])
+    code = w.mac.poll()
+    assert code is None, "アプリが終了しました（終了コード %s）。出力の終わり:\n%s" % (code, tail)
+    want = "selftest: ng %s " % w.mac_name
+    assert (w.mac_result or "").startswith(want) and reason in w.mac_result, \
+        "「%s…%s…」が出るはずが、%r でした。出力の終わり:\n%s" % (want, reason, w.mac_result, tail)
+    # 断ったと書きながら動かしていないか。自己テストと編集画面の「できた」の行が、1つも出ていないこと
+    done = [x for x in w.mac_output().splitlines() if x.startswith(("selftest: ok", "editor: ok", "saved-lines:"))]
+    assert not done, "断ったはずの操作が動いています: %r" % done
+
+
+@step(r"保存先のワークフローのファイルは、起動の前と1文字も変わっていない")
+def _(w):
+    after = mac_saved(w)
+    assert after == w.mac_before, "保存先の %s が書き換わりました。\n前: %s\n後: %s" % (
+        wf.FILE, w.mac_before.decode("utf-8", "replace"), after.decode("utf-8", "replace"))
+
+
 @step(r"保存された返信と投稿の文面は、どちらも (\d+) 行のまま")
 def _(w, n):
     # アプリが、裏側から届いた保存後の定義の文面の行数を1行に書く（App.swift の selfTest）
@@ -466,6 +601,13 @@ def _(w, n):
 def _(w, text):
     got = w.runs("state='waiting'")[0]["pending"]
     assert got == text, "内容は「%s」でした" % got
+
+
+@step(r"確認待ちの理由は「(.+)」")
+def _(w, why):
+    # 送信に失敗しても確認待ちになる。止めた理由まで見ないと、守りが働いたのか、たまたま送れなかったのか分からない
+    got = [(r["note"], r["error"]) for r in w.app.state()["runs"] if r["state"] == "waiting"]
+    assert got == [(why + "、実行前に止めています", None)], "確認待ちの理由とエラーは %r でした" % got
 
 
 @step(r"Jira への送信は (\d+) 回")
@@ -522,10 +664,37 @@ def _(w, text):
     assert any(text in e for e in errors), "出ているエラーは %r でした" % errors
 
 
+def outside(call):
+    """Claude に渡した文章のうち、資料の囲みの外にあるもの全部。囲みは最初の </data> で閉じるとみなす。"""
+    before, rest = call["prompt"].split("<data>", 1)
+    return "\n".join((call["system"].replace("<data>", ""), before, rest.split("</data>", 1)[1]))
+
+
 @step(r"Claude への依頼文に「(.+)」は含まれない")
 def _(w, text):
-    ask = w.engine.calls[0]["prompt"].split("<data>")[0]
-    assert text not in ask, "依頼文に含まれていました"
+    # 資料より前だけでなく、資料の後ろと、役割の説明（system）も見る
+    assert w.engine.calls, "Claude を呼んでいません"
+    for call in w.engine.calls:
+        assert text not in outside(call), "依頼文に含まれていました: %r" % outside(call)
+
+
+@step(r"Claude への依頼文に「(.+)」が含まれる")
+def _(w, text):
+    assert text in outside(w.engine.calls[0]), "依頼文は %r でした" % outside(w.engine.calls[0])
+
+
+@step(r"Claude を呼んだのは (\d+) 回")
+def _(w, n):
+    assert len(w.engine.calls) == int(n), "呼んだのは %d 回でした" % len(w.engine.calls)
+
+
+@step(r"(\d+) 回目に Claude に渡したのは、権限「([^」]+)」、フォルダ(なし|「[^」]+」)、モデル「([^」]+)」、コネクタ(なし|「[^」]+」)")
+def _(w, n, access, folder, model, connectors):
+    assert len(w.engine.calls) >= int(n), "Claude を呼んだのは %d 回でした" % len(w.engine.calls)
+    got = {k: w.engine.calls[int(n) - 1][k] for k in ("access", "folder", "model", "connectors")}
+    want = {"access": ACCESS[access], "folder": None if folder == "なし" else w.conf["work_folders"][folder[1:-1]],
+            "model": model, "connectors": "" if connectors == "なし" else connectors[1:-1]}
+    assert got == want, "渡したのは %r でした" % got
 
 
 def everything_kept(w):
@@ -1074,6 +1243,60 @@ def _(w):
         ask(w, "secret_show", {"name": name})
     ask(w, "config_get", {})
     assert w.key_reads == [], "読み出しは %r でした" % w.key_reads
+
+
+# ---- 送り先は決まったサービスだけ（features/destinations.feature）----
+# 通信の出口（sources._opener）だけを、記録して断る代役にする。宛先の組み立てと認証ヘッダーは本物のまま動かす。
+
+@step(r"設定画面で Atlassian のサイトを「(.*)」にして保存する")
+def _(w, site):
+    f = form(w)
+    f["atlassian"].update(site=site, email="me@example.org", jira_projects=["PAY"])
+    w.answer = ask(w, "config_save", {"config": f, "secrets": {}})
+    stand_in(w)
+
+
+@step(r"保存は断られ、断りの文に「(.+)」とある")
+def _(w, text):
+    assert not w.answer["ok"] and text in w.answer["error"], "保存の返事は %r でした" % w.answer
+
+
+@step(r"設定ファイルのどこにも「(.+)」は書かれていない")
+def _(w, text):
+    for name in os.listdir(home(w)):
+        if name.startswith("config.json"):
+            with open(os.path.join(home(w), name), encoding="utf-8") as f:
+                assert text not in f.read(), "%s に書かれていました" % name
+
+
+@step(r"設定ファイルに、Atlassian のサイト「(.+)」と Jira のプロジェクト「(.+)」が書かれている")
+def _(w, site, project):
+    put(w, "config.json", {"atlassian": {"site": site, "email": "me@example.org", "jira_projects": [project]}})
+
+
+@step(r"設定どおりの相手に、新着を見に行き、接続も確認する")
+def _(w):
+    w.sent = []
+
+    def refuse(req, timeout=None):
+        w.sent.append((req.full_url, dict(req.header_items())))
+        raise OSError("シナリオでは外へ出ません")
+    w.host.app.sources = host.build_sources(w.host.c, w.store)
+    with mock.patch.object(sources._opener, "open", refuse), mock.patch.object(w.host, "ready"):
+        w.host.app.collect(None)
+        ask(w, "check", {})
+    stand_in(w)
+
+
+@step(r"外への通信は (\d+) 回")
+def _(w, n):
+    assert len(w.sent) == int(n), "通信の宛先は %r でした" % [u for u, _ in w.sent]
+
+
+@step(r"設定画面の Atlassian のサイトは「(.*)」")
+def _(w, site):
+    got = w.host.do("config_get", {})["config"]["atlassian"]["site"]
+    assert got == site, "サイトは %r でした" % got
 
 
 # ---- 送る文面の改行（features/message.feature）----

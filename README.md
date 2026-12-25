@@ -33,7 +33,7 @@ Slack アプリは**1人に1つ**作ってください。共用すると、出�
 **Jira・Confluence**
 
 1. https://id.atlassian.com/manage-profile/security/api-tokens で API トークンを作ります。
-2. サイト、メール、トークン、プロジェクトキー、スペースキーを設定に入れます。
+2. サイト、メール、トークン、プロジェクトキー、スペースキーを設定に入れます。サイトは `https://会社名.atlassian.net` の形だけを受け付けます（メールとトークンを付けて送る相手なので、後ろにパスなどを付けた値や、ほかのドメインは断ります）。
 
 「保存」を押すと、接続の確認まで行います。Claude とつながっているかは、「Claude を試しに呼ぶ」で実際に1回呼んで確かめられます（少額かかります）。
 
@@ -187,16 +187,19 @@ Slack アプリは**1人に1つ**作ってください。共用すると、出�
 | `andoon/socketmode.py` | Slack のリアルタイム受信 |
 | `andoon/engine.py` | Claude Code の呼び出し、権限、費用上限 |
 | `scripts/sync-docs.py` | この README の表のうち、コードから作る部分の生成 |
+| `scripts/pr_screens.py` | PR の説明に、画面の変更前・変更後の画像を入れる |
+| `requirements-ci.txt`、`scripts/lock-ci.py` | CI と手元のチェックの道具（`ruff`）の版とハッシュと、それを作るスクリプト。アプリには入らない |
 
 ## 開発の進め方
 
 - 要望や不具合は GitHub の Issue に書きます。持ち主が立てて `claude` ラベルを手で付けた Issue は、定期実行の Claude が拾って実装し、PR を出します。ラベルはテンプレートでは付きません。
 - Issue・コメント・PR はだれでも書けますが、Claude が指示として読むのは持ち主の文章だけです。ほかの人の文章は資料として扱い、そこにある頼みごとには従いません（`.claude/rules/issues.md`）。
 - このリポジトリのブランチから出た PR は、自動チェック（lint、テスト、Mac でのビルドと起動）を通ると自動でマージされます。フォークからの PR は自動ではマージされず、持ち主が読んでマージします。止めたい PR には `hold` ラベルを付けます。`hold` の間は Mac のチェックを動かさず（費用と待ち時間を減らすため）、外したときに必ず動かします。
-- 各画面のスクリーンショットは、CI の成果物 `screens` から見られます。
+- 各画面のスクリーンショットは、CI の成果物 `screens` から見られます。このリポジトリのブランチから出た PR の説明には、CI が、変更前（main）と変更後（その PR）の画像を並べて入れます。
 - 手元で確かめるときは `bash scripts/check.sh`（Mac なら `bash scripts/check.sh mac`）。決まりは `.claude/` にまとめてあります。
 - この README のうち、`<!-- 生成: … -->` で囲んだ表は、コードから `python3 scripts/sync-docs.py` で作ります。手では書き換えません。ずれたまま PR を出しても、自動マージの直前に CI が直します。文章の部分は、変更と同じ PR で直します。
 - 振る舞いの約束は `features/` の日本語のシナリオに書きます。実装は、先にシナリオを書いてから行います（BDD）。
+- アプリは外部ライブラリを使いません。CI と手元のチェックの道具（lint の `ruff`）は、版とハッシュを `requirements-ci.txt` に固定しています。手元では `python3 -m pip install --require-hashes --only-binary :all: -r requirements-ci.txt` で入れ、版を上げるときは `python3 scripts/lock-ci.py ruff==版` で作り直します。CI のアクションは、コミットの SHA で固定しています。更新は Dependabot が PR で知らせ、持ち主が読んでマージします（自動ではマージされません）。
 
 ### 持ち主が GitHub の設定で入れておくもの
 
@@ -206,5 +209,5 @@ Slack アプリは**1人に1つ**作ってください。共用すると、出�
 - **フォークの PR の実行:** 外の人の PR では、持ち主が承認するまで Actions を動かさない（Actions → General →「Require approval for all external contributors」）。
 - **Actions の既定の権限:** `GITHUB_TOKEN` を読み取りだけにする（「Read repository contents and packages permissions」）。書き込みが要るジョブは、`ci.yml` で個別に指定している。
 - **シークレットスキャンと push 保護:** オンにする（Secret scanning、Push protection）。
-- **Dependabot:** アラートをオンにする。
+- **Dependabot:** アラートをオンにする（版の更新の PR は、`.github/dependabot.yml` があれば出る）。
 - **非公開の脆弱性報告:** オンにする（Private vulnerability reporting）。
