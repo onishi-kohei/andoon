@@ -690,6 +690,7 @@ def _(w, name):
 
 CHANNEL = "C0123ABCD"
 OLD_TOKEN = "xoxp-old-0123456789"
+NOW_TOKEN = "xoxp-now-0123456789"
 
 
 def home(w, which="new"):
@@ -859,10 +860,28 @@ def _(w, name):
     put(w, "workflows.json", [dict(a_flow(name), id="w-now")])
 
 
+@step(r"まだ一度も起動していない保存先に、中身が「(.+)」だけの「(.+)」がある")
+def _(w, text, name):
+    fresh(w)
+    put(w, name, text)
+
+
 @step(r"以前の名前のキーチェーンに Slack のトークンがある")
 def _(w):
     home(w)
     w.keychain[("mimawari", "slack")] = OLD_TOKEN
+
+
+@step(r"いまのキーチェーンに Slack のトークンがある")
+def _(w):
+    home(w)
+    w.keychain[(config.SERVICE, "slack")] = NOW_TOKEN
+
+
+@step(r"いまの Slack のトークンは、変わっていない")
+def _(w):
+    # 値は、失敗したときの表示にも出さない
+    assert w.keychain.get((config.SERVICE, "slack")) == NOW_TOKEN, "いまのトークンが書き換わりました"
 
 
 @step(r"アプリを起動する")
