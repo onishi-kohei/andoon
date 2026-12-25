@@ -438,6 +438,13 @@ class SlackTest(Base):
         self.assertEqual((len(got), got[0]["tags"]), (1, ["thread"]))
         self.assertIn("【それまでの会話】", got[0]["body"])
 
+    def test_catch_up_skips_only_my_own_posts(self):
+        # 代役の表示名は全員「佐藤」。ID だけで見分けていることも、あわせて確かめる
+        now = time.time()
+        self.store.set("slack:C1", now - 900)
+        s = self.slack([{"ts": "%f" % (now - 60 - n), "user": u, "text": u} for n, u in enumerate(("ME", "U1"))])
+        self.assertEqual([i["title"] for items, _, _ in s.fetch() for i in items], ["佐藤: U1"])
+
     def test_send_only_to_allowed_channel(self):
         s = self.slack([])
         with self.assertRaises(sources.SourceError):
@@ -553,6 +560,102 @@ class GitHubAtlassianTest(Base):
             with self.assertRaises(sources.SourceError):
                 s.transition({"issue": "HR-1"}, "進行中")
 
+
+
+class OwnActionTest(Base):
+    """安全の約束 6 の細かい場合分け。利用者から見える約束は features/own.feature。"""
+    # どちらも、伏せると同じ文字になる。伏せてから比べると、ほかの人を自分と取り違える
+    LOGIN, OTHER_LOGIN = "090-1234-5678", "080-1234-5678"
+    ID, OTHER_ID = "712020:5d3f1c2a-0123-4567-8901-abcdef012345", "712020:5d3f1c2a-0123-4567-8902-abcdef012345"
+    NOW, BEFORE = "2026-12-24T10:00:00.000+0900", "2026-12-24T09:00:00.000+0900"
+    ISSUE = "https://api.github.com/repos/o/r/issues/1"
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(sources.mask(self.LOGIN), sources.mask(self.OTHER_LOGIN))
+        self.assertEqual(sources.mask(self.ID), sources.mask(self.OTHER_ID))
+        self.down = False  # 自分がだれかの問い合わせだけが失敗する
+        self.comments, self.by, self.actor, self.reason, self.posts = [], None, self.OTHER_LOGIN, "comment", []
+        p = mock.patch.object(sources, "http_json", self.answer)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def answer(self, method, url, headers, data=None):
+        if any(x in url for x in ("/myself", "auth.test")) or url.endswith("/user"):
+            if self.down:
+                raise sources.SourceError("自分がだれか分かりません")
+            return {"accountId": self.ID, "login": self.LOGIN, "ok": True, "user_id": "ME"}
+        if "slack.com" in url:
+            return {"ok": True, "messages": self.posts, "user": {"profile": {"display_name": "佐藤"}}}
+        if "/notifications" in url:
+            return [{"id": "1", "reason": self.reason, "updated_at": self.NOW, "subject": {"title": "x", "type": "Issue", "url": self.ISSUE}}]
+        if url == self.ISSUE:
+            return {"number": 1, "user": {"login": self.actor}}
+        if "content/search" in url:
+            return {"results": [{"id": 1, "title": "x", "version": {"number": 2, "when": self.NOW, "by": self.by}}]}
+        return {"issues": [] if "duedate+%3C%3D" in url else [
+            {"key": "PAY-1", "fields": {"summary": "x", "updated": self.NOW, "comment": {"comments": self.comments}}}]}
+
+    def source(self, name):
+        if name == "slack":
+            return sources.Slack({"channels": {"C1": "dev"}}, "t", self.store)
+        if name == "github":
+            return sources.GitHub({"repos": ["o/r"]}, "t", self.store)
+        return sources.Atlassian({"site": "https://a.atlassian.net", "email": "e", "due_within_days": 2,
+                                  "jira_projects": ["PAY"] if name == "jira" else [],
+                                  "confluence_spaces": ["DEV"] if name == "confluence" else []}, "t", self.store)
+
+    def got(self, name):
+        """(出来事の数, 片づいたものの uid)"""
+        (items, closed, _), = self.source(name).fetch()
+        return len(items), [c[0] for c in closed]
+
+    def test_jira_skips_only_when_my_comment_is_the_last_update(self):
+        def c(uid, at=self.NOW):
+            return {"author": uid and {"accountId": uid, "displayName": "佐藤"}, "updated": at, "body": "x"}
+        mine, others = c(self.ID), c(self.OTHER_ID)
+        for why, comments, want in (
+                ("自分のコメントが最後の更新", [others, mine], (0, ["jira:PAY-1"])),
+                ("自分のコメントのあとに、ほかの更新があった", [c(self.ID, self.BEFORE)], (1, [])),
+                ("自分のコメントのあとに、ほかの人がコメントした", [mine, others], (1, [])),
+                ("書いた人が分からない", [c(None)], (1, []))):
+            with self.subTest(why):
+                self.comments = comments
+                self.assertEqual(self.got("jira"), want)
+
+    def test_confluence_skips_only_my_update(self):
+        for why, by, want in (("自分", self.ID, 0), ("ほかの人", self.OTHER_ID, 1), ("分からない", None, 1)):
+            with self.subTest(why):
+                self.by = by and {"accountId": by, "displayName": "佐藤"}
+                self.assertEqual(self.got("confluence"), (want, []))
+
+    def test_github_skips_only_my_action(self):
+        for why, actor, reason, want in (("自分", self.LOGIN, "comment", 0), ("ほかの人", self.OTHER_LOGIN, "comment", 1),
+                                         ("自分の変更の CI の結果は届ける", self.LOGIN, "ci_activity", 1)):
+            with self.subTest(why):
+                self.actor, self.reason = actor, reason
+                self.assertEqual(self.got("github"), (want, []))
+
+    def test_nothing_is_taken_until_i_am_known(self):
+        """自分がだれか分からない間は、自分の操作かもしれないので扱わない。読んだことにもせず、分かってから読み直す。"""
+        self.comments = [{"author": {"accountId": self.ID}, "updated": self.NOW, "body": "x"}]
+        self.by, self.actor = {"accountId": self.ID}, self.LOGIN
+        now = time.time()
+        self.posts = [{"ts": "%f" % (now - 60), "user": "ME", "text": "x"}]
+        for name, event, key in (("slack", "slack.message", "slack:C1"), ("github", "github.notification", "github:o/r"),
+                                 ("jira", "jira.updated", "jira"), ("confluence", "confluence.mention", "confluence")):
+            with self.subTest(name):
+                self.store.set(key, now - 900)
+                a = self.app([flow([step("notify", title="x")], event=event)])
+                a.sources = [self.source(name)]
+                self.down = True
+                a.collect(None)
+                self.assertIn("自分がだれか分かりません", "".join(a.errors.values()))
+                self.assertEqual((self.store.q("SELECT * FROM items"), self.store.get(key)), ([], now - 900))
+                self.down = False
+                a.collect(None)
+                self.assertEqual((a.errors, self.store.q("SELECT * FROM items")), ({}, []))
+                self.assertGreater(self.store.get(key), now - 900)
 
 
 class AtlassianSiteTest(unittest.TestCase):
