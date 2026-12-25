@@ -957,16 +957,35 @@ def _(w, label, value):
 
 
 NUMBERS = {"見る間隔": ("watch_seconds",), "保存日数": ("retention_days",),
-           "期限の日数": ("atlassian", "due_within_days"), "1日の費用の上限": ("budget", "daily_usd")}
+           "期限の日数": ("atlassian", "due_within_days"), "曜日": ("workdays",), "1日の費用の上限": ("budget", "daily_usd")}
 
 
-@step(r"設定ファイルに、チャンネル「(.+)」と、(見る間隔|保存日数|期限の日数|1日の費用の上限)「(.+)」が書かれている")
+@step(r"設定ファイルに、チャンネル「(.+)」と、(見る間隔|保存日数|期限の日数|曜日|1日の費用の上限)「(.+)」が書かれている")
 def _(w, label, what, value):
     # 手で書いたときの字のまま置く。Python の数を経由すると、1e999 のような書き方が残らない
     text = "1" + "0" * 400 if value == "10の400乗" else value
     for k in reversed(NUMBERS[what]):
         text = '{"%s": %s}' % (k, text)
     put(w, "config.json", '{"slack": {"channels": {"%s": "%s"}}, %s' % (CHANNEL, label, text[1:]))
+
+
+@step(r"設定画面は、数字の項目を整数として受け取れる")
+def _(w):
+    # 画面（macos/Backend.swift の Config）が Int で受け取る項目。Int でない値が1つでもあると、設定の全部を読めない
+    f = form(w)
+    got = [f["watch_seconds"], f["gather_seconds"], f["retention_days"], f["atlassian"]["due_within_days"]] + f["workdays"]
+    bad = [v for v in got if type(v) is not int or not -2 ** 63 <= v < 2 ** 63]
+    assert not bad, "画面が読めない値は %r でした" % bad
+
+
+@step(r"見る間隔は (\d+) 秒")
+def _(w, n):
+    assert w.host.c["watch_seconds"] == int(n), "見る間隔は %r でした" % w.host.c["watch_seconds"]
+
+
+@step(r"動く曜日は「(.)」だけ")
+def _(w, day):
+    assert w.host.c["workdays"] == ["月火水木金土日".index(day)], "動く曜日は %r でした" % w.host.c["workdays"]
 
 
 @step(r"(見る間隔|保存日数|期限の日数|1日の費用の上限)は初期値のまま")

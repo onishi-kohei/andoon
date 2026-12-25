@@ -958,8 +958,60 @@ class KeepSettingsTest(unittest.TestCase):
                     self.assertLess(len(problems[0]), 300)  # 桁の多い値を、そのまま画面に出さない
                     with self.assertRaises(config.ConfigError):
                         config.load()
-        c = config.parse({"watch_seconds": 90.5, "retention_days": 30, "atlassian": {"due_within_days": 0}})
-        self.assertEqual((c["watch_seconds"], c["retention_days"], c["atlassian"]["due_within_days"]), (90.5, 30, 0))
+        c = config.parse({"watch_seconds": 90, "retention_days": 30, "atlassian": {"due_within_days": 0}})
+        self.assertEqual((c["watch_seconds"], c["retention_days"], c["atlassian"]["due_within_days"]), (90, 30, 0))
+
+    def test_integer_settings_are_integers_the_screen_can_read(self):
+        self.home()
+        whole = [(k,) for k, v in config.DEFAULTS.items() if type(v) is int] + [
+            (k, n) for k, d in config.DEFAULTS.items() if isinstance(d, dict) for n, v in d.items() if type(v) is int]
+        self.assertEqual(sorted(whole), [("atlassian", "due_within_days"), ("gather_seconds",), ("retention_days",), ("watch_seconds",)])
+
+        def nest(keys, v):
+            for k in reversed(keys):
+                v = {k: v}
+            return v
+        for keys in whole:
+            for bad in (90.5, 1e300, 2 ** 63, -2 ** 63 - 1, 1e19, "90", True, None):
+                with self.subTest(keys=keys, bad=bad):
+                    self.write(dict(nest(keys, bad), about_me="残る"))
+                    c, problems = config.read()
+                    self.assertEqual({k: v for k, v in c.items() if not k.startswith("_")}, dict(config.DEFAULTS, about_me="残る"))
+                    self.assertEqual(len(problems), 1)
+                    self.assertIn(".".join(keys), problems[0])
+                    self.assertIn("そこだけ初期値で動かしています", problems[0])
+                    self.assertIn("config.json.bak に残しました", problems[0])
+                    with self.assertRaises(config.ConfigError):
+                        config.load()
+            for good in (90, 90.0, 9e1):
+                got = config.parse(nest(keys, good))
+                for k in keys:
+                    got = got[k]
+                self.assertEqual((got, type(got)), (90, int))
+        big = 2 ** 63 - 1  # いままで使えていた大きな値は、画面が読めるかぎり残す
+        self.assertEqual(config.parse({"retention_days": big})["retention_days"], big)
+
+    def test_budget_keeps_fractions(self):
+        # 費用の上限は小数の項目。整数の決まりを広げて、2.5 ドルを初期値の 10 ドルに緩めない
+        self.assertEqual(config.parse({"budget": {"daily_usd": 2.5}})["budget"]["daily_usd"], 2.5)
+
+    def test_unreadable_workdays_never_add_days(self):
+        self.home()
+        for raw, want in ((["月"], []), ([1, "水", 7], [1]), ([0.5, 2.0, -1], [2]), ([True, None, 3], [3]), ([1e300, 4], [4]), ([5, 7], [5]), ([-1, 0], [0])):
+            with self.subTest(raw=raw):
+                self.write({"workdays": raw})
+                c, problems = config.read()
+                self.assertEqual(c["workdays"], want)
+                self.assertEqual([type(x) for x in c["workdays"]], [int] * len(want))
+                self.assertEqual(len(problems), 1)
+                self.assertIn("workdays（曜日は 0（月）から 6（日）の整数で書いてください。読めた曜日だけを使います）", problems[0])
+                self.assertIn("そこだけ初期値（曜日は読めた分）で動かしています", problems[0])
+                with self.assertRaises(config.ConfigError):
+                    config.load()
+        for fine in ([], [6, 0], [0.0, 1]):
+            self.write({"workdays": fine})
+            c, problems = config.read()
+            self.assertEqual((c["workdays"], problems), ([int(x) for x in fine], []))
 
     def test_read_survives_any_shape(self):
         self.home()
