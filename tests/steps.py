@@ -552,6 +552,25 @@ def _(w):
     put(w, "config.json", '{"slack": {"channels": {"%s": "決済"' % CHANNEL)
 
 
+@step(r"前に退避した「(.+)」に「(.+)」が書かれている")
+def _(w, name, text):
+    put(w, name, text)
+
+
+@step(r"保存先に退避のファイルを作れない")
+def _(w):
+    home(w)
+    real = os.open
+
+    def full(path, *a, **k):
+        if ".bak" in os.path.basename(str(path)):
+            raise OSError(28, "No space left on device", str(path))
+        return real(path, *a, **k)
+    p = mock.patch.object(os, "open", full)
+    p.start()
+    w.undo.append(p.stop)
+
+
 @step(r"ワークフローのファイルに、「(.+)」と、読めない定義「(.+)」が書かれている")
 def _(w, name, broken):
     put(w, "workflows.json", [dict(a_flow(name), id="w-ok"),
@@ -685,6 +704,24 @@ def _(w, name, text):
     assert os.path.exists(p), "%s がありません" % name
     with open(p, encoding="utf-8") as f:
         assert text in f.read(), "%s に含まれていませんでした" % name
+
+
+def backups(w, name):
+    return sorted(n for n in os.listdir(home(w)) if n.startswith(name + ".bak"))
+
+
+@step(r"「(.+)」の退避のどれかに「(.+)」が残っている")
+def _(w, name, text):
+    for n in backups(w, name):
+        with open(os.path.join(home(w), n), encoding="utf-8") as f:
+            if text in f.read():
+                return
+    raise AssertionError("退避 %r のどれにも含まれていませんでした" % backups(w, name))
+
+
+@step(r"「(.+)」の退避は (\d+) つだけ")
+def _(w, name, n):
+    assert len(backups(w, name)) == int(n), "退避は %r でした" % backups(w, name)
 
 
 @step(r"記録に「(.+)」が残っている")
@@ -983,6 +1020,18 @@ def _(w):
     run = [r for r in w.host.app.state()["runs"] if r["state"] == "waiting"][0]
     w.host.do("run", wire({"id": run["id"], "act": "approve", "text": run["pending"]}))
     w.drain()
+
+
+@step(r"保存したそのワークフローを、画面から試す")
+def _(w):
+    # 画面の「試す」と同じ口。保存してある定義で動くので、保存で文面が変わっていれば、ここにも出る
+    w.host.do("wf_test", {"id": w.saved["id"]})
+    w.drain()
+
+
+@step(r"「([^」]+)」に (\S+) から投稿" + LINES + r"が届く")
+def _(w, channel, sender, quoted, n):
+    w.arrive(sender, lines(quoted, n), channel=channel)
 
 
 @step(r"ワークフロー「([^」]+)」の「([^」]+)」の(文面|依頼文)は" + LINES)
