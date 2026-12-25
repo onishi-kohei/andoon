@@ -41,7 +41,7 @@ none = lambda *_: 'なし'
 SETTINGS = [
  ('Slackのチャンネル', ['slack.channels'], none, 'チャンネルIDと表示名'),
  ('GitHubのリポジトリ', ['github.repos'], none, '`会社名/リポジトリ名`'),
- ('Atlassianのサイト', ['atlassian.site', 'atlassian.email'], none, '`https://会社名.atlassian.net`'),
+ ('Atlassianのサイト', ['atlassian.site', 'atlassian.email'], none, '`https://会社名.atlassian.net` の形だけ（会社名は英数字とハイフン）'),
  ('Jiraのプロジェクト', ['atlassian.jira_projects'], none, 'プロジェクトキー'),
  ('Confluenceのスペース', ['atlassian.confluence_spaces'], none, 'スペースキー'),
  ('期限の何日前から出来事にするか', ['atlassian.due_within_days'], lambda: '%d日' % d('atlassian.due_within_days'), '0〜14日'),
@@ -201,7 +201,8 @@ sec('links', '連携と権限', '返信や更新を使うなら、書き込み�
   ['GitHub','Personal access token（classic）','`notifications` `repo`','通知・PR・Issueの読み取り、コメント'],
   ['Jira','メールとAPIトークン','本人の権限と同じ','課題の検索、コメント、状態の変更'],
   ['Confluence','メールとAPIトークン','本人の権限と同じ','ページとコメントの検索']]),
- ul('GitHubの通知のAPIはclassicトークンでしか使えない。`repo` 権限は、本人が触れるすべてのリポジトリに及ぶ。アプリが読むのは設定したリポジトリだけである。','Slackアプリは1人に1つ作る。共用すると出来事が誰か1人のMacにしか届かない。','返信や投稿を使わないなら、Slackの `chat:write` は外してよい。'),
+ ul('GitHubの通知のAPIはclassicトークンでしか使えない。`repo` 権限は、本人が触れるすべてのリポジトリに及ぶ。アプリが読むのは設定したリポジトリだけである。','Slackアプリは1人に1つ作る。共用すると出来事が誰か1人のMacにしか届かない。','返信や投稿を使わないなら、Slackの `chat:write` は外してよい。',
+    'JiraとConfluenceへは、メールとAPIトークンを付けて、設定したAtlassianのサイトにだけ送る。サイトは `https://会社名.atlassian.net` の形だけを受け付け、パス・ポート・`@`・`?`・`#` の付いた値や、ほかのドメインは断る（大文字は小文字に、末尾の `/` は取り除いてそろえる）。設定ファイルにそうした値が書かれていたときは、その項目を空として扱い、JiraとConfluenceは読みに行かず、画面に出す。'),
  h('登録したトークンの確認'),
  p('トークンはキーチェーンにだけ置き、登録後は入力欄に出さない。設定画面の各トークンの右にある目のボタンを本人が押したときだけ、その項目の値を裏側がキーチェーンから読み、押した操作への返事として1回だけ画面に渡す。未登録の項目のボタンは押せない。'),
  ul('表示は1度に1項目。30秒たつ、もう一度押す、別の項目のボタンを押す、設定画面を離れる、ウィンドウを閉じる、アプリが後ろに回る、Macや画面が眠る、のどれかで隠す。隠すときに、画面が持っていた値を捨てる。',

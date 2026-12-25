@@ -1148,6 +1148,60 @@ def _(w):
     assert w.key_reads == [], "読み出しは %r でした" % w.key_reads
 
 
+# ---- 送り先は決まったサービスだけ（features/destinations.feature）----
+# 通信の出口（sources._opener）だけを、記録して断る代役にする。宛先の組み立てと認証ヘッダーは本物のまま動かす。
+
+@step(r"設定画面で Atlassian のサイトを「(.*)」にして保存する")
+def _(w, site):
+    f = form(w)
+    f["atlassian"].update(site=site, email="me@example.org", jira_projects=["PAY"])
+    w.answer = ask(w, "config_save", {"config": f, "secrets": {}})
+    stand_in(w)
+
+
+@step(r"保存は断られ、断りの文に「(.+)」とある")
+def _(w, text):
+    assert not w.answer["ok"] and text in w.answer["error"], "保存の返事は %r でした" % w.answer
+
+
+@step(r"設定ファイルのどこにも「(.+)」は書かれていない")
+def _(w, text):
+    for name in os.listdir(home(w)):
+        if name.startswith("config.json"):
+            with open(os.path.join(home(w), name), encoding="utf-8") as f:
+                assert text not in f.read(), "%s に書かれていました" % name
+
+
+@step(r"設定ファイルに、Atlassian のサイト「(.+)」と Jira のプロジェクト「(.+)」が書かれている")
+def _(w, site, project):
+    put(w, "config.json", {"atlassian": {"site": site, "email": "me@example.org", "jira_projects": [project]}})
+
+
+@step(r"設定どおりの相手に、新着を見に行き、接続も確認する")
+def _(w):
+    w.sent = []
+
+    def refuse(req, timeout=None):
+        w.sent.append((req.full_url, dict(req.header_items())))
+        raise OSError("シナリオでは外へ出ません")
+    w.host.app.sources = host.build_sources(w.host.c, w.store)
+    with mock.patch.object(sources._opener, "open", refuse), mock.patch.object(w.host, "ready"):
+        w.host.app.collect(None)
+        ask(w, "check", {})
+    stand_in(w)
+
+
+@step(r"外への通信は (\d+) 回")
+def _(w, n):
+    assert len(w.sent) == int(n), "通信の宛先は %r でした" % [u for u, _ in w.sent]
+
+
+@step(r"設定画面の Atlassian のサイトは「(.*)」")
+def _(w, site):
+    got = w.host.do("config_get", {})["config"]["atlassian"]["site"]
+    assert got == site, "サイトは %r でした" % got
+
+
 # ---- 送る文面の改行（features/message.feature）----
 # 画面と同じく、選択肢（wf_meta）のひな形から定義を作り、保存の口（wf_save）を通す。定義を直接は書き込まない。
 
