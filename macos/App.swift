@@ -50,6 +50,13 @@ final class Model: ObservableObject {
     @Published var cover = 0
     /// 自動チェックが、設定画面の目のボタンと同じ処理を頼む口。項目の名前だけを運ぶ。見本データのときだけ効く
     @Published var eye: EyePress?
+    /// 裏側を起動するたびに進める。設定画面が、前の裏側から読んだ設定を捨てるきっかけにする
+    @Published private(set) var launch = 0
+    /// 設定画面に、設定の読み直しを頼むたびに進める
+    @Published var reread = 0
+    /// 設定画面にいま出ているものと、「保存」が押せるか。自動チェックが確かめるのに使う
+    var settingsShown: SettingsShown?
+    var settingsSavable = false
     var openMain: (() -> Void)?
     private var backend: Backend?
 
@@ -62,6 +69,7 @@ final class Model: ObservableObject {
         backend?.onNotify = nil
         backend?.stop()
         self.demo = demo
+        launch += 1
         cover += 1  // 裏側を入れ替えるので、前の裏側から取った値は見せたままにしない
         state = AppState()
         drafts = [:]
@@ -86,16 +94,25 @@ final class Model: ObservableObject {
         loadMeta()
     }
 
-    func stop() { backend?.stop() }
+    func stop(quietly: Bool = true) { backend?.stop(quietly: quietly) }
+
+    /// 設定画面の「もう一度読み込む」。裏側が止まっていれば読み直しても同じなので、動かし直す（画面は launch を見て読み直す）
+    func retrySettings() {
+        if dead != nil { start(demo: demo) } else { reread += 1 }
+    }
 
     func pressEye(_ name: String) { eye = EyePress(name: name, n: (eye?.n ?? 0) + 1) }
 
     func send<A: Encodable>(_ op: String, _ args: A, done: @escaping @MainActor (Reply) -> Void = { _ in }) {
         message = nil
         guard let backend else { return }
-        backend.send(op, args) { [weak self] r in
+        backend.send(op, args) { [weak self, weak backend] r in
             MainActor.assumeIsolated {
-                if !r.ok { self?.message = r.error }
+                // 待っている間に裏側が入れ替わったら、前の裏側の返事（見本の設定など）は渡さない。いまの画面にも理由は出さない
+                guard let self, let backend, self.backend === backend else {
+                    return done(Reply(ok: false, error: "裏側を動かし直したので、前の結果は使いませんでした"))
+                }
+                if !r.ok { self.message = r.error }
                 done(r)
             }
         }
@@ -213,10 +230,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         guard model.demo else { return report(Self.demoOnly) }
         guard ["editor-cancel", "editor-save", "editor-delete", "editor-multiline",
                "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep", "editor-words-return", "editor-words-typing",
-               "secret-toggle", "secret-timeout", "secret-leave"].contains(name) else {
+               "secret-toggle", "secret-timeout", "secret-leave",
+               "settings-load-failure", "settings-load-retry"].contains(name) else {
             return report("その名前の自己テストはありません")
         }
         if name.hasPrefix("secret-") { return secretTest(name, report: report) }
+        if name.hasPrefix("settings-") { return settingsTest(name, report: report) }
         // 見本データ（選択肢とワークフロー）が届き、ウィンドウが出るまで待つ
         guard let catalog = model.catalog, let saved = model.state.workflows.first, mainWindows > 0 else {
             if tries == 0 { return report("見本データかウィンドウの用意ができませんでした") }
@@ -418,6 +437,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                             _ = fputs("secret-hidden-after: \(Int(Date().timeIntervalSince(start).rounded()))\n", stderr)
                             report(hidden ? nil : "時間がたっても隠れません")
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 設定の読み込みに失敗したときの設定画面の自己テスト。設定が出てから裏側を止め、同じ画面のまま読み直させる。
+    ///   settings-load-failure: 失敗の画面のまま終える（この画面を CI が撮る） ／ settings-load-retry: 続けて「もう一度読み込む」を押す
+    private func settingsTest(_ name: String, report: @escaping @MainActor (String?) -> Void) {
+        let model = Model.shared
+        func wait(_ what: String, tries: Int = 150, _ met: @escaping @MainActor () -> Bool, _ next: @escaping @MainActor () -> Void) {
+            // 裏側を止める・動かし直す操作の前に、毎回見本かを確かめる
+            guard model.demo else { return report(Self.demoOnly) }
+            if met() { return next() }
+            if tries == 0 { return report("\(what)が、時間内に確かめられませんでした") }
+            after(0.2) { wait(what, tries: tries - 1, met, next) }
+        }
+        func shows(_ want: SettingsShown, savable: Bool) -> Bool {
+            model.page == .settings && model.settingsShown == want && model.settingsSavable == savable && mainWindows > 0
+        }
+        func note() {
+            _ = fputs("settings: \(model.settingsShown?.rawValue ?? "none") savable=\(model.settingsSavable)\n", stderr)
+        }
+        model.page = .settings
+        wait("設定が出ること", { shows(.ready, savable: true) }) {
+            note()
+            model.stop(quietly: false)
+            wait("裏側が止まること", { model.dead != nil }) {
+                model.reread += 1
+                wait("読み込めなかったと出ること", { shows(.failed, savable: false) }) {
+                    note()
+                    guard name == "settings-load-retry" else { return report(nil) }
+                    model.retrySettings()
+                    wait("もう一度読み込んだ設定が出ること", { shows(.ready, savable: true) }) {
+                        note()
+                        report(nil)
                     }
                 }
             }
@@ -1327,10 +1382,12 @@ struct EyePress: Equatable {
     var n: Int
 }
 
+enum SettingsShown: String { case loading, failed, ready }
+
 @MainActor
 struct SettingsPage: View {
     @EnvironmentObject var model: Model
-    @State private var config: Config?
+    @State private var loaded = LoadedSettings()
     @State private var saved: [String: Bool] = [:]
     @State private var secrets: [String: String] = [:]
     /// 目のボタンで表示している値。この画面の中だけで持ち、隠すときに捨てる。Model にも、裏側の状態にも置かない
@@ -1347,10 +1404,13 @@ struct SettingsPage: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let loaded = config {
-                form(present($config, or: loaded))
+            if let config = loaded.config {
+                form(present($loaded.config, or: config)).onAppear { model.settingsShown = .ready }
+            } else if let why = loaded.error {
+                failure(why).onAppear { model.settingsShown = .failed }
+                Spacer()
             } else {
-                Text("読み込んでいます").padding(24)
+                Text("読み込んでいます").padding(24).onAppear { model.settingsShown = .loading }
                 Spacer()
             }
             Divider()
@@ -1361,9 +1421,10 @@ struct SettingsPage: View {
                 Button("接続を確認") { check() }
                 Button("保存") { save() }.buttonStyle(.borderedProminent).keyboardShortcut("s")
             }
-            .disabled(working || config == nil)
+            .disabled(!usable)
             .padding(14)
         }
+        .onChange(of: usable) { on in model.settingsSavable = on }
         .onAppear {
             onScreen = true
             load()
@@ -1371,11 +1432,31 @@ struct SettingsPage: View {
         .onDisappear {
             onScreen = false
             hide()
+            model.settingsShown = nil
+            model.settingsSavable = false
         }
-        .onChange(of: model.demo) { _ in load() }
+        .onChange(of: model.launch) { _ in
+            working = false  // 前の裏側に頼んだ操作の返事は、もう来ない
+            if loaded.needsReload(demo: model.demo) { load() }
+        }
+        .onChange(of: model.reread) { _ in load() }
         .onChange(of: model.cover) { _ in hide() }
         // 自動チェック用。見本データ（作りものの値）のときだけ受け付ける
         .onChange(of: model.eye) { press in if let press, model.demo { toggle(press.name) } }
+    }
+
+    /// 下のボタン（保存、接続の確認）を押せるか。設定を読めていない間は押せない
+    private var usable: Bool { !working && loaded.config != nil }
+
+    private func failure(_ why: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("設定を読み込めませんでした", systemImage: "exclamationmark.triangle").font(.headline)
+            Text(why).foregroundStyle(.red).textSelection(.enabled)
+            Text("読み込めるまで、ここからは保存できません。保存してある設定は、そのまま残っています。").foregroundStyle(.secondary)
+            Button("もう一度読み込む") { model.retrySettings() }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(24)
     }
 
     private func form(_ c: Binding<Config>) -> some View {
@@ -1545,12 +1626,16 @@ struct SettingsPage: View {
 
     private func load() {
         checks = []
+        saved = [:]
+        secrets = [:]
+        hide()
+        let mine = loaded.begin()
         model.send("config_get", NoArgs()) { r in
-            guard let c = r.config else { return }
-            config = c
+            guard loaded.finish(mine, r), let c = loaded.config else {
+                if loaded.error != nil { model.message = nil }  // 同じ理由を、画面の中に出している
+                return
+            }
             saved = r.saved ?? [:]
-            secrets = [:]
-            hide()
             projects = c.atlassian.jiraProjects.joined(separator: "、")
             spaces = c.atlassian.confluenceSpaces.joined(separator: "、")
             repos = c.github.repos.joined(separator: "、")
@@ -1558,12 +1643,12 @@ struct SettingsPage: View {
     }
 
     private func save() {
-        guard var c = config else { return }
+        guard var c = loaded.config else { return }
         c.atlassian.jiraProjects = split(projects)
         c.atlassian.confluenceSpaces = split(spaces)
         c.github.repos = split(repos)
         working = true
-        model.send("config_save", SaveArgs(config: c, secrets: secrets)) { r in
+        model.send("config_save", SaveArgs(config: c, secrets: secrets, demo: loaded.demo)) { r in
             working = false
             if r.ok {
                 load()

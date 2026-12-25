@@ -353,6 +353,16 @@ def _(w, then):
     w.mac_selftest(name, timeout=120 if name == "secret-timeout" else 60)
 
 
+@step(r"設定画面を開いたあとで裏側が止まり、設定を読み直す")
+def _(w):
+    w.mac_selftest("settings-load-failure")
+
+
+@step(r"設定画面を開いたあとで裏側が止まり、読み込めなかった画面で「もう一度読み込む」を押す")
+def _(w):
+    w.mac_selftest("settings-load-retry")
+
+
 @step(r"ワークフロー「([^」]+)」の編集画面を、場所「([^」]+)」を選んだ状態で開いて起動する")
 def _(w, name, place):
     # 起動の引数には ID を渡す。シナリオには、利用者が画面で見る名前を書く
@@ -649,6 +659,14 @@ def _(w):
     after = mac_saved(w)
     assert after == w.mac_before, "保存先の %s が書き換わりました。\n前: %s\n後: %s" % (
         wf.FILE, w.mac_before.decode("utf-8", "replace"), after.decode("utf-8", "replace"))
+
+
+@step(r"設定画面は、(読み込めなかったことを出していて、「保存」は押せない|設定の中身を出していて、「保存」が押せる)")
+def _(w, want):
+    # アプリが、描かれた画面の種類と、「保存」が押せるかを、変わるたびに1行書く（App.swift の settingsTest）。最後の行がいまの画面
+    got = [x for x in w.mac_output().splitlines() if x.startswith("settings: ")]
+    line = "settings: failed savable=false" if want.startswith("読み込めなかった") else "settings: ready savable=true"
+    assert got and got[-1] == line, "「%s」のはずが、設定画面の記録は %r でした" % (line, got)
 
 
 @step(r"保存された返信と投稿の文面は、どちらも (\d+) 行のまま")
@@ -1122,6 +1140,17 @@ def _(w):
         pass  # 見本では保存を断る
     demo_host.do("wf_toggle", {"id": demo_host.app.flows[0]["id"], "on": False})
     launch(w)
+
+
+@step(r"見本で設定画面を開いてチャンネルをすべて外し、ふつうに起動し直してから、その画面の中身を保存する")
+def _(w):
+    # 見本のチャンネルの ID（C1 など）は形の検査で断られる。それに頼らずに断ることを見るため、外しておく
+    got = launch(w, demo_mode=True).do("config_get", {})
+    got["config"]["slack"]["channels"] = []
+    launch(w)
+    # 画面（SaveArgs）と同じく、読んだときの返事にあった印を、そのまま付けて返す
+    w.answer = ask(w, "config_save", {"config": got["config"], "secrets": {}, "demo": got.get("demo")})
+    stand_in(w)
 
 
 def channels(w):
