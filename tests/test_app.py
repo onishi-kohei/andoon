@@ -143,6 +143,94 @@ class WorkflowRunTest(Base):
         self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("waiting", []))
         self.assertIn("時間がたった", self.runs()[0]["note"])
 
+    def later(self, minutes):
+        """時計だけを進める（本当には待たない）。"""
+        real = time.time
+        clock = mock.patch("time.time", lambda: real() + minutes * 60)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def morning(self, a):
+        a.c.update(workdays=list(range(7)), _start=0, _end=24 * 60)
+
+    NIGHT = {"work_hours": ["00:00", "00:01"], "workdays": []}
+
+    def test_event_that_waited_too_long_never_writes_automatically(self):
+        # 受け付けたときは新しくても、実行するときに30分を超えていれば確認待ち（安全の約束 5）
+        a = self.app([flow([step("reply", text="x", confirm=False)])], **self.NIGHT)
+        a.take([item()], [])
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.runs()[0]["late"]), ("queued", 0))
+        self.later(31)
+        self.morning(a)
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("waiting", []))
+        self.assertIn("時間がたった", self.runs()[0]["note"])
+        # 本人が確かめたあとは、その内容で実行できる
+        a.approve(self.runs()[0]["id"], "x")
+        self.assertEqual(self.slack.sent, [("reply", "x")])
+
+    def test_event_that_waited_a_little_still_writes_automatically(self):
+        a = self.app([flow([step("reply", text="x", confirm=False)])], **self.NIGHT)
+        a.take([item()], [])
+        self.later(29)
+        self.morning(a)
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("done", [("reply", "x")]))
+
+    def test_event_without_time_counts_from_when_it_was_found(self):
+        # 期限の出来事には起きた時刻がない。見つけた時刻から数える
+        a = self.app([flow([step("slack_post", channel="C1", text="期限です", confirm=False)], event="jira.due")], **self.NIGHT)
+        due = item(uid="jira-due:PAY-1", source="jira", kind="jira.due", tags=("soon",), place_id="PAY", place="PAY")
+        due["at"] = None
+        a.take([due], [])
+        self.later(31)
+        self.morning(a)
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("waiting", []))
+
+    def test_event_without_time_found_in_work_hours_writes_automatically(self):
+        a = self.app([flow([step("slack_post", channel="C1", text="期限です", confirm=False)], event="jira.due")])
+        due = item(uid="jira-due:PAY-1", source="jira", kind="jira.due", tags=("soon",), place_id="PAY", place="PAY")
+        due["at"] = None
+        a.take([due], [])
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("done", [("C1", "期限です")]))
+
+    def post_at_nine(self, **conf):
+        a = self.app([flow([step("slack_post", channel="C1", text="朝です", confirm=False)], event="schedule", time="09:00")], **conf)
+        a.at = {"watch": 9e9, "sweep": 9e9}
+        return a
+
+    def test_schedule_started_late_still_writes_automatically(self):
+        # 定時を過ぎてから起動した日（スリープ明けなど）は、起動後にそのまま実行する。遅れて始まるのはふつうの使い方
+        a = self.post_at_nine()
+        a.tick(datetime(2026, 12, 24, 13, 0))
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("done", [("C1", "朝です")]))
+
+    def test_schedule_that_waited_too_long_in_the_queue_never_writes_automatically(self):
+        # 定時のきっかけには出来事がない。実行待ちに入った時刻から数える
+        a = self.post_at_nine()
+        a.tick(datetime(2026, 12, 24, 9, 0))
+        self.store.set("paused", True)
+        self.drain(a)
+        self.later(31)
+        self.store.set("paused", False)
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("waiting", []))
+
+    def test_retry_long_after_the_event_never_writes_automatically(self):
+        a = self.app([flow([step("claude", prompt="p"), step("reply", text="{{claude}}", confirm=False)])])
+        with mock.patch.object(self.eng, "ask", side_effect=BudgetError("今日の上限")):
+            a.take([item()], [])
+            self.drain(a)
+        self.assertEqual(self.runs()[0]["state"], "failed")
+        self.later(31)
+        a.decide(self.runs()[0]["id"], "retry")
+        self.drain(a)
+        self.assertEqual((self.runs()[0]["state"], self.slack.sent), ("waiting", []))
+
     def test_stop_if_unneeded(self):
         a = self.app([flow([step("claude", prompt="p", stop_if_unneeded=True), step("notify", title="x")])], FakeEngine(needed=False))
         a.take([item()], [])
@@ -269,6 +357,15 @@ class DefinitionTest(unittest.TestCase):
             self.assertEqual(w["steps"][0]["text"], "1行目\n\n  3行目")
         self.assertEqual(wf.render("{{a}}\n\n{{b}}", {"a": "x", "b": "y\nz"}), "x\n\ny\nz")
 
+    def test_message_keeps_spaces_inside_lines(self):
+        # 行の頭の字下げ（空白でもタブでも）と行末の空白は、途中の行では書いたとおりに残す。差し込んだ値の中でも同じ
+        text = "手順: \n\n  1. 一つめ\n\t- 入れ子  \n{{body}}\n終わり"
+        for kind in ("reply", "slack_post"):
+            w = wf.normalize(flow([step(kind, text="\n" + text + " \n", channel="C1")]), self.C)
+            self.assertEqual(w["steps"][0]["text"], text)
+        self.assertEqual(wf.render(text, {"body": "一行目 \n\n  二行目"}),
+                         "手順: \n\n  1. 一つめ\n\t- 入れ子  \n一行目 \n\n  二行目\n終わり")
+
     def test_match_and_render(self):
         t = dict(wf.TRIGGER, places=["C1"], when=["mention"], contains=["障害"])
         self.assertTrue(wf.match(t, item(body="障害です")))
@@ -328,6 +425,45 @@ class SlackTest(Base):
             s.post("C9", "x")
         s.send({"channel": "C1", "thread_ts": "1"}, "<!channel> a&b")
         self.assertEqual(self.urls[-1][2], {"channel": "C1", "text": "&lt;!channel&gt; a&amp;b", "thread_ts": "1"})
+
+    # 空行、字下げ（空白とタブ）、行末の空白、差し込む本文。どれか1つでも崩れると、下の2つのテストが落ちる
+    TEXT = "手順: \n\n  1. 一つめ\n\t- 入れ子  \n{{body}}\n終わり"
+    BODY = "一行目 \n\n  二行目"
+    SENT = "手順: \n\n  1. 一つめ\n\t- 入れ子  \n一行目 \n\n  二行目\n終わり"
+
+    def posted(self):
+        return [data for _method, url, data in self.urls if url.endswith("chat.postMessage")]
+
+    def test_post_and_send_keep_the_text_as_written(self):
+        # 本物の Slack.post を通す（代役は通信だけ）。Slack に渡す本文が、改行も空白も書いたとおりであること
+        s = self.slack([])
+        s.post("C1", self.SENT)
+        s.send({"channel": "C1", "thread_ts": "7"}, self.SENT)
+        self.assertEqual(self.posted(), [{"channel": "C1", "text": self.SENT},
+                                         {"channel": "C1", "text": self.SENT, "thread_ts": "7"}])
+
+    def test_message_reaches_slack_as_written_on_every_path(self):
+        # 保存の検査 → 実行 → 本物の Slack.post までを続けて通す。すぐ送る道、古い出来事の確認待ち、試し実行の確認待ちのどれでも同じ本文になること
+        conf = config.parse(dict(ALL_DAY, slack={"channels": {"C1": "dev"}}))
+        for kind, thread in (("reply", {"thread_ts": "1"}), ("slack_post", {})):
+            w = wf.normalize(flow([step(kind, text=self.TEXT, channel="C1", confirm=False)], when=[], wid=kind), conf)
+            a = core.App(conf, self.store, FakeEngine(), [self.slack([])], [w], notify=lambda *x: None)
+            want = dict({"channel": "C1", "text": self.SENT}, **thread)
+            with self.subTest(kind=kind, path="すぐ送る"):
+                a.take([item(uid="slack:C1:%s:now" % kind, tags=(), body=self.BODY)], [])
+                self.drain(a)
+                self.assertEqual(self.posted(), [want])
+            for path, start in (("古い出来事", lambda: a.take([item(uid="slack:C1:%s:late" % kind, tags=(), body=self.BODY,
+                                                                   at=time.time() - 3600)], [])),
+                                ("試し実行", lambda: a.test(w))):  # 試し実行は、直前に届いた出来事で動く
+                with self.subTest(kind=kind, path=path):
+                    self.urls.clear()
+                    start()
+                    self.drain(a)
+                    r = self.store.q("SELECT * FROM runs WHERE wf_id=? AND state='waiting'", kind)
+                    self.assertEqual(([x["pending"] for x in r], self.posted()), ([self.SENT], []))
+                    a.approve(r[0]["id"], r[0]["pending"])
+                    self.assertEqual(self.posted(), [want])
 
 
 class GitHubAtlassianTest(Base):
@@ -588,6 +724,96 @@ class KeepSettingsTest(unittest.TestCase):
         with self.assertRaises(config.ConfigError):  # 画面からの保存は、これまでどおり厳しく検査する
             config.load()
 
+    def backups(self, name="config.json"):
+        return sorted(n for n in os.listdir(config.data_dir()) if n.startswith(name + ".bak"))
+
+    def test_backup_keeps_the_previous_one_when_it_differs(self):
+        self.home()
+        bak = config.path() + ".bak"
+        with open(bak, "w", encoding="utf-8") as f:
+            f.write("1つめ")
+        os.utime(bak, (0, time.mktime((2026, 1, 2, 3, 4, 5, 0, 0, -1))))
+        for n, raw in enumerate(({"a": 1}, {"a": 1}, {"b": 2}, {"a": 1}, {"c": 3})):
+            self.write(raw)
+            self.assertIn("config.json.bak に残しました", config.read()[1][0])
+            # 続けて退避しても、同じ秒の名前で前の退避を置き換えない
+            self.assertEqual(len(self.backups()), (2, 2, 3, 4, 5)[n], self.backups())
+        self.assertIn("config.json.bak.20260102-030405", self.backups())
+        got = []
+        for name in self.backups():
+            p = os.path.join(config.data_dir(), name)
+            self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600, name)
+            with open(p, encoding="utf-8") as f:
+                got.append(f.read())
+        self.assertEqual(sorted(got), sorted(["1つめ", '{"a": 1}', '{"b": 2}', '{"a": 1}', '{"c": 3}']))
+        with open(bak, encoding="utf-8") as f:
+            self.assertEqual(f.read(), '{"c": 3}')  # いちばん新しい退避は、いつも同じ名前
+        self.assertEqual(stat.S_IMODE(os.stat(config.data_dir()).st_mode), 0o700)
+
+    def test_backup_of_workflows_keeps_the_previous_one(self):
+        self.home()
+        p = os.path.join(config.data_dir(), wf.FILE)
+        for text in ("[1", "[2"):
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(text)
+            self.assertIn("workflows.json.bak に残しました", wf.read(config.parse({}))[1][0])
+        self.assertEqual(len(self.backups(wf.FILE)), 2)
+
+    def test_failed_backup_does_not_stop_reading(self):
+        self.home()
+        self.write({"slack": {"channels": {"C0123ABCD": "決済"}}, "future": 1})
+        wp = os.path.join(config.data_dir(), wf.FILE)
+        with open(wp, "w", encoding="utf-8") as f:
+            f.write("[")
+        with mock.patch.object(os, "replace", side_effect=OSError(28, "No space left on device")):
+            c, problems = config.read()
+            flows, stuck, kept = wf.read(c)
+        self.assertEqual(c["slack"]["channels"], {"C0123ABCD": "決済"})
+        for text in problems + stuck:
+            self.assertIn("別名で残せませんでした", text)
+            self.assertIn("No space left on device", text)
+        self.assertEqual((len(problems), len(stuck), flows), (1, 1, []))
+        self.assertEqual(self.backups() + self.backups(wf.FILE), [])  # 書きかけを残さない
+
+    def test_failed_rotation_leaves_the_previous_backup(self):
+        self.home()
+        with open(config.path() + ".bak", "w", encoding="utf-8") as f:
+            f.write("1つめ")
+        self.write({"future": 1})
+        with mock.patch.object(os, "link", side_effect=OSError(1, "Operation not permitted")):
+            self.assertIn("別名で残せませんでした", config.read()[1][0])
+        self.assertEqual(self.backups(), ["config.json.bak"])
+        with open(config.path() + ".bak", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "1つめ")
+
+    def test_unknown_enabled_is_not_added(self):
+        self.home()
+        self.write({"budget": {"enabled": True}, "enabled": True, "work_folders": 3, "github": {"enabled": 1}})
+        c, problems = config.read()
+        self.assertEqual(c["budget"], config.DEFAULTS["budget"])
+        self.assertNotIn("enabled", c)
+        self.assertIs(c["github"]["enabled"], False)  # もとからある「有効」が読めないときは、これまでどおり止める側
+        self.assertEqual({k: v for k, v in c.items() if not k.startswith("_") and k != "github"},
+                         {k: v for k, v in config.DEFAULTS.items() if k != "github"})
+        for name in ("budget.enabled", "enabled（", "github.enabled"):
+            self.assertIn(name, problems[0])
+
+    def test_budget_must_be_finite(self):
+        self.home()
+        for bad in (float("inf"), float("-inf"), float("nan")):
+            for key in config.DEFAULTS["budget"]:
+                with self.assertRaises(config.ConfigError, msg=(key, bad)):
+                    config.parse({"budget": {key: bad}})
+        for text in ("Infinity", "1e999", "-Infinity", "NaN"):
+            with open(config.path(), "w", encoding="utf-8") as f:
+                f.write('{"budget": {"daily_usd": %s, "monthly_usd": 50}}' % text)
+            c, problems = config.read()
+            self.assertEqual((c["budget"]["daily_usd"], c["budget"]["monthly_usd"]), (10.0, 50), text)
+            self.assertIn("budget.daily_usd", problems[0])
+            with self.assertRaises(config.ConfigError, msg=text):
+                config.load()
+        self.assertEqual(config.parse({"budget": {"daily_usd": 1e300}})["budget"]["daily_usd"], 1e300)
+
     def test_read_survives_any_shape(self):
         self.home()
         for raw in ([], "x", {"budget": 3}, {"slack": []}, {"work_hours": [1, 2]}, {"github": {"repos": "a/b"}}):
@@ -710,6 +936,93 @@ class KeepSettingsTest(unittest.TestCase):
         self.assertIsNone(config.old_dir())
         h = self.start()
         self.assertEqual(h.do("config_get", {})["saved"]["slack"], False)
+
+    def show(self, h, name):
+        """画面と同じ道で表示を頼み、（返事, 裏側が画面へ書いた全部の行）を返す。"""
+        # 裏側が print したものは、本番では error.log に入る（標準出力を標準エラーに付け替えている）。ここで集めて、あとで探す
+        printed = io.StringIO()
+        with mock.patch.object(host.sys, "stdout", printed):
+            h.reply({"id": 7, "op": "secret_show", "args": {"name": name}})
+        self.printed = getattr(self, "printed", "") + printed.getvalue()
+        lines = h.out.getvalue().splitlines()
+        return json.loads(lines[-1]), "\n".join(lines)
+
+    def test_secret_show_reads_the_keychain_without_leaving_the_token_anywhere(self):
+        token = "xoxp-mejirushi-0123456789"
+        self.home()
+        h, err = self.start(), io.StringIO()
+        done = mock.Mock(returncode=0, stdout=token + "\n", stderr="")
+        with mock.patch.object(config.sys, "platform", "darwin"), mock.patch.object(config.sys, "stderr", err), \
+                mock.patch.object(config.subprocess, "run", return_value=done) as run:
+            r, wrote = self.show(h, "slack")
+            self.assertEqual((r["ok"], r["value"]), (True, token))
+            self.assertEqual(run.call_args[0][0][:2], ["/usr/bin/security", "find-generic-password"])
+            self.assertEqual(run.call_args[0][0][3:6], ["andoon", "-a", "slack"])
+            # 読めない（未登録ではない失敗）ときは、値のない文で断り、理由は error.log に残る
+            done.returncode, done.stdout, done.stderr = 36, "", "User interaction is not allowed."
+            r, _ = self.show(h, "slack")
+            self.assertEqual((r["ok"], "value" in r), (False, False))
+            self.assertIn("読めませんでした", r["error"])
+            self.assertIn("User interaction", err.getvalue())
+            # キーチェーンの呼び出しそのものが例外になっても、例外の中身（値が混ざりうる）を返事にも記録にも出さない
+            run.side_effect = config.subprocess.CalledProcessError(1, ["security"], output=token, stderr=token)
+            r, wrote = self.show(h, "slack")
+            self.assertEqual(r, {"id": 7, "ok": False, "error": "キーチェーンから読めませんでした（CalledProcessError）"})
+            run.side_effect = RuntimeError(token)
+            r, wrote = self.show(h, "slack")
+            self.assertEqual(r["error"], "キーチェーンから読めませんでした（RuntimeError）")
+        self.assertEqual(wrote.count(token), 1)  # はじめの、表示用の返事だけ
+        self.assertNotIn(token, err.getvalue())
+        self.assertNotIn(token, self.printed)
+        self.assertNotIn(token, json.dumps(h.app.state(), ensure_ascii=False))
+        self.assertNotIn(token, json.dumps(h.store.q("SELECT * FROM log"), ensure_ascii=False))
+        h.store.db.close()
+        for folder, _dirs, names in os.walk(os.environ["ANDOON_HOME"]):
+            for name in names:
+                with open(os.path.join(folder, name), "rb") as f:
+                    self.assertNotIn(token.encode(), f.read(), name)
+
+    def test_secret_show_takes_only_the_names_on_the_settings_screen(self):
+        self.home()
+        h = self.start()
+        with mock.patch.object(config, "secret", side_effect=AssertionError("読みに行ってはいけない")) as secret:
+            for name in ("", None, "SLACK", "slack ", "mimawari", "andoon", "../config.json", "slack -s mimawari",
+                         ["slack"], {"slack": 1}, 0, True):
+                r, _ = self.show(h, name)
+                self.assertEqual(r, {"id": 7, "ok": False, "error": "表示できるのは、設定画面にあるトークンだけです"}, name)
+            h.reply({"id": 7, "op": "secret_show"})  # 名前なし
+            self.assertFalse(json.loads(h.out.getvalue().splitlines()[-1])["ok"])
+            secret.assert_not_called()
+        with mock.patch.object(config, "secret", return_value="x" * 12) as secret:
+            for name in config.SECRETS:
+                self.assertEqual(self.show(h, name)[0]["value"], "x" * 12)
+            self.assertEqual([c[0] for c in secret.call_args_list], [(k,) for k in config.SECRETS])  # いまの名前（andoon）の分だけ
+        # 以前の名前（mimawari）の項目にしかない値は、見せない
+        with mock.patch.object(config, "secret", lambda name, service="andoon": "y" * 12 if service == "mimawari" else ""):
+            r, wrote = self.show(h, "slack")
+            self.assertEqual((r["ok"], "value" in r, "y" * 12 in wrote), (False, False, False))
+
+    def test_demo_shows_made_up_secrets_and_never_reads_the_keychain(self):
+        # 「読んだら例外」だけでは足りない（例外は返事の ok: false に変わり、未登録の項目では見分けがつかない）。呼び出しの回数で確かめる
+        with mock.patch.object(config, "secret", return_value="") as secret, \
+                mock.patch.object(config.sys, "platform", "darwin"), \
+                mock.patch.object(config.subprocess, "run", return_value=mock.Mock(returncode=44, stdout="", stderr="")) as run:
+            h = host.Host(io.StringIO(), demo_mode=True)
+            self.addCleanup(h.tmp.cleanup)
+            self.addCleanup(h.store.db.close)
+            saved = h.do("config_get", {})["saved"]
+            self.assertEqual(saved, {"slack": True, "slack_app": True, "atlassian": False, "github": True})
+            for name, on in saved.items():
+                r, _ = self.show(h, name)
+                self.assertEqual(r["ok"], on, name)
+                if on:
+                    # 作りものと分かる形で、本物の書き出し（xoxp- など）を持たない
+                    self.assertTrue(r["value"].startswith("見本の値-"), name)
+                    self.assertFalse(any(p and p in r["value"] for p in config.SECRETS.values()), name)
+                else:
+                    self.assertNotIn("value", r)
+            secret.assert_not_called()
+            run.assert_not_called()
 
     def test_keychain_failure_is_logged_without_the_token(self):
         self.home()

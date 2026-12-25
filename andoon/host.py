@@ -195,7 +195,12 @@ class Host:
                 raise ValueError("先に保存してください")
             app.test(w)
         elif op == "config_get":
-            return {"config": to_form(self.c), "saved": {k: bool(not self.demo and config.secret(k)) for k in config.SECRETS}}
+            # 見本では本物のキーチェーンを読まない。登録済みかどうかも、見本用の作りものから決める
+            return {"config": to_form(self.c),
+                    "saved": {k: k in demo.SECRETS if self.demo else bool(config.secret(k)) for k in config.SECRETS}}
+        elif op == "secret_show":
+            # トークンの値が画面へ渡るのは、この返事の1回だけ。state にも記録にも入れない
+            return {"value": self.reveal(a.get("name"))}
         elif op == "config_save":
             if self.demo:
                 raise ValueError("見本モードでは保存できません")
@@ -207,7 +212,7 @@ class Host:
             self.c = app.c = app.engine.c = c
             # 読めないワークフローは、設定を保存しても直らないので、出したままにする
             for k in [k for k in list(app.errors) if not k.startswith("flows")]:
-                del app.errors[k]
+                app.errors.pop(k, None)  # ほかのスレッドが先に消していても、保存の続きを止めない
             app.sources = build_sources(c, s)
             try:
                 self.ready()
@@ -231,6 +236,23 @@ class Host:
         else:
             raise ValueError("知らない命令です: %s" % op)
         return {}
+
+    def reveal(self, name):
+        """設定画面の目のボタン用。登録済みのトークンを1つ返す。断るときの文には、値も、渡された名前も入れない。"""
+        # 設定画面にある項目だけ。ほかの名前を通すと、キーチェーンの別の項目を読める口になる
+        if not isinstance(name, str) or name not in config.SECRETS:
+            raise ValueError("表示できるのは、設定画面にあるトークンだけです")
+        if self.demo:
+            value = demo.SECRETS.get(name, "")
+        else:
+            try:
+                value = config.secret(name)
+            except Exception as e:
+                # ここで起きた例外をそのまま上げると、記録に例外の中身（%r）が残る。値が混ざらないよう、種類だけを伝える
+                raise ValueError("キーチェーンから読めませんでした（%s）" % type(e).__name__)
+        if not value:
+            raise ValueError("このトークンは登録されていないか、キーチェーンから読めませんでした")
+        return value
 
     def persist(self):
         if not self.demo:
