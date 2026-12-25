@@ -41,6 +41,8 @@ final class Model: ObservableObject {
     @Published var demo = false
     /// 最後に画面に出た編集画面のワークフローの ID。自動チェックが、編集画面が本当に出たかを確かめるのに使う
     var editorShown: String?
+    /// 編集画面に、場所の設定先の案内が出たか。自動チェックが確かめるのに使う
+    var placeHintShown = false
     /// 設定画面で値を表示している項目の名前（値そのものは Model に置かない。設定画面の中だけで持つ）。
     /// 自動チェックが、表示されたことと隠れたことを確かめるのに使う
     var secretShown: String?
@@ -210,6 +212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         // 本物のワークフローを消したり足したりしないよう、待ち直しのたびにここでも確かめる
         guard model.demo else { return report(Self.demoOnly) }
         guard ["editor-cancel", "editor-save", "editor-delete", "editor-multiline",
+               "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep",
                "secret-toggle", "secret-timeout", "secret-leave"].contains(name) else {
             return report("その名前の自己テストはありません")
         }
@@ -220,7 +223,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             return after(0.2) { self.selfTest(name, tries: tries - 1) }
         }
         model.page = .flows
-        model.editing = name == "editor-delete" ? saved : name == "editor-multiline" ? multiline(catalog) : catalog.blank
+        switch name {
+        case "editor-delete": model.editing = saved
+        case "editor-multiline": model.editing = multiline(catalog)
+        case "editor-kinds-all", "editor-kinds-one":
+            var w = catalog.blank
+            w.name = "種類の選び方"
+            model.editing = w
+        case "editor-kinds-keep":  // 種類を2つ選んである見本
+            guard let kept = model.state.workflows.first(where: { $0.id == "t-slack-mention" }) else {
+                return report("見本のワークフローがありません")
+            }
+            model.editing = kept
+        default: model.editing = catalog.blank
+        }
         // 編集画面が実際に描かれてから操作する。描かれる前に閉じると、再描画で落ちる不具合があっても通ってしまう
         func whenShown(_ tries: Int, _ work: @escaping @MainActor () -> Void) {
             guard model.demo else { return report(Self.demoOnly) }
@@ -234,6 +250,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             guard model.demo else { return report(Self.demoOnly) }
             guard let open = model.editing else { return report("編集画面が開いていません") }
             switch name {
+            case "editor-kinds-all", "editor-kinds-one", "editor-kinds-keep":
+                return self.kindsTest(name, open, report)
             case "editor-save":
                 model.saveFlow(open, thenTest: false)
             case "editor-multiline":
@@ -257,6 +275,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     private static let demoOnly = "見本データのときだけ使えます"
+
+    /// 種類の「すべて」と個別の選択を、ボタンと同じ処理（Narrow）で切り替えて保存し、保存された定義の種類を標準エラーに1行書く。
+    /// selfTest が、編集画面が描かれるのを待ってから呼ぶ。
+    private func kindsTest(_ name: String, _ opened: Workflow, _ report: @escaping @MainActor (String?) -> Void) {
+        let model = Model.shared
+        var open = opened
+        switch name {
+        case "editor-kinds-all":
+            open.trigger.when = Narrow.pick(Narrow.pickAll(open.trigger.when), "mention", on: true)
+            guard !Narrow.isAll(open.trigger.when) else { return report("種類を選んだのに、「すべて」が選ばれたままです") }
+            open.trigger.when = Narrow.pickAll(open.trigger.when)
+            guard Narrow.isAll(open.trigger.when) else { return report("「すべて」を選んだのに、選ばれていません") }
+        case "editor-kinds-one":
+            open.trigger.when = Narrow.pick(Narrow.pickAll(open.trigger.when), "thread", on: true)
+            guard !Narrow.isAll(open.trigger.when) else { return report("種類を選んだのに、「すべて」が選ばれたままです") }
+        default:
+            break  // 何も変えずに保存する。種類が残ることは、シナリオが saved-kinds の行で確かめる
+        }
+        model.editing = open
+        // 新しい選択で画面が描き直されたあとに保存する
+        after(1) {
+            // 待つ間に「見本を終わる」で本物に切り替わっていれば、保存しない
+            guard model.demo else { return report(Self.demoOnly) }
+            guard let open = model.editing else { return report("編集画面が開いていません") }
+            model.saveFlow(open, thenTest: false)
+            self.after(3) {
+                guard model.editing == nil else { return report("編集画面が閉じていません") }
+                // 裏側から届いた一覧（保存された定義）の種類を見る。新しく作ったものは、保存で ID が付くので名前で探す
+                guard let saved = model.state.workflows.first(where: { open.id.isEmpty ? $0.name == open.name : $0.id == open.id }) else {
+                    return report("保存されたワークフローが見つかりません")
+                }
+                _ = fputs("saved-kinds: \(saved.trigger.when.joined(separator: " "))\n", stderr)
+                report(saved.trigger.when == open.trigger.when ? nil : "保存された種類が、画面で選んだ種類と違います")
+            }
+        }
+    }
 
     /// 設定画面の目のボタンの自己テスト。見本データ（作りものの値）でだけ動かす。本物のキーチェーンの値を画面に出さないため。
     /// ここでは項目の名前だけを扱う。値は見ないし、どこにも書かない。
@@ -324,12 +378,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
         // LaunchEdit が --demo を見ているが、呼び出し方が変わっても本物のデータでは動かないよう、ここでも確かめる
         guard model.demo else { return report(false, "見本データのときだけ使えます") }
-        guard let catalog = model.catalog, !model.state.workflows.isEmpty, mainWindows > 0 else {
+        guard var catalog = model.catalog, !model.state.workflows.isEmpty, mainWindows > 0 else {
             if tries == 0 { return report(false, "見本データかウィンドウの用意ができませんでした") }
             return after(0.2) { self.openEditor(edit, tries: tries - 1) }
         }
         let before = model.state.workflows
         guard var w = before.first(where: { $0.id == edit.id }) else { return report(false, "その ID のワークフローはありません") }
+        if edit.noPlaces {
+            // 設定に受け取る場所を1つも入れていないときの見た目を撮るため。画面が持つ選択肢の写しを変えるだけで、設定は変えない
+            for i in catalog.events.indices { catalog.events[i].places = [] }
+            model.catalog = catalog
+        }
         let places = catalog.events.first { $0.key == w.trigger.event }?.places ?? []
         if let place = edit.place {
             guard places.contains(where: { $0.key == place }) else { return report(false, "その場所は選択肢にありません") }
@@ -343,7 +402,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             // もし保存や削除が起きていれば、裏側から新しい状態が届く。それを待ってから見比べる
             self.after(3) {
                 guard let open = model.editing else { return report(false, "編集画面が閉じました") }
-                report(true, "places=\(places.count) chosen=\(open.trigger.places.count) steps=\(open.steps.count) "
+                // 選択肢は、いま画面が持っているものを数える（途中で読み直されていれば、ここで分かる）
+                let shown = model.catalog?.events.first { $0.key == open.trigger.event }?.places.count ?? -1
+                report(true, "places=\(shown) chosen=\(open.trigger.places.count) hint=\(model.placeHintShown) steps=\(open.steps.count) "
                     + "workflows=\(model.state.workflows.count) unchanged=\(model.state.workflows == before)")
             }
         }
@@ -984,10 +1045,14 @@ struct FlowEditor: View {
             .frame(maxWidth: .infinity, alignment: .center).accessibilityLabel("次に")
     }
 
+    private var typedWords: [String] {
+        words.components(separatedBy: CharacterSet(charactersIn: ",、\n"))
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
     private func save(test: Bool) {
         var out = w
-        out.trigger.contains = words.components(separatedBy: CharacterSet(charactersIn: ",、\n"))
-            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        out.trigger.contains = typedWords
         model.saveFlow(out, thenTest: test)
     }
 
@@ -1004,32 +1069,73 @@ struct FlowEditor: View {
                 TextField("時刻（勤務日のみ）", text: $w.trigger.time, prompt: Text("09:00")).textFieldStyle(.roundedBorder)
             } else {
                 if let places = event?.places, !places.isEmpty {
-                    choices("場所（選ばなければ、設定したすべて）", places, \.places)
+                    choices("場所", all: Narrow.allPlaces(w.trigger.event), places, \.places)
+                } else if let hint = Narrow.placeHint(w.trigger.event) {
+                    placeHint(hint)
                 }
                 if let kinds = event?.when, !kinds.isEmpty {
-                    choices("種類（選ばなければ、すべて）", kinds, \.when)
+                    choices("種類", all: Narrow.allKinds(w.trigger.event), kinds, \.when)
                 }
                 TextField("この言葉を含むときだけ（、区切り。空ならすべて）", text: $words).textFieldStyle(.roundedBorder)
             }
         }
     }
 
-    private func choices(_ title: String, _ items: [Pair], _ path: WritableKeyPath<Trigger, [String]>) -> some View {
+    /// 先頭の「すべて」と、個別の選択肢を並べる。「すべて」は、何も選んでいないときに選ばれて見える（定義には値を足さない）。
+    private func choices(_ title: String, all: String, _ items: [Pair], _ path: WritableKeyPath<Trigger, [String]>) -> some View {
         VStack(alignment: .leading) {
             Text(title)
-            HStack {
-                ForEach(items, id: \.key) { item in
-                    Toggle(item.value, isOn: Binding(
-                        get: { w.trigger[keyPath: path].contains(item.key) },
-                        set: { on in
-                            var t = w.trigger
-                            t[keyPath: path].removeAll { $0 == item.key }
-                            if on { t[keyPath: path].append(item.key) }
-                            w.trigger = t
-                        })).toggleStyle(.button)
+            // 選択肢が多くて1行に収まらないときは、「すべて」だけを上の行に分ける
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    allChoice(all, path)
+                    itemChoices(items, path)
+                }
+                VStack(alignment: .leading) {
+                    allChoice(all, path)
+                    HStack { itemChoices(items, path) }
                 }
             }
         }
+    }
+
+    private func allChoice(_ label: String, _ path: WritableKeyPath<Trigger, [String]>) -> some View {
+        Toggle(label, isOn: Binding(
+            get: { Narrow.isAll(w.trigger[keyPath: path]) },
+            // 選ばれているときに押しても、外れない（外すには、個別の選択肢を選ぶ）
+            set: { _ in
+                var t = w.trigger
+                t[keyPath: path] = Narrow.pickAll(t[keyPath: path])
+                w.trigger = t
+            })).toggleStyle(.button)
+    }
+
+    private func itemChoices(_ items: [Pair], _ path: WritableKeyPath<Trigger, [String]>) -> some View {
+        ForEach(items, id: \.key) { item in
+            Toggle(item.value, isOn: Binding(
+                get: { w.trigger[keyPath: path].contains(item.key) },
+                set: { on in
+                    var t = w.trigger
+                    t[keyPath: path] = Narrow.pick(t[keyPath: path], item.key, on: on)
+                    w.trigger = t
+                })).toggleStyle(.button)
+        }
+    }
+
+    /// 設定に受け取る場所が1つもないとき。ボタンが1つも出ないと、場所で絞り込めること自体に気づけないため
+    private func placeHint(_ hint: String) -> some View {
+        VStack(alignment: .leading) {
+            Text("場所")
+            HStack {
+                Text(hint).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Button("設定を開く") {
+                    // 編集中の内容は残したまま移る。入力中の「含む言葉」は、戻ったときに消えないよう写しておく
+                    w.trigger.contains = typedWords
+                    model.page = .settings
+                }
+            }
+        }
+        .onAppear { model.placeHintShown = true }
     }
 
     // 行を外した直後に古い行番号で読まれても落ちないようにする
