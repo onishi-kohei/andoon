@@ -202,12 +202,15 @@ jobs:
           head=$(git -C pr rev-parse HEAD)
           for try in 1 2 3 4 5 6; do
             gh pr merge --squash --delete-branch --match-head-commit "$head" "$PR" && break
+            # リポジトリの設定で GitHub が先にブランチを消していると、片づけだけが失敗しうる。マージ済みなら先へ進む
+            [ "$(gh api "repos/${{ github.repository }}/pulls/$NUMBER" --jq .merged)" = true ] && break
             if [ "$try" = 6 ]; then echo "::error::マージできませんでした"; exit 1; fi
             sleep 10
           done
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.html_url }}
+          NUMBER: ${{ github.event.pull_request.number }}
       # GITHUB_TOKEN でのマージでは main の CI が動かないため、PR で撮った画面を screens/main に積む（中身はスクリプトの説明）。
       # 失敗しても、次の「Issue を閉じる」まで進める。そのとき screens/pr-番号 は消さずに残るので、貼った画像は切れない
       - name: マージした PR の画面を、main の画面として残す
@@ -260,3 +263,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.pull_request.number }}
+
+  screens-clean:
+    name: マージ済みの PR の画面のブランチを片づける
+    # 本人が手でマージした PR の screens/pr-番号 は、自動マージの手順を通らないので残る。それを片づける。
+    # Mac のジョブも screens/main を進めるので、重ならないよう、そのあとで動かす。Mac のジョブが落ちていても片づける
+    needs: mac
+    if: >-
+      !cancelled() && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write  # screens/ のブランチに積んで消すため。main への push でだけ動くので、動くのは main のスクリプト
+      pull-requests: read  # マージ済みかどうかを読むため
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - name: 画像を screens/main の履歴に積んでから、ブランチを消す
+        shell: bash
+        run: |
+          python3 scripts/pr_screens.py --repo "$GITHUB_REPOSITORY" --clean ||
+            echo "::warning::片づけられない画面のブランチ（screens/pr-番号）があります。次の main への push で、また試します"
+        env:
+          GH_TOKEN: ${{ github.token }}
