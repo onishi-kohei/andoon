@@ -1447,11 +1447,9 @@ struct SettingsPage: View {
         saved = [:]
         secrets = [:]
         hide()
-        let before = loaded  // 赤を見るための、これまでの動き（読み込めなくても前の設定を残す）。次のコミットで外す
         let mine = loaded.begin()
         model.send("config_get", NoArgs()) { r in
             guard loaded.finish(mine, r), let c = loaded.config else {
-                if before.config != nil { loaded = before }
                 if loaded.error != nil { model.message = nil }  // 同じ理由を、画面の中に出している
                 return
             }
