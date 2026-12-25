@@ -23,6 +23,13 @@
 - GitHub の操作は REST API を使う（`gh api repos/onishi-kohei/andoon/...`）。`gh issue`、`gh pr`、`gh label` は動かないことがある。
 - Mac の CI は、GitHub 側の混雑で始まるまで10〜20分かかることがある。ランナーを割り当てられずに取り消されたとき（注記に "not acquired by Runner"）は、コードの問題ではないので `rerun-failed-jobs` でやり直す。
 
+## CI では、標準のランナーだけを使う
+
+- `.github/workflows/` の `runs-on` に書いてよいのは、GitHub が用意する標準のランナーだけ。いまは `ubuntu-latest` と `macos-15`。
+- 大きいランナー（larger runners。`macos-15-xlarge`、`ubuntu-latest-16-cores`、GPU つきなど）と、セルフホストのランナー（`self-hosted`）は足さない。標準のランナーは public リポジトリでは無料だが、大きいランナーは public でも課金される。セルフホストは、外の人の PR のコードが本人の機械で動くことになる。
+- ランナーの種類を足す・変える必要があるときは、実装せず、Issue で本人に確かめる（`claude` ラベルを付けない）。標準のランナーの版を上げる（`macos-15` を次の版にする、など）のは、Issue に明記されていれば行ってよい。
+- この決まりは `tests/test_scripts.py` の `CiWorkflowTest` が確かめている。ランナーを変えるときは、テストの一覧も同じ PR で変える。
+
 ## Mac のジョブは、要るときだけ動かす
 
 Mac のランナーは実行時間が高く数えられ、同時に動かせる数も少ない（アカウント全体で 5 つ）。
