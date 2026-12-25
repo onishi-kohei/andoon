@@ -317,16 +317,27 @@ class Host:
         except (ValueError, KeyError, config.ConfigError) as e:
             r.update(ok=False, error=str(e))
         except Exception as e:
-            self.store.log("error", "操作でエラー: %r" % e)
+            self._note("操作でエラー: ", "%r" % e, type(e).__name__)
             r.update(ok=False, error="処理できませんでした: %s" % type(e).__name__)
         self.say(r)
+
+    def _note(self, what, detail, kind):
+        """失敗を記録に残す。空き容量がなくて記録も書けないときは error.log に出し、呼んだ側の続き（返事、次の保存）を止めない。"""
+        try:
+            self.store.log("error", what + detail)
+        except Exception as e:
+            try:
+                # 例外の中身は書かず、種類だけにする。error.log は伏せ字を通らない
+                print("記録に書けませんでした（%s）: %s%s" % (type(e).__name__, what, kind), file=sys.stderr, flush=True)
+            except Exception:
+                pass  # error.log にも書けない。ほかに残せる場所はなく、ここで止めると、空きが戻っても保存できない
 
     def _lane(self, waiting):
         while True:
             try:
                 self.reply(waiting.get())
             except Exception as e:  # 返事を書けなくても、列は止めない。止まると、あとの保存がどれも終わらなくなる
-                self.store.log("error", "保存の返事を画面に渡せませんでした: %s" % type(e).__name__)
+                self._note("保存の返事を画面に渡せませんでした: ", type(e).__name__, type(e).__name__)
 
     def loop(self, inp):
         lanes = {name: queue.Queue() for name in set(LANES.values())}

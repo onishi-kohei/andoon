@@ -843,11 +843,29 @@ class HostTest(unittest.TestCase):
         form = h.do("config_get", {})["config"]
         h.loop([json.dumps(m) for m in (
             {"id": 1, "op": "config_save", "args": {"config": form, "secrets": {}}},
-            {"id": 2, "op": "wf_toggle", "args": {"id": wf.SEED[0], "on": False}})])
-        self.assertEqual(self.replies(h, 1), [2])
-        h.reply({"id": 3, "op": "config_get"})
+            {"id": 2, "op": "wf_toggle", "args": {"id": wf.SEED[0], "on": False}},
+            {"id": 3, "op": "config_get"}, {"id": 4, "op": "pause", "args": {"on": True}},
+            {"id": 5, "op": "run", "args": {"id": 1, "act": "approve", "text": "送る"}})])
+        self.assertEqual(sorted(self.replies(h, 4)), [2, 3, 4, 5])
         go.set()
-        self.assertEqual(self.replies(h, 3), [2, 3, 1])
+        self.assertEqual(self.replies(h, 5)[-1], 1)
+
+    def test_every_workflow_change_waits_in_the_same_lane(self):
+        h, ran = self.lanes(), {}
+        real = h.do
+
+        def do(op, args):
+            ran.setdefault(op, []).append(threading.current_thread())
+            return real(op, args)
+        h.do = do
+        new = dict(wf.TEMPLATES[0], id="")
+        ops = [("wf_toggle", {"id": wf.SEED[0], "on": False}), ("wf_save", {"workflow": new}), ("wf_delete", {"id": wf.SEED[1]}),
+               ("config_save", {"config": real("config_get", {})["config"], "secrets": {}}), ("config_get", {})]
+        h.loop([json.dumps({"id": n, "op": op, "args": args}) for n, (op, args) in enumerate(ops * 2)])
+        self.assertEqual(len(self.replies(h, len(ops) * 2)), len(ops) * 2)
+        flows = {t for op in ("wf_toggle", "wf_save", "wf_delete") for t in ran[op]}
+        self.assertEqual((len(flows), len(set(ran["config_save"])), len(set(ran["config_get"]))), (1, 1, 2))
+        self.assertEqual(flows & set(ran["config_save"]), set())
 
     def test_saves_go_on_after_a_reply_could_not_be_sent(self):
         h = self.lanes()
@@ -862,6 +880,69 @@ class HostTest(unittest.TestCase):
         h.loop([json.dumps({"id": n, "op": "wf_toggle", "args": {"id": wf.SEED[n], "on": False}}) for n in (0, 1)])
         self.assertEqual(self.replies(h, 1), [1])
         self.assertIn("保存の返事を画面に渡せませんでした: UnicodeEncodeError", [r["text"] for r in h.store.q("SELECT text FROM log")])
+
+    def test_saves_go_on_after_neither_reply_nor_log_could_be_written(self):
+        class Full:
+            def write(self, text):
+                raise OSError(28, "No space left on device")
+            flush = write
+        for err in (io.StringIO(), Full()):  # error.log も同じ保存先にあり、一緒に書けなくなりうる
+            with self.subTest(err=type(err).__name__):
+                h = self.lanes()
+                say, log, broken = h.say, h.store.log, threading.Event()
+                broken.set()
+
+                def full(real):
+                    def f(*a):
+                        if broken.is_set():
+                            raise OSError(28, "No space left on device")
+                        real(*a)
+                    return f
+                tried = []
+                h.say, h.store.log = full(say), full(log)
+                h.do, real = lambda op, a: tried.append(op) or real(op, a), h.do
+                one = [json.dumps({"id": n, "op": "wf_toggle", "args": {"id": wf.SEED[n], "on": False}}) for n in range(3)]
+
+                def lines():  # 1つめと2つめは書けない間に、3つめは空きが戻ってから届く
+                    yield one[0]
+                    yield one[1]
+                    end = time.time() + 5
+                    while time.time() < end and (len(tried) < 2 or err_count() < 2):
+                        time.sleep(0.01)
+                    broken.clear()
+                    yield one[2]
+
+                def err_count():
+                    return err.getvalue().count("\n") if isinstance(err, io.StringIO) else len(tried)
+                with mock.patch.object(host.sys, "stderr", err):
+                    h.loop(lines())
+                    end = time.time() + 10
+                    while time.time() < end and 2 not in self.replies(h, 1):
+                        time.sleep(0.01)
+                    self.assertIn(2, self.replies(h, 1))
+                self.assertEqual([x["enabled"] for x in wf.load(h.c)[0]][:3], [False] * 3)
+                if isinstance(err, io.StringIO):
+                    self.assertIn("記録に書けませんでした（OSError）: 保存の返事を画面に渡せませんでした: OSError", err.getvalue())
+
+    def test_failure_reaches_the_screen_even_when_it_cannot_be_logged(self):
+        h, err = self.lanes(), io.StringIO()
+        full = OSError(28, "No space left on device")
+        with mock.patch.object(wf, "save", side_effect=full), mock.patch.object(h.store, "log", side_effect=full), \
+                mock.patch.object(host.sys, "stderr", err):
+            h.loop([json.dumps({"id": 1, "op": "wf_toggle", "args": {"id": wf.SEED[0], "on": False}})])
+            self.assertEqual(self.replies(h, 1), [1])
+        self.assertEqual(json.loads(h.out.getvalue()), {"id": 1, "ok": False, "error": "処理できませんでした: OSError"})
+        self.assertIn("記録に書けませんでした（OSError）", err.getvalue())
+
+    def test_demo_does_not_tidy_the_real_folder(self):
+        self.lanes()
+        left = os.path.join(config.data_dir(), "config.json.tmp")
+        with open(left, "w") as f:
+            f.write("{}")
+        h = host.Host(io.StringIO(), demo_mode=True)  # 見本は lock を取らない。動いている本物が書いている途中かもしれない
+        self.addCleanup(h.tmp.cleanup)
+        self.addCleanup(h.store.db.close)
+        self.assertTrue(os.path.exists(left))
 
     def test_overlapping_writes_never_leave_a_mixed_file(self):
         self.lanes()
