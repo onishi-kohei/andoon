@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -15,7 +16,7 @@ from unittest import mock
 from bdd import step
 from test_app import ALL_DAY, FakeEngine, FakeSource, item
 
-from andoon import config, core, demo, host, sources
+from andoon import config, core, demo, engine, host, sources
 from andoon import workflows as wf
 from andoon.store import Store
 
@@ -180,6 +181,12 @@ def _(w, trigger, state):
                         trigger=dict(wf.TRIGGER, event=event), steps=[]))
 
 
+@step(r"自分で始めるワークフローが(有効|停止中)")
+def _(w, state):
+    w.flows.append(dict(wf.WORKFLOW, id="w%d" % len(w.flows), name="自分で始めるワークフロー", enabled=state == "有効",
+                        trigger=dict(wf.TRIGGER, event="manual"), steps=[]))
+
+
 def add_step(w, kind, **fields):
     w.flows[-1]["steps"].append(dict(wf.STEP, type=kind, **fields))
 
@@ -252,6 +259,14 @@ def _(w, minutes):
         w.later(int(minutes))
         return ask(*args, **kwargs)
     w.engine.ask = slow
+
+
+@step(r"今日の費用は、1日の上限に達している")
+def _(w):
+    b = w.app.c["budget"]
+    w.app.store.reserve("前の分", b["daily_usd"], b["daily_usd"], b["monthly_usd"])
+    # 上限を見るのは本物の Claude の呼び出し口。上限で断るので、Claude Code は起動しない
+    w.app.engine = engine.Claude(w.app.c, w.app.store, w.dir.name)
 
 
 @step(r"Claude は対応不要と判断する")
@@ -399,6 +414,16 @@ def _(w, service):
     w.mac_selftest({"Slack": "editor-switch-service", "Jira": "editor-switch-jira"}[service])
 
 
+@step(r"自分で始めるワークフローを編集画面で作り、一覧の「実行」に「来週の会議の案内を作る」と入れて、「始める」を続けて2回押す")
+def _(w):
+    w.mac_selftest("manual-start")
+
+
+@step(r"自分で始めるワークフローを編集画面で作り、一覧の「実行」に上限より 12 字多い文章を入れて、「始める」を押す")
+def _(w):
+    w.mac_selftest("manual-start-over")
+
+
 @step(r"ワークフローを新しく作り、「この言葉を含むときだけ」に入力し、別の画面へ移って戻ってから、「保存」を押す")
 def _(w):
     w.mac_selftest("editor-words-return")
@@ -452,6 +477,74 @@ def _(w, minutes):
     # スリープ中はアプリが止まり、戻ると時計だけが進んでいる
     w.later(int(minutes))
     w.drain()
+
+
+def begin(w, text, key=None):
+    """一覧の「実行」を開き、文章を入れて「始める」を押す。key は、画面が「実行」を開くたびに作る番号。"""
+    w.n += 1
+    try:
+        w.app.begin(w.flows[-1], text, key or "key-%d" % w.n)
+    except ValueError as e:
+        w.refused = str(e)
+    w.drain()
+
+
+@step(r"「([^」]+)」と入れて、そのワークフローを始める")
+def _(w, text):
+    begin(w, text)
+
+
+@step(r"「([^」]+)」と入れて、「始める」を続けて2回押す")
+def _(w, text):
+    begin(w, text, "key-same")
+    begin(w, text, "key-same")
+
+
+@step(r"「([^」]+)」と入れて「始める」を押すが、保存先の空きがなくて途中で失敗する")
+def _(w, text):
+    insert = w.app.store.insert
+
+    def full(sql, *a):
+        if "INTO runs" in sql:  # 出来事は書けて、実行待ちに入れる所で空きがなくなる
+            raise sqlite3.OperationalError("database or disk is full")
+        return insert(sql, *a)
+    with mock.patch.object(w.app.store, "insert", full):
+        try:
+            begin(w, text, "key-same")
+        except sqlite3.OperationalError:
+            w.typed = text
+            return
+    raise AssertionError("始める途中で失敗しませんでした")
+
+
+@step(r"空きを作ってから、同じ画面で「始める」を続けて2回押す")
+def _(w):
+    begin(w, w.typed, "key-same")
+    begin(w, w.typed, "key-same")
+
+
+@step(r"空白だけを入れて、そのワークフローを始める")
+def _(w):
+    begin(w, " 　\n")
+
+
+@step(r"(\d+) 字の文章を入れて、そのワークフローを始める")
+def _(w, n):
+    begin(w, "あ" * int(n))
+
+
+@step(r"休止してから、「([^」]+)」と入れて、そのワークフローを始める")
+def _(w, text):
+    w.app.store.set("paused", True)
+    begin(w, text)
+
+
+@step(r"そのワークフローを保存しようとする")
+def _(w):
+    try:
+        wf.normalize(w.flows[-1], w.app.c)
+    except wf.WorkflowError as e:
+        w.refused = str(e)
 
 
 @step(r"Slack から「([^」]+)」での (\S+) の投稿「(.+)」が届く")
@@ -747,6 +840,18 @@ def _(w):
     assert saved_line(w, "widened-shown") == ["true"], "画面に出ていません。アプリの報告: %s" % w.mac_result
 
 
+@step(r"そのワークフローが動いたのは (\d+) 回で、知らせの本文は「(.+)」")
+def _(w, n, text):
+    got = mac_line(w, "manual-runs"), mac_line(w, "manual-notices")
+    assert got == (n, text), "動いた回数と知らせの本文は %r でした" % (got,)
+
+
+@step(r"そのワークフローは動かず、「(.+)」と出ている")
+def _(w, note):
+    got = mac_line(w, "manual-runs"), mac_line(w, "manual-count")
+    assert got == ("0", note), "動いた回数と、画面に出た字数は %r でした" % (got,)
+
+
 def mac_line(w, name):
     """アプリが標準エラーに書いた「名前: 値」の行の値。空白も確かめるので、値は削らずに返す。"""
     got = [x[len(name) + 2:] for x in w.mac_output().split("\n") if x.startswith(name + ": ")]
@@ -838,6 +943,49 @@ def _(w, title):
 @step(r"「(.+)」と断られる")
 def _(w, text):
     assert w.refused == text, "断りの言葉は %r でした" % w.refused
+
+
+def quoted(text):
+    return re.findall(r"「([^」]+)」", text)
+
+
+def manual_kind(w, label):
+    return next((e for e in wf.catalog(w.app.c)["events"] if e["label"] == label), None)
+
+
+@step(r"きっかけの選択肢に「([^」]+)」がある")
+def _(w, label):
+    assert manual_kind(w, label), "選択肢は %r でした" % [e["label"] for e in wf.catalog(w.app.c)["events"]]
+
+
+@step(r"「([^」]+)」で使えるやることは((?:「[^」]+」)+)")
+def _(w, label, names):
+    got = [wf.STEPS[k] for k in manual_kind(w, label)["steps"]]
+    assert got == quoted(names), "使えるやることは %r でした" % got
+
+
+@step(r"「([^」]+)」で差し込める言葉は((?:「[^」]+」)+)")
+def _(w, label, names):
+    got = manual_kind(w, label)["vars"]
+    assert got == quoted(names), "差し込める言葉は %r でした" % got
+
+
+@step(r"知らせの題名は「(.+)」")
+def _(w, title):
+    got = [n["title"] for n in w.app.state()["notices"]]
+    assert got == [title], "知らせの題名は %r でした" % got
+
+
+@step(r"Claude に渡した資料に「(.+)」がある")
+def _(w, text):
+    data = w.engine.calls[0]["prompt"].split("<data>", 1)[1].split("</data>", 1)[0]
+    assert text in data, "資料は %r でした" % data
+
+
+@step(r"最新の実行のエラーに「(.+)」がある")
+def _(w, text):
+    got = w.runs()[-1]["error"] or ""
+    assert text in got, "最新の実行のエラーは「%s」でした" % got
 
 
 @step(r"知らせが (\d+) 件ある")

@@ -5,13 +5,14 @@
 import json
 import os
 import queue
+import re
 import threading
 import time
 from datetime import datetime
 
 from . import workflows as wf
 from .engine import EngineError
-from .sources import LATE, SourceError, clip
+from .sources import BODY_MAX, LATE, SCAN_MAX, SourceError, clip
 from .store import BudgetError
 
 OWN_WINDOW = 180  # 自分の自動返信を「本人が対応した」と取り違えない時間
@@ -104,12 +105,53 @@ class App:
             self.queue(w, self.store.item(item_id))
         return 1
 
+    def full(self, w):
+        """1時間の上限に達していれば、止めた理由を画面に出して返す。"""
+        n = self.store.one("SELECT COUNT(*) n FROM runs WHERE wf_id=? AND test=0 AND created>?", w["id"], time.time() - 3600)["n"]
+        if n < w["max_per_hour"]:
+            return None
+        text = "「%s」は1時間の上限（%d回）に達したため、止めています" % (w["name"], w["max_per_hour"])
+        self._error("wf:" + w["id"], text)
+        return text
+
+    def begin(self, w, text, key):
+        """「自分で始める」のワークフローを、入れた文章で始める。文章は、届いた出来事と同じ道（伏せ字、資料、確認、上限）を通す。
+
+        key は、画面が「実行」を開くたびに作る番号。同じ番号で2回届いても（続けて押した、返事が来ずに押し直した）、1回だけ動かす。
+        """
+        if w["trigger"]["event"] != "manual":
+            raise ValueError("文章を入れて始められるのは、きっかけが「自分で始める」のワークフローだけです")
+        if not isinstance(text, str) or not isinstance(key, str) or not re.fullmatch(r"[\w-]{1,64}", key, re.A):
+            raise ValueError("始める命令の形が正しくありません")
+        uid = "manual:" + key
+        if self.store.one("SELECT id FROM items WHERE uid=?", uid):
+            return
+        if not w["enabled"]:
+            raise ValueError("このワークフローは停止中です。オンにしてから始めてください")
+        if self.paused:
+            raise ValueError("休止中です。再開してから始めてください")
+        if not text.strip():
+            raise ValueError("始めるときの文章を入れてください")
+        if len(text.strip()) > BODY_MAX:  # 本人の文章なので、届いた出来事のように黙って切らない
+            raise ValueError("文章は%s字以内にしてください（いまは%s字）" % (format(BODY_MAX, ","), format(len(text.strip()), ",")))
+        body = clip(text, SCAN_MAX)
+        full = self.full(w)
+        if full:
+            raise ValueError(full)
+        # 出来事だけが残ると、同じ番号の押し直しを「もう始めた」と取り違え、何も動かないまま文章が消える
+        with self.store.together():
+            item_id = self.store.add_item({
+                "uid": uid, "version": "1", "source": "manual", "kind": "manual", "place": "", "sender": "",
+                "title": clip(body.split("\n")[0], 80), "body": body, "url": "", "meta": {}})
+            self.store.log("event", "自分で始めました: %s" % w["name"])
+            if not self.queue(w, self.store.item(item_id)):
+                raise ValueError("始められませんでした。もう一度押してください")
+
     def queue(self, w, item=None, test=False):
         now = time.time()
         if not test:
-            n = self.store.one("SELECT COUNT(*) n FROM runs WHERE wf_id=? AND test=0 AND created>?", w["id"], now - 3600)["n"]
-            if n >= w["max_per_hour"]:
-                return self._error("wf:" + w["id"], "「%s」は1時間の上限（%d回）に達したため、止めています" % (w["name"], w["max_per_hour"]))
+            if self.full(w):
+                return None
             self.errors.pop("wf:" + w["id"], None)
         ctx = {"date": datetime.now().strftime("%Y-%m-%d"), "claude": ""}
         if item:
@@ -125,7 +167,8 @@ class App:
             ctx["title"] = w["name"]
         wait = self.c["gather_seconds"] if item and item["source"] == "slack" and not test else 0
         late = bool(item and not test and now - (item["at"] or now) > LATE)
-        always = w["always"] and not (item and item["kind"] in wf.WORK_HOURS_ONLY)
+        # 本人がいま押したものは、勤務時間を待たせない
+        always = w["trigger"]["event"] == "manual" or w["always"] and not (item and item["kind"] in wf.WORK_HOURS_ONLY)
         rid = self.store.insert(
             "INSERT INTO runs(wf_id,wf_name,item_id,title,steps,ctx,always,late,test,not_before,created,updated)"
             " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", w["id"], w["name"], item and item["id"], ctx["title"],
@@ -179,7 +222,8 @@ class App:
     def tick(self, now=None):
         """時刻がきっかけの出来事。"""
         d = now or datetime.now()
-        if self.paused or not (self.working(d) or any(w["enabled"] and w["always"] for w in self.flows)):
+        if self.paused or not (self.working(d) or any(
+                w["enabled"] and w["always"] and w["trigger"]["event"] != "manual" for w in self.flows)):
             return
         t = time.time()
         if t >= self.at["sweep"]:
@@ -367,6 +411,11 @@ class App:
         """直近の当てはまる出来事（なければ見本）で動かす。外への書き込みは必ず確認待ちで止まる。"""
         if w["trigger"]["event"] == "schedule":
             return self.queue(w, None, test=True)
+        if w["trigger"]["event"] == "manual":
+            # 前に入れた文章は使わない。ほかのワークフローに入れたものかもしれず、試すたびに別の文章で動くと分かりにくい
+            sample = {"uid": "test:%f" % time.time(), "version": "1", "source": "test", "kind": "manual", "place": "", "sender": "",
+                      "title": "（見本）始めるときに入れた文章", "body": "（見本）始めるときに入れた文章が、ここに入ります。", "url": "", "meta": {}}
+            return self.queue(w, self.store.item(self.store.add_item(sample)), test=True)
         for r in self.store.q("SELECT id FROM items WHERE kind=? AND body<>'' ORDER BY id DESC LIMIT 50", w["trigger"]["event"]):
             item = self.store.item(r["id"])
             if wf.match(w["trigger"], item):

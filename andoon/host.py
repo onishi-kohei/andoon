@@ -64,7 +64,8 @@ def from_form(f):
 
 # 保存は、届いた順に1つずつ行う。並べて動かすと、先に読んだほうの古い中身で、あとの変更を消してしまう。
 # 列はファイルごとに分ける。設定の保存は、キーチェーンや Claude Code の確認を待つことがあり、その間もワークフローは変えられる
-LANES = {"config_save": "config", "wf_save": "flows", "wf_delete": "flows", "wf_toggle": "flows"}
+LANES = {"config_save": "config", "wf_save": "flows", "wf_delete": "flows", "wf_toggle": "flows",
+         "wf_start": "flows"}  # 始めるのも同じ列。続けて届いても上限を超えて動かず、直前の保存や停止のあとの定義で動く
 
 
 class Host:
@@ -197,6 +198,11 @@ class Host:
         elif op == "wf_toggle":
             app.flows = [dict(x, enabled=bool(a["on"])) if x["id"] == a["id"] else x for x in app.flows]
             self.persist()
+        elif op == "wf_start":
+            w = next((x for x in app.flows if x["id"] == a["id"]), None)
+            if not w:
+                raise ValueError("ワークフローが見つかりません")
+            app.begin(w, a["text"], a["key"])
         elif op == "wf_test":
             w = next((x for x in app.flows if x["id"] == a["id"]), None)
             if not w:

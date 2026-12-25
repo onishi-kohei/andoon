@@ -6,6 +6,7 @@ import re
 import uuid
 
 from . import config
+from .sources import BODY_MAX
 
 FILE = "workflows.json"
 
@@ -21,6 +22,7 @@ EVENTS = {
     "jira.due": ("Jira の期限が近づいた", {"soon": "期限前", "due": "当日・超過"}),
     "confluence.mention": ("Confluence で自分に触れられた", {}),
     "schedule": ("決まった時刻になった", {}),
+    "manual": ("自分で始める", {}),
 }
 REPLY_EVENTS = ("slack.message", "github.notification", "jira.updated", "jira.due")
 # 急ぎではない出来事。「勤務時間外も動かす」がオンでも、夜中に知らせないよう勤務時間まで待つ
@@ -33,6 +35,10 @@ ACCESS = {"text": "渡した文字を読むだけ", "read": "フォルダの読�
 
 VARS = {"title": "題名", "body": "本文", "place": "場所", "from": "相手", "url": "リンク", "kind": "種類",
         "claude": "Claude の結果", "date": "今日の日付", "open_notices": "未対応の知らせ"}
+
+# きっかけごとに、差し込める言葉を絞る。自分で始めるときは相手も場所もなく、必ず空になる言葉で送る文面を組むと、必ず失敗する。
+# 「未対応の知らせ」は、頼んでいないのに毎回 Claude に渡さないよう、使えるようにしない
+EVENT_VARS = {"manual": ("title", "body", "claude", "date")}
 
 STEP = {"type": "", "title": "", "text": "", "prompt": "", "access": "text", "folder": "", "model": "haiku",
         "connectors": "", "stop_if_unneeded": False, "alert": True, "channel": "", "status": "", "confirm": True}
@@ -58,6 +64,11 @@ def _typed(default, raw, what):
             raise WorkflowError("%sの「%s」の形が正しくありません" % (what, k))
         out[k] = v.strip() if want is str else v
     return out
+
+
+def usable(event):
+    """そのきっかけで差し込める言葉。"""
+    return EVENT_VARS.get(event, tuple(VARS))
 
 
 def step_fields(st):
@@ -118,6 +129,9 @@ def normalize(raw, conf, strict=True):
             for v in re.findall(r"\{\{\s*(\w*)\s*\}\}", st[f]):
                 if v not in VARS:
                     raise WorkflowError("%s: {{%s}} は使えません。使えるのは %s" % (at, v, " ".join("{{%s}}" % k for k in VARS)))
+                if v not in usable(t["event"]):
+                    raise WorkflowError("%s: きっかけが「%s」のときは {{%s}} は使えません。使えるのは %s" % (
+                        at, EVENTS[t["event"]][0], v, " ".join("{{%s}}" % k for k in usable(t["event"]))))
                 if v == "claude" and not seen_claude:
                     raise WorkflowError("%s: {{claude}} は「Claude を呼ぶ」より後で使えます" % at)
         seen_claude = seen_claude or kind == "claude"
@@ -216,16 +230,18 @@ def catalog(conf):
     same = lambda xs: [{"key": x, "value": x} for x in xs]
     places = {"slack.message": pairs(conf["slack"]["channels"]), "github.notification": same(conf["github"]["repos"]),
               "jira.updated": same(conf["atlassian"]["jira_projects"]), "jira.due": same(conf["atlassian"]["jira_projects"]),
-              "confluence.mention": same(conf["atlassian"]["confluence_spaces"]), "schedule": []}
+              "confluence.mention": same(conf["atlassian"]["confluence_spaces"]), "schedule": [], "manual": []}
 
     def allowed(e):
         return [k for k in STEPS if not (k == "reply" and e not in REPLY_EVENTS)
                 and not (k == "jira_transition" and not e.startswith("jira."))]
     return {
-        "events": [{"key": e, "label": label, "when": pairs(when), "places": places[e], "steps": allowed(e)}
+        "events": [{"key": e, "label": label, "when": pairs(when), "places": places[e], "steps": allowed(e),
+                    "vars": list(usable(e))}
                    for e, (label, when) in EVENTS.items()],
         "steps": [{"key": k, "label": v, "blank": _s(k)} for k, v in STEPS.items()],
         "access": pairs(ACCESS), "vars": pairs(VARS), "folders": list(conf["work_folders"]),
         "channels": pairs(conf["slack"]["channels"]),
+        "start_max": BODY_MAX,  # 「自分で始める」で入れられる字数
         "blank": dict(WORKFLOW, name="新しいワークフロー", trigger=dict(TRIGGER, when=["mention"]), steps=[_s("notify", title="{{title}}", text="{{body}}")]),
     }
