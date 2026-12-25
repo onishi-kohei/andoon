@@ -358,6 +358,15 @@ class DefinitionTest(unittest.TestCase):
             self.assertEqual(w["steps"][0]["text"], "1行目\n\n  3行目")
         self.assertEqual(wf.render("{{a}}\n\n{{b}}", {"a": "x", "b": "y\nz"}), "x\n\ny\nz")
 
+    def test_message_keeps_spaces_inside_lines(self):
+        # 行の頭の字下げ（空白でもタブでも）と行末の空白は、途中の行では書いたとおりに残す。差し込んだ値の中でも同じ
+        text = "手順: \n\n  1. 一つめ\n\t- 入れ子  \n{{body}}\n終わり"
+        for kind in ("reply", "slack_post"):
+            w = wf.normalize(flow([step(kind, text="\n" + text + " \n", channel="C1")]), self.C)
+            self.assertEqual(w["steps"][0]["text"], text)
+        self.assertEqual(wf.render(text, {"body": "一行目 \n\n  二行目"}),
+                         "手順: \n\n  1. 一つめ\n\t- 入れ子  \n一行目 \n\n  二行目\n終わり")
+
     def test_match_and_render(self):
         t = dict(wf.TRIGGER, places=["C1"], when=["mention"], contains=["障害"])
         self.assertTrue(wf.match(t, item(body="障害です")))
@@ -417,6 +426,45 @@ class SlackTest(Base):
             s.post("C9", "x")
         s.send({"channel": "C1", "thread_ts": "1"}, "<!channel> a&b")
         self.assertEqual(self.urls[-1][2], {"channel": "C1", "text": "&lt;!channel&gt; a&amp;b", "thread_ts": "1"})
+
+    # 空行、字下げ（空白とタブ）、行末の空白、差し込む本文。どれか1つでも崩れると、下の2つのテストが落ちる
+    TEXT = "手順: \n\n  1. 一つめ\n\t- 入れ子  \n{{body}}\n終わり"
+    BODY = "一行目 \n\n  二行目"
+    SENT = "手順: \n\n  1. 一つめ\n\t- 入れ子  \n一行目 \n\n  二行目\n終わり"
+
+    def posted(self):
+        return [data for _method, url, data in self.urls if url.endswith("chat.postMessage")]
+
+    def test_post_and_send_keep_the_text_as_written(self):
+        # 本物の Slack.post を通す（代役は通信だけ）。Slack に渡す本文が、改行も空白も書いたとおりであること
+        s = self.slack([])
+        s.post("C1", self.SENT)
+        s.send({"channel": "C1", "thread_ts": "7"}, self.SENT)
+        self.assertEqual(self.posted(), [{"channel": "C1", "text": self.SENT},
+                                         {"channel": "C1", "text": self.SENT, "thread_ts": "7"}])
+
+    def test_message_reaches_slack_as_written_on_every_path(self):
+        # 保存の検査 → 実行 → 本物の Slack.post までを続けて通す。すぐ送る道、古い出来事の確認待ち、試し実行の確認待ちのどれでも同じ本文になること
+        conf = config.parse(dict(ALL_DAY, slack={"channels": {"C1": "dev"}}))
+        for kind, thread in (("reply", {"thread_ts": "1"}), ("slack_post", {})):
+            w = wf.normalize(flow([step(kind, text=self.TEXT, channel="C1", confirm=False)], when=[], wid=kind), conf)
+            a = core.App(conf, self.store, FakeEngine(), [self.slack([])], [w], notify=lambda *x: None)
+            want = dict({"channel": "C1", "text": self.SENT}, **thread)
+            with self.subTest(kind=kind, path="すぐ送る"):
+                a.take([item(uid="slack:C1:%s:now" % kind, tags=(), body=self.BODY)], [])
+                self.drain(a)
+                self.assertEqual(self.posted(), [want])
+            for path, start in (("古い出来事", lambda: a.take([item(uid="slack:C1:%s:late" % kind, tags=(), body=self.BODY,
+                                                                   at=time.time() - 3600)], [])),
+                                ("試し実行", lambda: a.test(w))):  # 試し実行は、直前に届いた出来事で動く
+                with self.subTest(kind=kind, path=path):
+                    self.urls.clear()
+                    start()
+                    self.drain(a)
+                    r = self.store.q("SELECT * FROM runs WHERE wf_id=? AND state='waiting'", kind)
+                    self.assertEqual(([x["pending"] for x in r], self.posted()), ([self.SENT], []))
+                    a.approve(r[0]["id"], r[0]["pending"])
+                    self.assertEqual(self.posted(), [want])
 
 
 class GitHubAtlassianTest(Base):
@@ -676,6 +724,96 @@ class KeepSettingsTest(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(config.path() + ".bak").st_mode), 0o600)
         with self.assertRaises(config.ConfigError):  # 画面からの保存は、これまでどおり厳しく検査する
             config.load()
+
+    def backups(self, name="config.json"):
+        return sorted(n for n in os.listdir(config.data_dir()) if n.startswith(name + ".bak"))
+
+    def test_backup_keeps_the_previous_one_when_it_differs(self):
+        self.home()
+        bak = config.path() + ".bak"
+        with open(bak, "w", encoding="utf-8") as f:
+            f.write("1つめ")
+        os.utime(bak, (0, time.mktime((2026, 1, 2, 3, 4, 5, 0, 0, -1))))
+        for n, raw in enumerate(({"a": 1}, {"a": 1}, {"b": 2}, {"a": 1}, {"c": 3})):
+            self.write(raw)
+            self.assertIn("config.json.bak に残しました", config.read()[1][0])
+            # 続けて退避しても、同じ秒の名前で前の退避を置き換えない
+            self.assertEqual(len(self.backups()), (2, 2, 3, 4, 5)[n], self.backups())
+        self.assertIn("config.json.bak.20260102-030405", self.backups())
+        got = []
+        for name in self.backups():
+            p = os.path.join(config.data_dir(), name)
+            self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600, name)
+            with open(p, encoding="utf-8") as f:
+                got.append(f.read())
+        self.assertEqual(sorted(got), sorted(["1つめ", '{"a": 1}', '{"b": 2}', '{"a": 1}', '{"c": 3}']))
+        with open(bak, encoding="utf-8") as f:
+            self.assertEqual(f.read(), '{"c": 3}')  # いちばん新しい退避は、いつも同じ名前
+        self.assertEqual(stat.S_IMODE(os.stat(config.data_dir()).st_mode), 0o700)
+
+    def test_backup_of_workflows_keeps_the_previous_one(self):
+        self.home()
+        p = os.path.join(config.data_dir(), wf.FILE)
+        for text in ("[1", "[2"):
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(text)
+            self.assertIn("workflows.json.bak に残しました", wf.read(config.parse({}))[1][0])
+        self.assertEqual(len(self.backups(wf.FILE)), 2)
+
+    def test_failed_backup_does_not_stop_reading(self):
+        self.home()
+        self.write({"slack": {"channels": {"C0123ABCD": "決済"}}, "future": 1})
+        wp = os.path.join(config.data_dir(), wf.FILE)
+        with open(wp, "w", encoding="utf-8") as f:
+            f.write("[")
+        with mock.patch.object(os, "replace", side_effect=OSError(28, "No space left on device")):
+            c, problems = config.read()
+            flows, stuck, kept = wf.read(c)
+        self.assertEqual(c["slack"]["channels"], {"C0123ABCD": "決済"})
+        for text in problems + stuck:
+            self.assertIn("別名で残せませんでした", text)
+            self.assertIn("No space left on device", text)
+        self.assertEqual((len(problems), len(stuck), flows), (1, 1, []))
+        self.assertEqual(self.backups() + self.backups(wf.FILE), [])  # 書きかけを残さない
+
+    def test_failed_rotation_leaves_the_previous_backup(self):
+        self.home()
+        with open(config.path() + ".bak", "w", encoding="utf-8") as f:
+            f.write("1つめ")
+        self.write({"future": 1})
+        with mock.patch.object(os, "link", side_effect=OSError(1, "Operation not permitted")):
+            self.assertIn("別名で残せませんでした", config.read()[1][0])
+        self.assertEqual(self.backups(), ["config.json.bak"])
+        with open(config.path() + ".bak", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "1つめ")
+
+    def test_unknown_enabled_is_not_added(self):
+        self.home()
+        self.write({"budget": {"enabled": True}, "enabled": True, "work_folders": 3, "github": {"enabled": 1}})
+        c, problems = config.read()
+        self.assertEqual(c["budget"], config.DEFAULTS["budget"])
+        self.assertNotIn("enabled", c)
+        self.assertIs(c["github"]["enabled"], False)  # もとからある「有効」が読めないときは、これまでどおり止める側
+        self.assertEqual({k: v for k, v in c.items() if not k.startswith("_") and k != "github"},
+                         {k: v for k, v in config.DEFAULTS.items() if k != "github"})
+        for name in ("budget.enabled", "enabled（", "github.enabled"):
+            self.assertIn(name, problems[0])
+
+    def test_budget_must_be_finite(self):
+        self.home()
+        for bad in (float("inf"), float("-inf"), float("nan")):
+            for key in config.DEFAULTS["budget"]:
+                with self.assertRaises(config.ConfigError, msg=(key, bad)):
+                    config.parse({"budget": {key: bad}})
+        for text in ("Infinity", "1e999", "-Infinity", "NaN"):
+            with open(config.path(), "w", encoding="utf-8") as f:
+                f.write('{"budget": {"daily_usd": %s, "monthly_usd": 50}}' % text)
+            c, problems = config.read()
+            self.assertEqual((c["budget"]["daily_usd"], c["budget"]["monthly_usd"]), (10.0, 50), text)
+            self.assertIn("budget.daily_usd", problems[0])
+            with self.assertRaises(config.ConfigError, msg=text):
+                config.load()
+        self.assertEqual(config.parse({"budget": {"daily_usd": 1e300}})["budget"]["daily_usd"], 1e300)
 
     def test_read_survives_any_shape(self):
         self.home()
