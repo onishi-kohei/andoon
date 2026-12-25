@@ -32,6 +32,7 @@ class World:
         # 表示名 → ID。ids は設定にないチャンネルも含む（定義にだけ書かれた場所を表すため）
         self.channels, self.ids = {"C1": "dev"}, {"dev": "C1"}
         self.host, self.undo, self.keychain = None, [], {}
+        self.skew = 0  # 進めた時計の秒数
 
     def close(self):
         if self.mac:
@@ -125,6 +126,15 @@ class World:
         self.app.take(items, closed)
         self.drain()
 
+    def later(self, minutes):
+        """時計を進める。アプリは time.time() で時刻を見るので、そこだけをずらす（本当には待たない）。"""
+        if not self.skew:
+            real = time.time
+            clock = mock.patch("time.time", lambda: real() + self.skew)
+            clock.start()
+            self.undo.append(clock.stop)
+        self.skew += minutes * 60
+
     def drain(self):
         while self.app.work_once():
             pass
@@ -169,6 +179,11 @@ def _(w):
 @step(r"いまは勤務時間外")
 def _(w):
     w.conf.update(work_hours=["00:00", "00:01"], workdays=[])
+
+
+@step(r"届いた投稿は (\d+) 秒まとめてから扱う")
+def _(w, seconds):
+    w.conf.update(gather_seconds=int(seconds))
 
 
 @step(r"Claude は「(.+)」と答える")
@@ -243,6 +258,30 @@ def _(w, channel, sender, minutes, text):
 def _(w, channel, n):
     for _i in range(int(n)):
         w.arrive("高橋", "本番で障害が出ています", channel=channel)
+
+
+@step(r"(\d+) 分たってから勤務時間になる")
+def _(w, minutes):
+    w.later(int(minutes))
+    # 設定を読み直すのではなく、動いているアプリの勤務時間の判定だけを変える
+    w.app.c.update(workdays=list(range(7)), _start=0, _end=24 * 60)
+    w.drain()
+
+
+@step(r"休止し、(\d+) 分たってから再開する")
+def _(w, minutes):
+    w.app.store.set("paused", True)  # 画面の「休止」と同じ（host の pause）
+    w.drain()
+    w.later(int(minutes))
+    w.app.store.set("paused", False)
+    w.drain()
+
+
+@step(r"Mac がスリープし、(\d+) 分たってから戻る")
+def _(w, minutes):
+    # スリープ中はアプリが止まり、戻ると時計だけが進んでいる
+    w.later(int(minutes))
+    w.drain()
 
 
 @step(r"Slack から「([^」]+)」での (\S+) の投稿「(.+)」が届く")
