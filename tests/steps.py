@@ -27,6 +27,7 @@ class World:
     def __init__(self):
         self.dir = tempfile.TemporaryDirectory()
         self.flows, self.conf, self.engine, self.slack = [], dict(ALL_DAY), FakeEngine(), FakeSource()
+        self.jira = FakeSource("atlassian")
         self.notified, self.refused, self._app, self.n = [], None, None, 0
         self.mac, self.mac_log, self.mac_result = None, None, None
         # 表示名 → ID。ids は設定にないチャンネルも含む（定義にだけ書かれた場所を表すため）
@@ -56,7 +57,7 @@ class World:
         if not self._app:
             c = config.parse(dict(self.conf, slack={"channels": dict(self.channels)}))
             self.store = Store(self.dir.name)
-            self._app = core.App(c, self.store, self.engine, [self.slack], self.flows,
+            self._app = core.App(c, self.store, self.engine, [self.slack, self.jira], self.flows,
                                  notify=lambda *a: self.notified.append(a))
         return self._app
 
@@ -209,6 +210,11 @@ def _(w):
     w.flows[-1]["always"] = True
 
 
+@step(r"そのワークフローは、知らせたあとに確認なしで「(.+)」と返信する")
+def _(w, text):
+    w.flows[-1]["steps"].append(dict(wf.STEP, type="reply", text=text, confirm=False))
+
+
 @step(r"いまは勤務時間外")
 def _(w):
     w.conf.update(work_hours=["00:00", "00:01"], workdays=[])
@@ -332,6 +338,19 @@ def _(w, channel, sender, text):
     w.receive(channel, sender, text)
 
 
+@step(r"Jira の課題「(\S+) (.+)」の期限が近づく")
+def _(w, key, summary):
+    project = key.rsplit("-", 1)[0]
+    due = time.strftime("%Y-%m-%d", time.localtime(time.time() + 86400))
+    # 期限の出来事には、起きた時刻がない（sources.Atlassian._jira が at を入れない）
+    it = item(uid="jira-due:" + key, version=due + ":soon", source="jira", kind="jira.due", tags=("soon",),
+              place_id=project, place=project, sender="", title="%s %s" % (key, summary), body="期限は " + due,
+              meta={"why": "期限が近い", "issue": key, "due": due})
+    it["at"] = None
+    w.app.take([it], [])
+    w.drain()
+
+
 @step(r"ワークフローの編集画面を開く")
 def _(w):
     w.catalog = wf.catalog(w.app.c)
@@ -421,6 +440,11 @@ def _(w, why):
     # 送信に失敗しても確認待ちになる。止めた理由まで見ないと、守りが働いたのか、たまたま送れなかったのか分からない
     got = [(r["note"], r["error"]) for r in w.app.state()["runs"] if r["state"] == "waiting"]
     assert got == [(why + "、実行前に止めています", None)], "確認待ちの理由とエラーは %r でした" % got
+
+
+@step(r"Jira への送信は (\d+) 回")
+def _(w, n):
+    assert len(w.jira.sent) == int(n), "送信は %d 回でした: %r" % (len(w.jira.sent), w.jira.sent)
 
 
 @step(r"Slack への送信は (\d+) 回")
