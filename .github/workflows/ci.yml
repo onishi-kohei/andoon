@@ -202,7 +202,8 @@ jobs:
           head=$(git -C pr rev-parse HEAD)
           for try in 1 2 3 4 5 6; do
             gh pr merge --squash --delete-branch --match-head-commit "$head" "$PR" && break
-            # リポジトリの設定で GitHub が先にブランチを消していると、片づけだけが失敗しうる。マージ済みなら先へ進む
+            # リポジトリの設定で GitHub が先にブランチを消していても、gh はそれを成功として扱う（422 と 404）。
+            # ほかの理由でブランチの片づけだけが失敗したときも、マージ済みなら先へ進む（やり直しても、もうマージはできない）
             [ "$(gh api "repos/${{ github.repository }}/pulls/$NUMBER" --jq .merged)" = true ] && break
             if [ "$try" = 6 ]; then echo "::error::マージできませんでした"; exit 1; fi
             sleep 10
