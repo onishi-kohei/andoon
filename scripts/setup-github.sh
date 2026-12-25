@@ -11,6 +11,7 @@ label claude 1f6feb "Claude が進めてよい"
 label needs-info d4a72c "質問中。本人の返事を待つ"
 label needs-human b60205 "本人の Mac や社内での確認が要る"
 label hold 6e7781 "自動マージしない"
+label reviewed 0e8a16 "実装とは別のエージェントがレビューを通した。これがないと自動マージしない"
 label no-behavior-change c5def5 "振る舞いを変えない変更。シナリオの追加を求めない"
 issue() { gh api -X POST "repos/$R/issues" -f title="$1" -f "labels[]=$2" -f body="$3" --jq '"#\(.number) \(.title)"'; }
 issue "実際の Claude Code で「Claude を試しに呼ぶ」が通るか確かめる" needs-human \
