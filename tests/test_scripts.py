@@ -59,6 +59,120 @@ class ClosingIssuesTest(unittest.TestCase):
         body = "Closes #14\n`$(rm -rf /)` \"; echo 'x' && fixes #2; exit 1 #\n"
         self.assertEqual(closing_issues(body), [14, 2])
 
+    def test_インラインコードの中の言葉は拾わない(self):
+        # PR #15 で起きた形: 説明の例として書いた言葉で、関係のない Issue が閉じた
+        body = "Closes #14\n\n## 確かめられなかったこと\n- `Closes #6, #7` のような書き方は、1つめだけを拾う。"
+        self.assertEqual(closing_issues(body), [14])
+
+    def test_バッククォートを重ねたインラインコードの中も拾わない(self):
+        self.assertEqual(closing_issues("例: `` ` の入った Fixes #6 の例`` です。"), [])
+
+    def test_コードブロックの中の言葉は拾わない(self):
+        for fence in ["```", "~~~", "````", "```text"]:
+            with self.subTest(fence=fence):
+                close = fence.rstrip("tex")
+                body = "Closes #14\n\n%s\nCloses #6\nfixes #7\n%s\n" % (fence, close)
+                self.assertEqual(closing_issues(body), [14])
+
+    def test_コードブロックは_字下げや空行や別の記号の行があっても_閉じる行まで続く(self):
+        body = "  ```\n  Closes #6\n\n  ~~~\n  Fixes #7 `\n  ```\nResolves #8\n"
+        self.assertEqual(closing_issues(body), [8])
+
+    def test_コードブロックは_開く行より短い記号の行では閉じない(self):
+        self.assertEqual(closing_issues("````\n```\nCloses #6\n```\nFixes #7\n````\nResolves #8\n"), [8])
+
+    def test_コードブロックは_4文字以上深い字下げの記号の行では閉じない(self):
+        self.assertEqual(closing_issues("```\n    ```\nCloses #6\n```\nResolves #8\n"), [8])
+
+    def test_コードブロックは_記号のあとに文字が続く行では閉じない(self):
+        self.assertEqual(closing_issues("```\nCloses #6\n```text\nFixes #7\n```\nResolves #8\n"), [8])
+
+    def test_1行に収まる_3つ重ねのバッククォートは_インラインコードとして扱う(self):
+        # コードブロックの始まりと取り違えると、そのあとの地の文の言葉まで拾わなくなる
+        self.assertEqual(closing_issues("```Closes #6``` は例。\n\nFixes #7\n\n```\nx\n"), [7])
+
+    def test_箇条書きや引用の中のコードブロックも_中は拾わず_後ろは拾う(self):
+        for body in [
+            "- ```sh\n  Closes #6\n  ```\n\n## 次の見出し\n\nCloses #14\n",
+            "1. ```\n   Closes #6\n   ```\n\nCloses #14\n",
+            "- 項目\n  - ```\n    Closes #6\n    ```\n\nCloses #14\n",
+            "- 項目\n\n    ```\n    Closes #6\n    ```\n\nCloses #14\n",
+            "> ```\n> Closes #6\n> ```\n\nCloses #14\n",
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual(closing_issues(body), [14])
+
+    def test_囲みの行がそろっていなければ_コードブロックとして除かない(self):
+        # どこがコードか決められないときに除くと、閉じるはずの Issue が残り、気づきにくい
+        for body in [
+            "```\nCloses #14\n",
+            "```\nx\n```\n\nCloses #14\n\n```\nx\n",
+            "- ```\n  x\n\nCloses #14\n\n  ```\nx\n",
+            "> ```\n> x\n\nCloses #14\n\n```\nx\n",
+            "<pre>\n```\n</pre>\n\nCloses #14\n\n```\nx\n```\n",
+            "   ```\nx\n```\n\nCloses #14\n\n```\nx\n```\n",
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual(closing_issues(body), [14])
+
+    def test_HTML_コメントの中の囲みの行は_コードブロックの始まりにしない(self):
+        self.assertEqual(closing_issues("<!--\n```\n-->\n\nCloses #14\n"), [14])
+        self.assertEqual(closing_issues("<!--\n```\n-->\n\nCloses #14\n\n```sh\nFixes #6\n```\n"), [14])
+
+    def test_別の行のバッククォートとは対にしない(self):
+        for body in [
+            "- 片方だけの ` がある\n- Closes #14 と ` がある\n",
+            "## 見出しに `\nCloses #14 と ` がある\n",
+            "| ` | x |\n| Closes #14 | ` |\n",
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual(closing_issues(body), [14])
+
+    def test_前の行から続くインラインコードの後ろの言葉を拾う(self):
+        # 2行目だけを見ると「` Closes #14 `」が囲まれているように見える
+        self.assertEqual(closing_issues("例は `a\nb` で、Closes #14 と `c` がある\n"), [14])
+        self.assertEqual(closing_issues("例は `a\nb` で、Closes #14 と `c\nd` がある\n"), [14])
+
+    def test_打ち消したバッククォートは_インラインコードを始めない(self):
+        self.assertEqual(closing_issues("記号の \\` と Closes #14 と ` がある"), [14])
+        self.assertEqual(closing_issues("`\\` と `Fixes #6` と Closes #14"), [14])
+
+    def test_記号が大量に並ぶ本文でも_すぐに終わる(self):
+        # だれでも PR を書けるので、本文の作りしだいで自動マージが止まらないようにする。
+        # 65536 は GitHub の本文の長さの上限。ふつうは1秒もかからないが、CI の遅い機械のために余裕を持たせる
+        size = 65536
+        growing = "".join("`" * n + " " for n in range(1, 360))
+        unmatched = "".join("`" * n + " " for n in range(2, 120)) + "`x\n" * 20000
+        for name, unit in [
+            ("長さの違う並び", growing), ("相手のない並びのあとに短い並び", unmatched), ("短い並び", "` "), ("長短の繰り返し", "` `` ``` "),
+            ("行ごと", "`\n"), ("打ち消し", "\\` "), ("囲みの行", "```\n"), ("チルダ", "~"), ("引用", ">"),
+            ("箇条書き", "- "), ("空白", " "), ("コードと言葉", "`a` fix #1 "), ("コメント", "<!--\n"),
+        ]:
+            with self.subTest(name=name):
+                body = (unit * (size // len(unit) + 1))[:size]
+                code = "import sys; sys.path.insert(0, %r); import closing_issues as c; c.closing_issues(sys.stdin.read())"
+                subprocess.run([sys.executable, "-c", code % SCRIPTS], input=body.encode(), check=True, timeout=20)
+
+    def test_改行が_CRLF_でも_コードの書式の中は拾わない(self):
+        body = "Closes #14\r\n\r\n```\r\nCloses #6\r\n```\r\n`Fixes #7` と Resolves #8\r\n"
+        self.assertEqual(closing_issues(body), [14, 8])
+
+    def test_コードの書式の前後にある地の文の言葉は_これまでどおり拾う(self):
+        body = (
+            "Closes #14\n`scripts/check.sh` を直した。Fixes #3 も。\n\n"
+            "```\nbash scripts/check.sh\n```\nResolves: #21\n\n"
+            "~~~\npython3 -m unittest\n~~~\nclosed #9 と `x` の後ろの fix #10\n"
+        )
+        self.assertEqual(closing_issues(body), [14, 3, 21, 9, 10])
+
+    def test_対にならないバッククォートは_コードの書式にしない(self):
+        # 片方だけのバッククォートで、そのあとの言葉がすべて無視されると、閉じるはずの Issue が残る
+        self.assertEqual(closing_issues("ここに ` が1つ。Closes #14"), [14])
+        self.assertEqual(closing_issues("`` と ` は数が合わない。Closes #14"), [14])
+        self.assertEqual(closing_issues("`` と Closes #14 と ` は数が合わない。"), [14])
+        self.assertEqual(closing_issues("段落1に ` が1つ。\n\nCloses #14 と ` がもう1つ。"), [14])
+        self.assertEqual(closing_issues("ここに ` が1つ。\n\n`Closes #6` は例。Fixes #14"), [14])
+
     def test_コマンドとして_標準入力の本文から1行に1つずつ出す(self):
         done = subprocess.run(
             [sys.executable, os.path.join(SCRIPTS, "closing_issues.py")],
