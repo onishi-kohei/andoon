@@ -688,6 +688,27 @@ def _(w, label, value):
     put(w, "config.json", {"slack": {"channels": {CHANNEL: label}}, "budget": {"daily_usd": value}})
 
 
+NUMBERS = {"見る間隔": ("watch_seconds",), "保存日数": ("retention_days",),
+           "期限の日数": ("atlassian", "due_within_days"), "1日の費用の上限": ("budget", "daily_usd")}
+
+
+@step(r"設定ファイルに、チャンネル「(.+)」と、(見る間隔|保存日数|期限の日数|1日の費用の上限)「(.+)」が書かれている")
+def _(w, label, what, value):
+    # 手で書いたときの字のまま置く。Python の数を経由すると、1e999 のような書き方が残らない
+    text = "1" + "0" * 400 if value == "10の400乗" else value
+    for k in reversed(NUMBERS[what]):
+        text = '{"%s": %s}' % (k, text)
+    put(w, "config.json", '{"slack": {"channels": {"%s": "%s"}}, %s' % (CHANNEL, label, text[1:]))
+
+
+@step(r"(見る間隔|保存日数|期限の日数|1日の費用の上限)は初期値のまま")
+def _(w, what):
+    got, want = w.host.c, config.DEFAULTS
+    for k in NUMBERS[what]:
+        got, want = got[k], want[k]
+    assert got == want, "%sは %r でした" % (what, got)
+
+
 @step(r"設定ファイルが途中で切れている")
 def _(w):
     put(w, "config.json", '{"slack": {"channels": {"%s": "決済"' % CHANNEL)

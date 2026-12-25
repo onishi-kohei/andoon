@@ -57,6 +57,14 @@ def old_dir():
     return None if os.environ.get("ANDOON_HOME") else os.path.expanduser(OLD_DIR)
 
 
+def _finite(v):
+    """無限大と NaN は、大小の比べ方をすり抜ける（見る間隔なら、次に見る時刻が来なくなる）。"""
+    try:
+        return math.isfinite(v)
+    except OverflowError:  # 桁の多すぎる整数。小数にできないので、使う所で計算が止まる
+        return False
+
+
 def _merge(base, over, path="", skipped=None):
     """skipped を渡すと、読めない項目で止まらずに、その項目だけ飛ばして名前と理由を控える。"""
     for k, v in over.items():
@@ -74,6 +82,8 @@ def _merge(base, over, path="", skipped=None):
                       if want in (int, float) else isinstance(v, want))
                 if not ok:
                     raise ConfigError("%s%s の値の形が違います" % (path, k))
+                if want in (int, float) and not _finite(v):
+                    raise ConfigError("%s%s は限りのある数にしてください" % (path, k))
                 base[k] = v
         except ConfigError as e:
             if skipped is None:
@@ -112,9 +122,8 @@ def _gather(v):
 
 
 def _usd(v):
-    # 無限大は「0より大きい」を通ってしまい、上限がないのと同じになる
-    if not (0 < v and math.isfinite(v)):
-        raise ConfigError("費用の上限は0より大きい、限りのある数にしてください")
+    if not 0 < v:
+        raise ConfigError("費用の上限は0より大きくしてください")
 
 
 def _days(v):
